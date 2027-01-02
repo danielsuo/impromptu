@@ -29,7 +29,7 @@ use impromptu_core::state::{
     CommitResult, CommitValidateContext, CommitValidator, EdgeKind, EdgeSchema, FieldType,
     GraphSchemaProvider, GraphSchemaRegistry, GraphSchemaSink, Node, NodeKind, NodeSchema,
     NodeTagEntry, PipelineFut, Precondition, StoreBackend, StoreBackendExt,
-    DEFAULT_HUMAN_PRINCIPAL, PERMISSION_DENIED_PREFIX,
+    PERMISSION_DENIED_PREFIX,
 };
 use impromptu_core::{state_get_typed, StateFn};
 use serde_json::{json, Value};
@@ -655,9 +655,7 @@ impl DiffPolicy {
 
         let mut is_priv = is_human
             && !untrusted
-            && ctx.auth.privilege >= CommitPrivilege::Admin
-            && (ctx.auth.multi_user
-                || caller.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL));
+            && ctx.auth.privilege >= CommitPrivilege::Admin;
         if !is_priv
             && touches_comment
             && self.require_author_or_reviewer_resolve

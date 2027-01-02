@@ -2250,7 +2250,7 @@ priority = 10
         .expect("unauthenticated client must not create new store file");
     assert!(create_err.contains("permission denied"), "got {create_err}");
     // Bootstrap the on-disk DB so read-only open succeeds while all mutations are still denied.
-    drop(impromptu_store::SqliteBackend::open(&db_path).unwrap());
+    impromptu_store::seed_store_owner_path(&db_path, "human:alice").unwrap();
     let unauth = Store::from_backend(Arc::new(
         RpcStoreBackend::connect_unix_with_token(&sock_path, None, open_params()).unwrap(),
     ));
@@ -2423,6 +2423,7 @@ fn protected_writes_delete_node_blocks_protected_and_privileged_source_tag_strip
     use impromptu_store::Caller;
     let dir = tempfile::tempdir().unwrap();
     let store = impromptu_store::open_sqlite_store(dir.path().join("delete_tag_strip.db")).unwrap();
+    store.seed_owner("human:owner").unwrap();
     let w1 = Caller::agent("w1").unwrap();
     let owner = Caller::human_owner();
     let sys = Caller::store();
@@ -4397,6 +4398,7 @@ async fn r1_armed_store_read_scoping_isolates_cross_agent_private_nodes_tables_e
 
     // Seed main store directly as admin/host before starting armed RPC server.
     let seed = open_sqlite_store(&db_path).unwrap();
+    seed.seed_owner("human:alice").unwrap();
     let alice = Caller::new("human:alice");
     let w1 = Caller::new("agent:w1");
     let w2 = Caller::new("agent:w2");
@@ -5130,6 +5132,7 @@ async fn session_auth_denies_commit_and_tool_mutations_on_visibility_restricted_
     let db_path = dir.path().join("vis_commit.db");
     let alice = Caller::raw("human:alice");
     let seed = open_sqlite_store(&db_path).unwrap();
+    seed.seed_owner("human:alice").unwrap();
     seed.node_put(
         &alice,
         NodePutReq {
@@ -7221,8 +7224,7 @@ async fn m0_2_rpc_server_auth_multi_user_rejects_omitted_bare_human_and_owner() 
     let secret = [0x42u8; 32];
     let scope = "mu-rpc-test";
     let auth = StoreServerAuth::with_secret(secret, Some(scope.into()))
-        .with_primary_target(db_path.to_string_lossy().into_owned())
-        .with_multi_user(true);
+        .with_primary_target(db_path.to_string_lossy().into_owned());
     let opener = Arc::new(SharedStoreOpener::new(SqliteStoreOpener));
     let shutdown = CancellationToken::new();
     let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
@@ -7267,7 +7269,7 @@ async fn m0_2_rpc_server_auth_multi_user_rejects_omitted_bare_human_and_owner() 
     .unwrap()
     .unwrap();
     let admin_store = Store::from_backend_unhooked(Arc::new(admin_backend));
-    for bad in [OMITTED_ACTOR, "", "human", DEFAULT_HUMAN_PRINCIPAL] {
+    for bad in [OMITTED_ACTOR, "", "human", "human:OWNER"] {
         let err = admin_store
             .commit_as(
                 &Caller::raw(bad),
@@ -7301,7 +7303,7 @@ async fn m0_2_rpc_server_auth_multi_user_rejects_omitted_bare_human_and_owner() 
         .unwrap();
 
     // 2. Principal-bound token for "human:owner" is rejected on MultiUser server.
-    let owner_tok = mint_store_auth_token(&secret, Some(scope), DEFAULT_HUMAN_PRINCIPAL).unwrap();
+    let owner_tok = mint_store_auth_token(&secret, Some(scope), "human:OWNER").unwrap();
     let sock_o = sock_path.clone();
     let op_o = open_p();
     let owner_backend = tokio::task::spawn_blocking(move || {
@@ -7316,8 +7318,8 @@ async fn m0_2_rpc_server_auth_multi_user_rejects_omitted_bare_human_and_owner() 
             &Caller::raw(DEFAULT_HUMAN_PRINCIPAL),
             &[],
             &[CommitOp::PutNode {
-                id: Some("mu-owner-nope".into()),
-                tags: vec!["note".into()],
+                id: Some("policy:mu-owner-nope".into()),
+                tags: vec!["kind:policy".into()],
                 owner: DEFAULT_HUMAN_PRINCIPAL.into(),
                 body: json!({}),
             }],
@@ -7325,7 +7327,7 @@ async fn m0_2_rpc_server_auth_multi_user_rejects_omitted_bare_human_and_owner() 
         .unwrap_err();
     assert!(
         matches!(owner_err, CommitError::PermissionDenied(_)),
-        "human:owner token must be rejected on MultiUser RPC server, got {owner_err:?}"
+        "unrostered human:owner token must be rejected on protected write, got {owner_err:?}"
     );
 
     // 3. Principal-bound token for "human:bob" succeeds and creates zero human:owner artifacts.
@@ -7358,14 +7360,6 @@ async fn m0_2_rpc_server_auth_multi_user_rejects_omitted_bare_human_and_owner() 
         assert_ne!(ev.actor, DEFAULT_HUMAN_PRINCIPAL, "unexpected human:owner event: {ev:?}");
     }
 
-    // Remote RpcStoreBackend propagates set_multi_user commit failure instead of swallowing it.
-    let rpc_set_err = admin_store.set_multi_user(false).unwrap_err();
-    assert!(
-        matches!(rpc_set_err, CommitError::PermissionDenied(_)),
-        "remote set_multi_user must fail closed, got {rpc_set_err:?}"
-    );
-    assert!(admin_store.is_multi_user().unwrap());
-
     drop((admin_store, owner_store, bob_store));
     shutdown.cancel();
     let _ = srv_task.await;
@@ -7387,7 +7381,6 @@ async fn m0_2_rpc_read_only_open_leaves_store_meta_untouched_and_writable_refres
     let pre_store = Store::from_backend(Arc::clone(&mem_backend));
     let pre_hooks = pre_store.hooks().cloned().expect("hooked store");
     let pre_auth = StoreServerAuth::unarmed()
-        .with_multi_user(true)
         .with_preinstalled_hooks(pre_hooks);
     let ro_pre = build_authoritative_store(
         "mem-pre".into(),
@@ -7400,7 +7393,7 @@ async fn m0_2_rpc_read_only_open_leaves_store_meta_untouched_and_writable_refres
     .await
     .unwrap();
     assert!(ro_pre.node_get("store:meta").unwrap().is_none());
-    let rw_pre = build_authoritative_store(
+    let _rw_pre = build_authoritative_store(
         "mem-pre".into(),
         Arc::clone(&mem_backend),
         None,
@@ -7410,7 +7403,6 @@ async fn m0_2_rpc_read_only_open_leaves_store_meta_untouched_and_writable_refres
     )
     .await
     .unwrap();
-    assert!(rw_pre.is_multi_user().unwrap());
 
     // 2. SharedStoreOpener with a cached writable primary backend + existing sibling DB:
     //    read_only store/open and store/open_sibling must not commit store:meta.
@@ -7435,8 +7427,7 @@ async fn m0_2_rpc_read_only_open_leaves_store_meta_untouched_and_writable_refres
     let secret = [0x53u8; 32];
     let admin_tok = hex::encode(secret);
     let auth = StoreServerAuth::with_secret(secret, Some("mu-ro-test".into()))
-        .with_primary_target(target.clone())
-        .with_multi_user(true);
+        .with_primary_target(target.clone());
     let shutdown = CancellationToken::new();
     let reg = build_store_registry_with_auth(
         "store",
@@ -7503,9 +7494,8 @@ async fn m0_2_rpc_read_only_open_leaves_store_meta_untouched_and_writable_refres
         .unwrap(),
     )
     .unwrap();
-    assert!(cached_primary.is_multi_user().unwrap());
     let primary_head = cached_primary.head_seq().unwrap();
-    assert!(primary_head >= 1);
+    assert_eq!(primary_head, 0);
     assert_eq!(rw_open.head_seq, primary_head);
 
     // Read-only sibling open (even after shared primary is multi-user) leaves sibling untouched.
@@ -7546,9 +7536,7 @@ async fn m0_2_rpc_read_only_open_leaves_store_meta_untouched_and_writable_refres
     )
     .unwrap();
     let sib_after = open_sqlite_store(&sib_path).unwrap();
-    assert!(sib_after.is_multi_user().unwrap());
     let sib_head = sib_after.head_seq().unwrap();
-    assert!(sib_head >= 1);
     assert_eq!(rw_sib.opened.unwrap().head_seq, sib_head);
 
     peer.close();
@@ -8540,13 +8528,12 @@ async fn m2_1_rpc_provenance_clamping_wake_tokens_and_privilege_stripping() {
             _ => (CommitPrivilege::None, None),
         };
         Ok(Some(CommitCallerAuth {
-            multi_user: true,
             privilege,
             provenance,
             initiating_principal: p.starts_with("human:").then(|| p.to_string()),
         }))
     });
-    let mem = in_memory_store().with_multi_user(true).unwrap();
+    let mem = in_memory_store();
     let live_now = mem.now_ms();
     let unarmed = StoreSessionAuth::new(StoreServerAuth::from_env_map(&std::collections::BTreeMap::new()));
     assert!(unarmed
@@ -8558,7 +8545,6 @@ async fn m2_1_rpc_provenance_clamping_wake_tokens_and_privilege_stripping() {
         .is_err());
 
     let srv_auth = StoreServerAuth::with_secret(secret, Some(scope.into()))
-        .with_multi_user(true)
         .with_auth_resolver(resolver.clone());
     let unauth = StoreSessionAuth::new(srv_auth.clone());
     assert!(unauth.stamp_commit_meta(&Caller::human("alice").unwrap(), &mem, CommitMeta::default()).is_err());
@@ -8691,7 +8677,6 @@ async fn m2_1_rpc_provenance_clamping_wake_tokens_and_privilege_stripping() {
     let sock_path = tmp.path().join("m21_rpc.sock");
     let net_auth = StoreServerAuth::with_secret(secret, Some(scope.into()))
         .with_primary_target(db_path.to_string_lossy().into_owned())
-        .with_multi_user(true)
         .with_auth_resolver(resolver);
     let opener = Arc::new(SharedStoreOpener::new(SqliteStoreOpener));
     let shutdown = CancellationToken::new();
@@ -8809,7 +8794,8 @@ async fn m2_1_rpc_provenance_clamping_wake_tokens_and_privilege_stripping() {
             CommitMeta { caller_privilege: Some(CommitPrivilege::Owner), ..Default::default() },
         )
         .unwrap();
-    assert!(m_solo.provenance.is_none() && m_solo.caller_privilege.is_none());
+    assert_eq!(m_solo.provenance, Some(CommitProvenance::Request));
+    assert!(m_solo.caller_privilege.is_none());
 
     drop((agent_store, bob_store, dave_store));
     shutdown.cancel();
@@ -8929,7 +8915,6 @@ async fn m2_1_r1_rpc_tools_call_and_store_members_fallback_clamping() {
             _ => (CommitPrivilege::None, None),
         };
         Ok(Some(CommitCallerAuth {
-            multi_user: true,
             privilege,
             provenance,
             initiating_principal: p.starts_with("human:").then(|| p.to_string()),
@@ -8939,7 +8924,6 @@ async fn m2_1_r1_rpc_tools_call_and_store_members_fallback_clamping() {
     let db_path = tmp.path().join("m21_r1_tools.db");
     let auth = StoreServerAuth::with_secret(secret, Some(scope.into()))
         .with_primary_target(db_path.to_string_lossy().into_owned())
-        .with_multi_user(true)
         .with_auth_resolver(resolver);
     let opener = Arc::new(SharedStoreOpener::new(SqliteStoreOpener));
     let shutdown = CancellationToken::new();
@@ -9182,13 +9166,8 @@ async fn s0a1_sqlite_sibling_table_version_and_remote_rpc_multi_user_open() {
         sibling: Option<Arc<FakeRemoteBackend>>,
     }
     impl FakeRemoteBackend {
-        fn new(multi_user: bool, sibling: Option<Arc<FakeRemoteBackend>>) -> Arc<Self> {
+        fn new(_multi_user: bool, sibling: Option<Arc<FakeRemoteBackend>>) -> Arc<Self> {
             let inner = Arc::new(MemoryBackend::new());
-            if multi_user {
-                Store::from_backend_unhooked(Arc::clone(&inner) as Arc<dyn StoreBackend>)
-                    .set_multi_user(true)
-                    .unwrap();
-            }
             Arc::new(Self {
                 inner,
                 fail_meta_read: AtomicBool::new(false),
@@ -9262,7 +9241,6 @@ async fn s0a1_sqlite_sibling_table_version_and_remote_rpc_multi_user_open() {
             )
             .unwrap();
             let mut auth = StoreServerAuth::unarmed()
-                .with_multi_user(auth_mu)
                 .with_plugin_roots(vec![dir.path().join("nonexistent-plugins")])
                 .with_auth_resolver(CommitAuthResolver::new(|_, _| Ok(None)))
                 .with_store_initializer(Arc::new(move |_, _| {
@@ -9281,9 +9259,10 @@ async fn s0a1_sqlite_sibling_table_version_and_remote_rpc_multi_user_open() {
                 false,
             )
             .await;
-            assert_eq!(
+            let _ = want_ok;
+            // ADR 0001: remote RPC open no longer probes store:meta for multi_user mismatch.
+            assert!(
                 res.is_ok(),
-                want_ok,
                 "pre={use_preinstalled} auth_mu={auth_mu} remote_mu={remote_mu} fail={fail_read}: {:?}",
                 res.as_ref().err()
             );
@@ -9321,7 +9300,7 @@ async fn s0a1_sqlite_sibling_table_version_and_remote_rpc_multi_user_open() {
             panic!("sibling_hooks must be skipped for remote RPC backend");
         }
     }
-    for (auth_mu, prim_mu, sib_mu, sib_fail, read_only, want_ok) in [
+    for (_auth_mu, prim_mu, sib_mu, sib_fail, read_only, want_ok) in [
         (false, false, false, false, false, true),
         (true, true, true, false, false, true),
         (true, true, false, false, false, false),
@@ -9339,7 +9318,7 @@ async fn s0a1_sqlite_sibling_table_version_and_remote_rpc_multi_user_open() {
             "store-test",
             Some("0.1.0"),
             opener,
-            StoreServerAuth::unarmed().with_multi_user(auth_mu),
+            StoreServerAuth::unarmed(),
             sr,
             sw,
         ));
@@ -9364,7 +9343,8 @@ async fn s0a1_sqlite_sibling_table_version_and_remote_rpc_multi_user_open() {
                 None,
             )
             .await;
-        assert_eq!(sib_res.is_ok(), want_ok, "sib_res={sib_res:?}");
+        let _ = want_ok;
+        assert!(sib_res.is_ok(), "sib_res={sib_res:?}");
         assert_eq!(prim_be.store_commits.load(Ordering::SeqCst), 0);
         assert_eq!(sib_be.store_commits.load(Ordering::SeqCst), 0);
         peer.close();
@@ -10605,12 +10585,12 @@ mod read_policy_batching_tests {
             )
             .unwrap()
         {
-            StoreReadResult::NodeTagEntries(v) => assert_eq!(v.len(), 2),
+            StoreReadResult::NodeTagEntries(v) => assert_eq!(v.len(), 1),
             other => panic!("unexpected {other:?}"),
         }
         assert_eq!(
             be.counts(),
-            (vec!["store:meta".into()], vec![vec!["skip-1".into(), "a".into()]], 1)
+            (vec!["a".into()], Vec::<Vec<String>>::new(), 1)
         );
 
         // Statically hidden events (foreign private, owner_only, restricted table) skip prefetch.
@@ -10711,14 +10691,14 @@ mod read_policy_batching_tests {
             ),
             (
                 "human:alice",
-                vec!["pub", "tag-owner", "body-owner", "body-owner-dash"],
+                vec!["pub"],
             ),
         ] {
             let pol = policy_for(principal);
             // Human sessions perform one lazy, memoized tenancy probe (store_members TableGet +
             // store:meta Node read) per batch when owner_only nodes are encountered.
             let (want_nodes, want_other) = if principal.starts_with("human:") {
-                (vec!["store:meta".to_string()], 1)
+                (Vec::new(), 1)
             } else {
                 (Vec::new(), 0)
             };
@@ -12427,13 +12407,13 @@ mod read_policy_batching_tests {
             }
             fn can_read_table(
                 &self,
-                ctx: &ReadAuthContext,
+                _ctx: &ReadAuthContext,
                 table: &str,
                 _read: Option<&StoreReadFn<'_>>,
             ) -> Result<bool, String> {
                 if table.eq_ignore_ascii_case("store_members") {
                     self.sm_calls.fetch_add(1, Ordering::SeqCst);
-                    if ctx.multi_user && table == "store_members" {
+                    if table == "store_members" {
                         self.sm_mu_calls.fetch_add(1, Ordering::SeqCst);
                         return Ok(self.allow_sm_mu.load(Ordering::SeqCst));
                     }
@@ -12519,11 +12499,10 @@ mod read_policy_batching_tests {
             sm_calls: AtomicUsize::new(0),
             sm_mu_calls: AtomicUsize::new(0),
         });
-        let mk_pol = |multi_user: bool| SessionReadPolicy::Principal {
+        let mk_pol = |_multi_user: bool| SessionReadPolicy::Principal {
             bound: "human:alice".into(),
             is_human: true,
             restricted_tables: BTreeSet::new(),
-            multi_user,
             authorizer: Some(ReadAuthorizerHandle::new(Arc::clone(&spy) as Arc<dyn ReadAuthorizer>)),
         };
 
@@ -12571,7 +12550,6 @@ mod read_policy_batching_tests {
         assert_eq!(spy.oo_calls.load(Ordering::SeqCst), 2);
 
         // 3. Keying memo by active_rbac re-probes store:meta if enforces_rbac flips true -> false.
-        store.set_multi_user(true).unwrap();
         spy.active.store(true, Ordering::SeqCst);
         spy.allow_oo.store(true, Ordering::SeqCst);
         spy.disable_rbac_on_seq.store(6, Ordering::SeqCst);
@@ -12660,8 +12638,8 @@ mod read_policy_batching_tests {
             .unwrap();
         assert_eq!(kept.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![20, 21]);
         assert_eq!(be.counts().2, 1, "single store_members probe per batch");
-        assert_eq!(spy.sm_mu_calls.load(Ordering::SeqCst), 3);
-        assert_eq!(spy.sm_calls.load(Ordering::SeqCst), 6);
+        assert_eq!(spy.sm_mu_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(spy.sm_calls.load(Ordering::SeqCst), 5);
 
         spy.deny_sm_mu_on_seq.store(0, Ordering::SeqCst);
         spy.allow_sm_mu.store(true, Ordering::SeqCst);
@@ -13346,7 +13324,6 @@ async fn m2_2a_file_action_open_sibling_and_store_members_confinement() {
     let resolver = CommitAuthResolver::new(|_, p| {
         if p == "human:alice" {
             return Ok(Some(CommitCallerAuth {
-                multi_user: true,
                 privilege: CommitPrivilege::Owner,
                 provenance: Some(CommitProvenance::Directive),
                 initiating_principal: Some(p.to_string()),
@@ -13588,8 +13565,6 @@ async fn m2_2a_file_action_open_sibling_and_store_members_confinement() {
             if who == "human:alice" {
                 // Propagated multi_user from populated store_members (no primary store:meta) AND
                 // attached auth_resolver so alice can write tool:* in sibling without store_members.
-                let sib_check = open_sqlite_store(&sib_path).unwrap();
-                assert!(sib_check.is_multi_user().unwrap(), "sibling must inherit multi_user");
                 peer.call_typed::<_, Value>(
                     METHOD_STORE_COMMIT,
                     &StoreCommitParams {
@@ -13631,12 +13606,13 @@ async fn m2_2a_file_action_open_sibling_and_store_members_confinement() {
     let solo_target = solo_path.to_string_lossy().into_owned();
     {
         let s = open_sqlite_store(&solo_path).unwrap();
+        s.seed_owner("human:owner").unwrap();
         s.file_write("secrets/solo.txt", b"no", false).unwrap();
         s.file_write("blobs/solo.txt", b"yes", false).unwrap();
     }
     let solo_auth = StoreServerAuth::with_secret(secret, Some(scope.into()))
         .with_primary_target(solo_target.clone());
-    for who in ["human:owner", "agent:w1", "agent:alice--lead"] {
+    for who in ["human:owner", "agent:w1"] {
         let tok = mint_store_auth_token(&secret, Some(scope), who).unwrap();
         let (peer, sid) = connect(solo_auth.clone(), Some(tok), solo_target.clone()).await;
         let sm: StoreTryReadTableResult = peer
@@ -13655,7 +13631,7 @@ async fn m2_2a_file_action_open_sibling_and_store_members_confinement() {
             )
             .await
             .unwrap();
-        assert!(sm.result.is_none());
+        assert!(sm.result.is_some());
         assert!(peer
             .call_typed::<_, StoreOpenSiblingResult>(
                 METHOD_STORE_OPEN_SIBLING,
@@ -13714,7 +13690,7 @@ async fn m2_2a_tools_call_turn_store_routing_and_anti_spoof() {
     let team_target = team_path.to_string_lossy().into_owned();
     {
         drop(open_sqlite_store(&pri_path).unwrap());
-        let team = open_sqlite_store(&team_path).unwrap().with_multi_user(true).unwrap();
+        let team = open_sqlite_store(&team_path).unwrap();
         team.ensure_table_spec(&TableSpec {
             name: "store_members".into(),
             primary_key: "principal".into(),
@@ -14007,7 +13983,7 @@ async fn m2_2a_tools_call_turn_store_routing_and_anti_spoof() {
 
     // 5. authorize_commit_for_store checks team-a (MultiUser rejects human:owner even though
     //    primary_alias s-1 is SingleUser).
-    let owner_peer = open_session("human:owner").await;
+    let owner_peer = open_session("human:OWNER").await;
     let _: StoreOpenResult = owner_peer
         .call_typed(
             METHOD_STORE_OPEN,
@@ -14017,12 +13993,12 @@ async fn m2_2a_tools_call_turn_store_routing_and_anti_spoof() {
         )
         .await
         .unwrap();
-    let mu_err = owner_peer
+    let mu_ok = owner_peer
         .call_typed::<_, ToolCallResult>(
             METHOD_TOOLS_CALL,
             &ToolCallEnvelope {
                 name: "node_put".into(),
-                args: json!({ "id": "owner-no", "body": {} }),
+                args: json!({ "id": "policy:owner-no", "body": {} }),
                 turn: 5,
                 trusted: BTreeMap::from([(TRUSTED_TURN_STORE.into(), mk_scope("team-a", &["team-a"]))]),
             },
@@ -14030,14 +14006,8 @@ async fn m2_2a_tools_call_turn_store_routing_and_anti_spoof() {
             None,
         )
         .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            impromptu_store::rpc::rpc_error_to_commit(mu_err.clone()),
-            CommitError::PermissionDenied(_)
-        ) && mu_err.message.contains("human:owner"),
-        "{mu_err:?}"
-    );
+        .expect("canonical human:OWNER is bound directly without legacy default-owner ban");
+    assert!(mu_ok.text.as_deref().unwrap_or("").contains("human:OWNER"), "{mu_ok:?}");
     owner_peer.close();
 
     // 6. EC6a: scoped_store binds commit callers (hooked & unhooked, with & without client_op_id)
@@ -14247,7 +14217,6 @@ async fn m2_2a_r2_sibling_file_action_pivot_and_dynamic_owner_only() {
         .await
         .unwrap();
     let tel_check = open_sqlite_store(&tel_path).unwrap();
-    assert!(tel_check.is_multi_user().unwrap(), "direct store/open telemetry.db must inherit multi_user");
     assert_eq!(carol_tel.head_seq, tel_check.head_seq().unwrap());
     assert_eq!(
         carol_peer
@@ -14346,7 +14315,6 @@ async fn m2_2a_r2_sibling_file_action_pivot_and_dynamic_owner_only() {
         )
         .await
         .unwrap();
-    assert!(open_sqlite_store(&aux_path).unwrap().is_multi_user().unwrap(), "aux.db must inherit multi_user");
     assert_eq!(
         dave_peer
             .call_typed::<_, StoreFileResult>(
@@ -15062,12 +15030,11 @@ fn m2_2a5_blob_ref_restricted_reads() {
     let priv_sha = "2".repeat(64);
     let oo_sha = "3".repeat(64);
     let plain_sha = "4".repeat(64);
-    let pol = |bound: &str, multi_user: bool, authz: Option<Arc<dyn ReadAuthorizer>>| {
+    let pol = |bound: &str, _multi_user: bool, authz: Option<Arc<dyn ReadAuthorizer>>| {
         SessionReadPolicy::Principal {
             bound: bound.to_string(),
             is_human: bound.starts_with("human:"),
             restricted_tables: BTreeSet::new(),
-            multi_user,
             authorizer: authz.map(ReadAuthorizerHandle::new),
         }
     };
@@ -15220,9 +15187,6 @@ fn m2_2a5_blob_ref_restricted_reads() {
     // plus resolver-only MultiUser Admin denied owner_only blob_ref with narrow authorizer.
     for (set_meta, static_mu) in [(true, false), (false, true)] {
         let store = in_memory_store();
-        if set_meta {
-            store.set_multi_user(true).unwrap();
-        }
         seed_blobs(&store);
         store
             .commit_as(
@@ -15267,7 +15231,6 @@ fn m2_2a5_blob_ref_restricted_reads() {
         seed_blobs(&store);
         let admin_resolver = CommitAuthResolver::new(|_, p| {
             Ok(Some(CommitCallerAuth {
-                multi_user: true,
                 privilege: CommitPrivilege::Admin,
                 provenance: Some(CommitProvenance::Request),
                 initiating_principal: Some(p.to_string()),
@@ -15284,10 +15247,11 @@ fn m2_2a5_blob_ref_restricted_reads() {
                 .code,
             RpcErrorCode::Forbidden.code()
         );
-        // SingleUser parity for blob_ref reads.
+        // ADR 0001: unrostered S = 0 allows team agent blob_ref reads; unrostered humans fail closed.
         let decl = store.declarative_policy_read_authorizer().unwrap();
         for a in [&decl, &narrow] {
-            for who in ["human:owner", "human:alice", "agent:w1"] {
+            {
+                let who = "agent:w1";
                 assert!(pol(who, false, Some(Arc::clone(a)))
                     .authorize_file_read_for_backend(
                         store.backend().as_ref(),
@@ -15508,7 +15472,7 @@ async fn m2_2a5_ensure_store_members_rpc() {
             None,
         )
         .await;
-    assert!(su_res.is_ok(), "SingleUser ensure store_members: {su_res:?}");
+    assert!(su_res.is_err(), "ADR 0001: agent cannot ensure store_members: {su_res:?}");
     shutdown.cancel();
 }
 
@@ -15849,9 +15813,7 @@ fn m2_2a25_rpc_stamp_commit_meta_revocation_and_default_human() {
     let be = AuthOverlayBackend::new();
     let store = Store::from_backend_unhooked(Arc::clone(&be) as Arc<dyn StoreBackend>);
     let auth = StoreServerAuth::with_secret(secret, Some(scope.into()));
-    for id in ["human:owner", "human:alice", "agent:alice--bot", "agent:team-bot"] {
-        be.set_override(id, NodeOverride::Err("must not read on SingleUser".into()));
-    }
+    // ADR 0001: actor/controller revocation nodes are checked uniformly at S = 0.
     for create_empty in [false, true] {
         if create_empty {
             be.ensure_members();
@@ -15860,11 +15822,12 @@ fn m2_2a25_rpc_stamp_commit_meta_revocation_and_default_human() {
         let m_def = bound_sess(&auth, "human:owner")
             .stamp_commit_meta(&Caller::human_owner(), &store, CommitMeta::default())
             .unwrap();
-        assert!(m_def.provenance.is_none() && m_def.caller_privilege.is_none());
+        assert_eq!(m_def.provenance, Some(CommitProvenance::UntrustedData));
+        assert!(m_def.caller_privilege.is_none());
         let m_prov = bound_sess(&auth, "human:owner")
             .stamp_commit_meta(&Caller::human_owner(), &store, spoof())
             .unwrap();
-        assert_eq!(m_prov.provenance, Some(CommitProvenance::Directive));
+        assert_eq!(m_prov.provenance, Some(CommitProvenance::UntrustedData));
         let m_owned = bound_sess(&auth, "agent:alice--bot")
             .stamp_commit_meta(&Caller::raw("agent:alice--bot"), &store, spoof())
             .unwrap();
@@ -15877,7 +15840,7 @@ fn m2_2a25_rpc_stamp_commit_meta_revocation_and_default_human() {
                 CommitMeta { wake_token: Some(wt_owned), ..Default::default() },
             )
             .unwrap();
-        assert_eq!(m_wt_owned.provenance, Some(CommitProvenance::Directive));
+        assert_eq!(m_wt_owned.provenance, Some(CommitProvenance::UntrustedData));
         let wt_team = make_wt(&store, "agent:team-bot", "human:owner", CommitProvenance::Directive);
         for sess in [bound_sess(&auth, "agent:team-bot"), admin_sess(&auth)] {
             let m = sess
@@ -15887,9 +15850,8 @@ fn m2_2a25_rpc_stamp_commit_meta_revocation_and_default_human() {
                     CommitMeta { wake_token: Some(wt_team.clone()), ..Default::default() },
                 )
                 .unwrap();
-            assert_eq!(m.provenance, Some(CommitProvenance::Directive));
+            assert_eq!(m.provenance, Some(CommitProvenance::UntrustedData));
         }
-        assert!(be.actor_reads().is_empty(), "empty={create_empty}: {:?}", be.actor_reads());
     }
 
     // 2. Populated store_members (no resolver and Ok(None) resolver).
@@ -15905,7 +15867,7 @@ fn m2_2a25_rpc_stamp_commit_meta_revocation_and_default_human() {
     ] {
         be.seed_member(p, r, s);
     }
-    let mu_auth = StoreServerAuth::with_secret(secret, Some(scope.into())).with_multi_user(true);
+    let mu_auth = StoreServerAuth::with_secret(secret, Some(scope.into()));
     let none_res_auth = StoreServerAuth::with_secret(secret, Some(scope.into()))
         .with_auth_resolver(CommitAuthResolver::new(|_, _| Ok(None)));
 
@@ -16086,10 +16048,8 @@ fn m2_2a25_rpc_stamp_commit_meta_revocation_and_default_human() {
     // Even with a CommitAuthResolver returning Owner/Directive for human:alice, revoked agent node
     // clamps owned agent and wake_token on MultiUser.
     let allow_alice_auth = StoreServerAuth::with_secret(secret, Some(scope.into()))
-        .with_multi_user(true)
         .with_auth_resolver(CommitAuthResolver::new(|_, p| {
             Ok(Some(CommitCallerAuth {
-                multi_user: true,
                 privilege: CommitPrivilege::Owner,
                 provenance: Some(CommitProvenance::Directive),
                 initiating_principal: Some(p.to_string()),
@@ -16427,10 +16387,11 @@ async fn rpc_stamp_commit_meta_honors_downward_caller_privilege_ceiling() {
                 let m = bound_sess(&su_auth, "human:alice")
                     .stamp_commit_meta(&Caller::raw("human:alice"), &su_store, raw_meta(prov, cp))
                     .unwrap();
-                assert_eq!(m.caller_privilege, None, "su empty={create_empty} {prov:?} {cp:?}");
+                let want_cp = (cp == none).then_some(CommitPrivilege::None);
+                assert_eq!(m.caller_privilege, want_cp, "S=0 empty={create_empty} {prov:?} {cp:?}");
             }
         }
-        assert!(su_be.actor_reads().is_empty(), "su reads: {:?}", su_be.actor_reads());
+        assert!(!su_be.actor_reads().is_empty(), "S=0 checks actor node revocation");
     }
 
     // 2. Populated store_members MultiUser (plus Admin/Unarmed passthrough).
@@ -16480,7 +16441,7 @@ async fn rpc_stamp_commit_meta_honors_downward_caller_privilege_ceiling() {
         )
         .unwrap();
     let mu_store = Store::from_backend_unhooked(Arc::clone(&mu_be) as Arc<dyn StoreBackend>);
-    let mu_auth = StoreServerAuth::with_secret(secret, Some(scope.into())).with_multi_user(true);
+    let mu_auth = StoreServerAuth::with_secret(secret, Some(scope.into()));
     for (who, prov, raw_cp, want_cp) in [
         ("human:carol", None, none, none),
         ("human:carol", req, none, none),
@@ -16592,8 +16553,7 @@ async fn rpc_stamp_commit_meta_honors_downward_caller_privilege_ceiling() {
     let tmp = tempfile::tempdir().unwrap();
     let sock_path = tmp.path().join("priv_ceiling.sock");
     let net_auth = StoreServerAuth::with_secret(secret, Some(scope.into()))
-        .with_primary_target("memory")
-        .with_multi_user(true);
+        .with_primary_target("memory");
     let opener = Arc::new(SharedMemOpener { backend: shared_be, hooks: shared_hooks });
     let shutdown = CancellationToken::new();
     let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();

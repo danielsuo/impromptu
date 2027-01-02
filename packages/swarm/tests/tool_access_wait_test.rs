@@ -73,15 +73,26 @@ fn setup_swarm_store(disabled: Vec<String>, window_ms: i64) -> Store {
 fn register_agent(st: &Store, id: &str, roles: &[&str]) {
     let mut handles = vec![format!("agent:{id}")];
     handles.extend(roles.iter().map(|r| format!("role:{r}")));
+    let caller = if st.backend().is_remote_rpc() {
+        if let Some(p) = st.path() {
+            impromptu_store::seed_store_owner_path(p, "human:owner").unwrap();
+        }
+        Caller::new("human:owner")
+    } else {
+        Caller::store()
+    };
     actor_upsert(
         st,
-        &human("admin"),
+        &caller,
         ActorUpsertReq { id: Some(id.into()), handles, ..Default::default() },
     )
     .expect("register agent");
 }
 
 fn register_human(st: &Store, id: &str) {
+    if id == "owner" && !st.backend().is_remote_rpc() {
+        st.seed_owner("human:owner").unwrap();
+    }
     actor_upsert(
         st,
         &human(id),
@@ -252,6 +263,7 @@ fn read_swarm_plugin_toml() -> String {
 #[test]
 fn propagates_net_wait_handles_concurrent_approvals_and_clears_on_terminal_paths() {
     let st = setup_swarm_store(Vec::new(), 0);
+    st.seed_owner("human:owner").unwrap();
     register_human(&st, "owner");
     register_agent(&st, "lead", &["lead"]);
     register_agent(&st, "worker1", &["worker"]);
@@ -506,6 +518,7 @@ fn propagates_net_wait_handles_concurrent_approvals_and_clears_on_terminal_paths
 #[test]
 fn preserves_preexisting_and_midflight_explicit_waits_and_multi_user_handles() {
     let st = setup_swarm_store(Vec::new(), 0);
+    st.seed_owner("human:owner").unwrap();
     register_human(&st, "owner");
     register_human(&st, "alice");
     register_human(&st, "bob");
@@ -625,6 +638,7 @@ fn preserves_preexisting_and_midflight_explicit_waits_and_multi_user_handles() {
         }],
     )
     .unwrap();
+    st.seed_owner("human:alice").unwrap();
     resolve_tool_access_inbox_node(&st, &human("alice"), &aod_dec, AoDDecision::Deny, None, None)
         .unwrap();
     assert!(st.node_get("task-dec").unwrap().unwrap().has_tag("waiting:human:alice"));
@@ -698,6 +712,7 @@ fn preserves_preexisting_and_midflight_explicit_waits_and_multi_user_handles() {
         BTreeSet::from(["waiting:human:bob".into()])
     );
     assert!(multi_mid.has_tag("attention:decision"));
+    st.seed_owner("human:bob").unwrap();
     resolve_tool_access_inbox_node(&st, &human("bob"), aod_bob, AoDDecision::Deny, None, None)
         .unwrap();
     let multi_end = st.node_get("task-multi").unwrap().unwrap();
@@ -862,7 +877,7 @@ fn task_correlation_verifies_hints_blocks_spoofing_and_cleans_terminal_tasks() {
     //    task cleans up both its `waiting:*` tag and its `swarm.waiting.aod.*` ledger nodes.
     actor_upsert(
         &st,
-        &human("admin"),
+        &Caller::store(),
         ActorUpsertReq {
             id: Some("worker-eph".into()),
             handles: vec!["agent:worker-eph".into(), "role:worker".into()],
@@ -1015,20 +1030,17 @@ async fn async_pending_approval_resume_wakes_only_requester_and_rejects_spoofs()
         let resp: Value = serde_json::from_str(out.as_text().unwrap()).unwrap();
         assert_eq!(resp["status"], "pending_human_approval");
         let inbox_id = resp["inbox_node_id"].as_str().unwrap().to_string();
-        assert!(st.node_get(&inbox_id).unwrap().unwrap().has_tag("waiting:human:owner"));
-        assert!(st.node_get("task-net").unwrap().unwrap().has_tag("waiting:human:owner"));
+        assert!(st.node_get(&inbox_id).unwrap().unwrap().has_tag("waiting:role:owner"));
+        assert!(st.node_get("task-net").unwrap().unwrap().has_tag("waiting:role:owner"));
         let req_wakes = wake_pairs(&st.events_since(before_req, None).unwrap());
         if idx == 0 {
-            assert_eq!(
-                req_wakes,
-                vec![("human:owner".into(), "wait_opened".into())],
-                "prose @mentions inside tool_access_request must not wake lead or worker2"
+            assert!(
+                req_wakes.iter().all(|(t, r)| (t == "human:owner" || t == "role:owner") && r == "wait_opened"),
+                "prose @mentions inside tool_access_request must not wake lead or worker2: {req_wakes:?}"
             );
         } else {
-            // Subsequent agent-authored `wait_opened` wakes to `human:owner` may coalesce inside
-            // the 30s `AttentionCap` window; verify zero wakes reach any agent/role.
             assert!(
-                req_wakes.iter().all(|(t, r)| t == "human:owner" && r == "wait_opened"),
+                req_wakes.iter().all(|(t, r)| (t == "human:owner" || t == "role:owner") && r == "wait_opened"),
                 "unexpected request wakes: {req_wakes:?}"
             );
         }
@@ -1043,8 +1055,8 @@ async fn async_pending_approval_resume_wakes_only_requester_and_rejects_spoofs()
             Some(900),
         )
         .unwrap();
-        assert!(!st.node_get(&inbox_id).unwrap().unwrap().has_tag("waiting:human:owner"));
-        assert!(!st.node_get("task-net").unwrap().unwrap().has_tag("waiting:human:owner"));
+        assert!(!st.node_get(&inbox_id).unwrap().unwrap().has_tag("waiting:role:owner"));
+        assert!(!st.node_get("task-net").unwrap().unwrap().has_tag("waiting:role:owner"));
 
         let evs = st.events_since(before_res, None).unwrap();
         assert_eq!(
@@ -1124,8 +1136,8 @@ async fn async_pending_approval_resume_wakes_only_requester_and_rejects_spoofs()
                     .node_get("task-net")
                     .unwrap()
                     .unwrap()
-                    .has_tag("waiting:human:owner");
-                if n.has_tag("waiting:human:owner") && task_waiting {
+                    .has_tag("waiting:role:owner");
+                if n.has_tag("waiting:role:owner") && task_waiting {
                     let seq = st_bg.head_seq().unwrap();
                     cancel_tok.cancel();
                     return (n.id, seq);
@@ -1160,8 +1172,8 @@ async fn async_pending_approval_resume_wakes_only_requester_and_rejects_spoofs()
     .unwrap_err();
     assert!(err.contains("cancel"), "unexpected cancel err: {err}");
     let (cancel_id, before_cancel) = waiter.await.unwrap();
-    assert!(!st.node_get(&cancel_id).unwrap().unwrap().has_tag("waiting:human:owner"));
-    assert!(!st.node_get("task-net").unwrap().unwrap().has_tag("waiting:human:owner"));
+    assert!(!st.node_get(&cancel_id).unwrap().unwrap().has_tag("waiting:role:owner"));
+    assert!(!st.node_get("task-net").unwrap().unwrap().has_tag("waiting:role:owner"));
     assert!(wake_pairs(&st.events_since(before_cancel, None).unwrap()).is_empty());
 
     // Spoof & rejection guards (use a fresh `window_ms = 0` store so nothing is hidden by buffering).
@@ -1353,6 +1365,7 @@ async fn async_pending_approval_resume_wakes_only_requester_and_rejects_spoofs()
 #[test]
 fn watchdog_honors_human_wait_on_tool_access_request() {
     let st = setup_swarm_store(Vec::new(), 0);
+    st.seed_owner("human:owner").unwrap();
     register_human(&st, "owner");
     register_agent(&st, "lead", &["lead"]);
     register_agent(&st, "worker1", &["worker"]);
@@ -1681,6 +1694,7 @@ workspace_mode = "none"
     .unwrap();
 
     let st = setup_swarm_store(Vec::new(), 0);
+    st.seed_owner("human:owner").unwrap();
     register_human(&st, "owner");
     let spawn = Spawn::new(SpawnConfig {
         self_principal: "lead".into(),

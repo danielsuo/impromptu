@@ -34,6 +34,7 @@ fn make_store() -> (Store, Arc<AtomicI64>) {
     let now_ref = Arc::clone(&now);
     let clock: ClockFn = Arc::new(move || now_ref.load(Ordering::SeqCst));
     let store = Store::from_backend(Arc::new(MemoryBackend::new().with_clock(clock)));
+    store.seed_owner("human:alice").unwrap();
     (store, now)
 }
 

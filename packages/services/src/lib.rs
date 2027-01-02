@@ -79,7 +79,7 @@ pub use rbac::{
     resolve_store_tenancy, resolve_store_trusted_context, upsert_channel_acl, upsert_store_member,
     AccessDecision, ChannelAcl, InstructionProvenance, PrincipalRole, Rbac, RbacConfig,
     RbacReadAuthorizer, ScopedStoreGuard, StoreMember, StoreMemberRole, StoreMemberStatus,
-    StoreOperation, TenancyMode, TrustedContext, CHANNEL_ACLS_TABLE, RBAC_PLUGIN_NAME,
+    StoreOperation, StoreRoster, TrustedContext, CHANNEL_ACLS_TABLE, RBAC_PLUGIN_NAME,
     RBAC_PRIORITY, RBAC_READ_AUTHORIZER_NAME, RBAC_STATE_AGENT_GLOB, RBAC_STATE_ELEV_GLOB,
     RBAC_STATE_HUMAN_GLOB, STORE_MEMBERS_TABLE,
 };

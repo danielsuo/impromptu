@@ -1040,6 +1040,7 @@ pub fn run_conformance_with_clock(
     let active_nodes = check_active_nodes_page_and_shutdown(&mut r)?;
 
     let final_meta = r.sync_meta()?;
+    check_owner_only_delete_post_snapshot(&mut r)?;
     check_after_cursor_fenced_lifecycle(&mut r)?;
     r.cov.verify_persistent(&caps)?;
 
@@ -1649,14 +1650,14 @@ fn check_nodes_tags_and_cas(r: &mut Runner<'_>) -> Result<NodesTagsOut, String> 
     // Soft-delete conf-del and verify inline tags + deleted_node_tags capability.
     r.tick();
     let cd = r.commit_as(
-        ALICE,
+        ALPHA,
         &[Precondition::NodeVersion {
             id: "conf-del".into(),
             expected: 1,
         }],
         &[CommitOp::DeleteNode {
             id: "conf-del".into(),
-            actor: ALICE.into(),
+            actor: ALPHA.into(),
         }],
     )?;
     eq(&cd.events.len(), &1, "DeleteNode emits 1 event")?;
@@ -1686,11 +1687,11 @@ fn check_nodes_tags_and_cas(r: &mut Runner<'_>) -> Result<NodesTagsOut, String> 
     )?;
     check_deleted_node_visibility(r, &cd.events[0])?;
     let cd_again = r.commit_as(
-        ALICE,
+        ALPHA,
         &[],
         &[CommitOp::DeleteNode {
             id: "conf-del".into(),
-            actor: ALICE.into(),
+            actor: ALPHA.into(),
         }],
     )?;
     ensure(
@@ -2488,5 +2489,50 @@ fn check_after_cursor_fenced_lifecycle(r: &mut Runner<'_>) -> Result<(), String>
     patch(3, json!({ "holder_boot_id": "", "expires_at_ms": 0 }))?;
     ensure(rejected(2), "released lease rejected")?;
     eq(&r.backend.after_cursor()?, &(base + 2), "cursor unchanged after expired/released")?;
+    Ok(())
+}
+
+fn check_owner_only_delete_post_snapshot(r: &mut Runner<'_>) -> Result<(), String> {
+    r.tick();
+    r.commit_as(
+        ALICE,
+        &[],
+        &[put_node(
+            Some("conf-del-own"),
+            &["visibility:owner_only", "channel:conf-own"],
+            ALICE,
+            json!({"visibility": "owner-only", "channel": "ignored-body-ch"}),
+        )],
+    )?;
+    let del_res = r.backend.commit_as_caller(
+        ALICE,
+        &[Precondition::NodeVersion {
+            id: "conf-del-own".into(),
+            expected: 1,
+        }],
+        &[CommitOp::DeleteNode {
+            id: "conf-del-own".into(),
+            actor: ALICE.into(),
+        }],
+        &[],
+    );
+    if r.backend.is_remote_rpc() {
+        // ADR 0001: hooked remote backends at S = 0 deny unrostered owner_only deletes.
+        ensure(
+            matches!(del_res, Err(CommitError::PermissionDenied(_))),
+            format!("expected PermissionDenied deleting conf-del-own at S = 0, got {del_res:?}"),
+        )?;
+    } else {
+        let cd_own = del_res.map_err(|e| e.to_string())?;
+        eq(&cd_own.events.len(), &1, "conf-del-own emits 1 event")?;
+        let own_ev = &cd_own.events[0];
+        eq(&own_ev.payload["owner"], &json!(ALICE), "conf-del-own owner")?;
+        eq(
+            &own_ev.payload["visibility"],
+            &json!(["owner_only"]),
+            "conf-del-own normalized visibility",
+        )?;
+        eq(&own_ev.payload["channel"], &json!("conf-own"), "conf-del-own channel")?;
+    }
     Ok(())
 }

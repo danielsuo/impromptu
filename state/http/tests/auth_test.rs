@@ -329,6 +329,7 @@ async fn auth_scopes_spoofing_expiry_authorizer_fail_closed_and_cors_csrf() {
 
     let backend: Arc<dyn StoreBackend> =
         Arc::new(MemoryBackend::new().with_clock(Arc::clone(&clock)));
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let auth = Arc::new(DigestTokenAuthBackend::new("inst_test_01").with_clock(clock));
     auth.insert(
         "tok-owner",
@@ -993,6 +994,7 @@ async fn fenced_leases_blobs_and_two_phase_ops() {
     let cn = Arc::clone(&now);
     let clock: impromptu_store::ClockFn = Arc::new(move || cn.load(Ordering::Acquire));
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new().with_clock(clock));
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let auth = Arc::new(DigestTokenAuthBackend::new("inst_lb"));
     auth.insert(
         "owner",

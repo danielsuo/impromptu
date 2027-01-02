@@ -431,18 +431,7 @@ impl ReviewGate {
         if !projected.values().any(|p| !p.deleted && is_reviewable_task(&p.tags)) {
             return Ok(Output::default());
         }
-        let is_human_caller = is_human_principal(&caller);
-        let is_bare_human = caller.trim() == "human";
-        // Non-human callers already stay on the stricter !is_human path below, so skip probing.
-        let is_multi_user = if is_human_caller || is_bare_human {
-            let sf_opt = Some(sf.clone());
-            crate::commit_policy::is_effective_multi_user_state(&sf_opt)
-                .await
-                .map_err(|e| e.to_string())?
-        } else {
-            false
-        };
-        let is_human = is_human_caller || (!is_multi_user && is_bare_human);
+        let is_human = is_human_principal(&caller);
         for (task_id, proj) in &projected {
             if proj.deleted || !is_reviewable_task(&proj.tags) {
                 continue;
@@ -545,7 +534,7 @@ impl ReviewGate {
             // of pre- and post-batch effective requirements when entering/staying in a gated status
             // as a non-human caller.
             let mut tally = self.compute_tally(task_id, &meta, &ops, None, sf).await?;
-            if proj.existed && (!is_human || (self.block_self_approve && is_multi_user)) {
+            if proj.existed && (!is_human || self.block_self_approve) {
                 let prev_req = self.effective_required(&proj.prev_body, tally.prev_reviewer_count);
                 tally.required = tally.required.max(prev_req);
             }
@@ -632,8 +621,7 @@ impl ReviewGate {
                     if !is_human {
                         self.verify_fast_track_retained(&ft_ctx).await?;
                     }
-                    if (!is_human || is_multi_user)
-                        && self.is_fast_track_implementer(&ft_ctx).await?
+                    if self.is_fast_track_implementer(&ft_ctx).await?
                     {
                         return Err(format!(
                             "cannot move fast-tracked task '{task_id}' to status:done: implementer '{caller}' may not complete its own fast-tracked task"

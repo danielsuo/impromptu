@@ -1271,7 +1271,7 @@ export async function swarmDirectFetch(
     if (path === '/api/roles/pools') {
       const [pRes, sRes] = await Promise.all([
         v1QueryNodes(client, ds, ['role_pool'], sig, 200, fx),
-        v1ReadNode(client, ds, 'state:human:owner:swarm.pool.stopped', sig, fx),
+        v1ReadNode(client, ds, 'policy:swarm.pool.stopped', sig, fx),
       ]);
       if (!pRes.resp.ok) return jsonResp(pRes.resp.status, pRes.data);
       const stopDenied = sRes.resp.status === 403;

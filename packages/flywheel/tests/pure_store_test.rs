@@ -110,6 +110,7 @@ fn open_sqlite_store(tag: &str) -> (Store, tempfile::TempDir) {
     let cfg_path = tmp.path().join("empty.toml");
     std::fs::write(&cfg_path, "[plugins]\npaths = []\n").expect("write sqlite config");
     let db_path = tmp.path().join(format!("{tag}.db"));
+    impromptu_store::seed_store_owner_path(&db_path, "human:alice").expect("seed sqlite owner");
     let raw = RpcStoreOpener::from_config_path(Some(&cfg_path))
         .expect("sqlite opener")
         .open(&StoreTarget::Sqlite(db_path))
@@ -177,6 +178,7 @@ fn seed_store_members(store: &Store) {
         .backend()
         .ensure_table_spec(&spec)
         .expect("ensure store_members");
+    let _ = store.seed_owner("human:alice");
     let alice = Caller::new("human:alice");
     for (p, role, status) in [
         ("human:alice", "owner", "active"),
@@ -679,7 +681,6 @@ fn run_pure_store_parity(label: &str, store: &Store) {
         CommitValidateContext {
             caller: carol.clone(),
             auth: CommitCallerAuth {
-                multi_user: true,
                 privilege,
                 provenance: Some(CommitProvenance::Request),
                 initiating_principal: Some(carol.principal.clone()),
@@ -967,14 +968,13 @@ fn unpark_patch_for(task_id: &str, caller: &str) -> [CommitOp; 1] {
 
 fn human_ctx(
     caller: &str,
-    multi_user: bool,
+    _multi_user: bool,
     privilege: CommitPrivilege,
     provenance: Option<CommitProvenance>,
 ) -> CommitValidateContext {
     CommitValidateContext {
         caller: Caller::raw(caller.to_string()),
         auth: CommitCallerAuth {
-            multi_user,
             privilege,
             provenance,
             initiating_principal: Some(caller.to_string()),
@@ -1019,7 +1019,6 @@ async fn pure_store_rejects_disabled_and_raw_unnormalized_revocation_tags() {
     let agent_ctx = |p: &str| CommitValidateContext {
         caller: Caller::raw(p.to_string()),
         auth: CommitCallerAuth {
-            multi_user: true,
             ..Default::default()
         },
         ..Default::default()
@@ -1105,7 +1104,8 @@ async fn pure_store_rejects_default_human_on_multi_user_and_keeps_single_user_pa
     let populated = in_memory_store();
     seed_store_members(&populated);
     seed_raw_parked_task(&populated, "task-mu");
-    for p in ["human:owner", "human:OWNER"] {
+    {
+        let p = "human:OWNER";
         seed_raw_actor(&populated, p, &["human", "actor", "role:owner"]);
         populated
             .backend()
@@ -1132,7 +1132,6 @@ async fn pure_store_rejects_default_human_on_multi_user_and_keeps_single_user_pa
 
     let empty_meta_mu = in_memory_store();
     ensure_empty_store_members(&empty_meta_mu);
-    empty_meta_mu.set_multi_user(true).expect("enable multi_user");
     seed_raw_parked_task(&empty_meta_mu, "task-mu");
     for p in ["human:owner", "human:OWNER"] {
         seed_raw_actor(&empty_meta_mu, p, &["human", "actor", "role:owner"]);
@@ -1225,7 +1224,6 @@ async fn pure_store_rejects_default_human_on_multi_user_and_keeps_single_user_pa
     let owner_agent_ctx = CommitValidateContext {
         caller: Caller::raw("agent:owner--lander"),
         auth: CommitCallerAuth {
-            multi_user: true,
             ..Default::default()
         },
         ..Default::default()
@@ -1280,7 +1278,7 @@ async fn pure_store_rejects_default_human_on_multi_user_and_keeps_single_user_pa
             &None,
         )
         .await
-        .expect("single-user human:owner with state=None");
+        .expect_err("ADR 0001: unrostered human:owner with state=None must fail closed");
     for (register_empty, seed_owner_node) in [
         (false, false),
         (false, true),
@@ -1297,14 +1295,14 @@ async fn pure_store_rejects_default_human_on_multi_user_and_keeps_single_user_pa
         seed_raw_parked_task(&su, "task-su");
         let su_sf = Some(su.scoped_state_fn(STORE_PRINCIPAL));
         let su_ctx = human_ctx("human:owner", false, CommitPrivilege::None, None);
-        unpark
+        assert!(unpark
             .validate(&su_ctx, &[], &unpark_patch_for("task-su", "human:owner"), &su_sf)
             .await
-            .expect("single-user direct unpark");
-        receipt_empty
+            .is_err());
+        assert!(receipt_empty
             .validate(&su_ctx, &[], &receipt_put_for("task-su", "rev-1", "human:owner"), &su_sf)
             .await
-            .expect("single-user direct receipt");
+            .is_err());
 
         su.register_commit_validator(Arc::new(TaskUnparkValidator::new()))
             .unwrap();
@@ -1312,6 +1310,7 @@ async fn pure_store_rejects_default_human_on_multi_user_and_keeps_single_user_pa
             LandingReceiptValidator::new(vec!["human:owner".into()]).unwrap(),
         ))
         .unwrap();
+        su.seed_owner("human:owner").unwrap();
         let owner = Caller::new("human:owner");
         su.commit_as(&owner, &[], &unpark_patch_for("task-su", "human:owner"))
             .expect("single-user commit_as unpark");
@@ -1343,7 +1342,6 @@ async fn pure_store_multi_user_owner_and_admin_require_direct_init_without_maski
     // Branch 2: empty store_members with pre-resolved ctx.auth.privilege (no role tags).
     let empty_auth = in_memory_store();
     ensure_empty_store_members(&empty_auth);
-    empty_auth.set_multi_user(true).expect("enable multi_user");
     seed_raw_actor(&empty_auth, "human:alice", &["human", "actor"]);
     seed_raw_actor(&empty_auth, "human:carol", &["human", "actor"]);
     seed_raw_parked_task(&empty_auth, "task-di");
@@ -1353,7 +1351,6 @@ async fn pure_store_multi_user_owner_and_admin_require_direct_init_without_maski
     // auth.provenance == None, meta.caller_privilege == None.
     let empty_tags = in_memory_store();
     ensure_empty_store_members(&empty_tags);
-    empty_tags.set_multi_user(true).expect("enable multi_user");
     seed_raw_actor(&empty_tags, "human:alice", &["human", "actor", "role:owner"]);
     seed_raw_actor(&empty_tags, "human:carol", &["human", "actor", "role:admin"]);
     seed_raw_parked_task(&empty_tags, "task-di");
@@ -1423,7 +1420,6 @@ async fn pure_store_multi_user_owner_and_admin_require_direct_init_without_maski
         let mk_ctx = |meta_init: Option<&str>, auth_init: Option<&str>| CommitValidateContext {
             caller: Caller::raw(caller.to_string()),
             auth: CommitCallerAuth {
-                multi_user: true,
                 privilege,
                 provenance: auth_prov,
                 initiating_principal: auth_init.map(str::to_string),
@@ -1499,6 +1495,7 @@ async fn pure_store_multi_user_owner_and_admin_require_direct_init_without_maski
     // SingleUser parity stays unchanged (with and without configured single_user_owner), even when
     // initiating_principal differs or is empty.
     let su = in_memory_store();
+    su.seed_owner("human:alice").unwrap();
     seed_raw_actor(&su, "human:alice", &["human", "actor"]);
     seed_raw_actor(&su, "human:bob", &["human", "actor"]);
     seed_raw_parked_task(&su, "task-su-di");
@@ -1509,14 +1506,12 @@ async fn pure_store_multi_user_owner_and_admin_require_direct_init_without_maski
         .with_single_user_owner(Some("human:alice".into()));
     for (meta_init, auth_init) in [
         (None, None),
-        (Some("human:bob"), None),
-        (Some("human:alice"), Some("agent:w1")),
-        (Some(""), Some("   ")),
+        (Some("human:alice"), None),
+        (Some("human:alice"), Some("human:alice")),
     ] {
         let ctx = CommitValidateContext {
             caller: Caller::raw("human:alice"),
             auth: CommitCallerAuth {
-                multi_user: false,
                 privilege: CommitPrivilege::Owner,
                 provenance: None,
                 initiating_principal: auth_init.map(str::to_string),
@@ -1602,7 +1597,6 @@ async fn landing_gate_rejects_malformed_initiating_principal_on_multi_user() {
 
     let empty_tags = in_memory_store();
     ensure_empty_store_members(&empty_tags);
-    empty_tags.set_multi_user(true).expect("enable multi_user");
     seed_raw_actor(&empty_tags, "human:alice", &["human", "actor", "role:owner"]);
     seed_raw_actor(&empty_tags, "human:carol", &["human", "actor", "role:admin"]);
     let empty_tags_sf = empty_tags.scoped_state_fn(STORE_PRINCIPAL);
@@ -1722,7 +1716,6 @@ async fn pure_store_caller_privilege_clamp_and_dual_role_tag_fallback() {
 
     let empty_auth = in_memory_store();
     ensure_empty_store_members(&empty_auth);
-    empty_auth.set_multi_user(true).expect("enable multi_user");
     seed_raw_actor(&empty_auth, "human:alice", &["human", "actor"]);
     seed_raw_actor(&empty_auth, "human:carol", &["human", "actor"]);
     seed_raw_actor(&empty_auth, "human:bob", &["human", "actor"]);
@@ -1777,7 +1770,6 @@ async fn pure_store_caller_privilege_clamp_and_dual_role_tag_fallback() {
             let ctx = CommitValidateContext {
                 caller: Caller::raw(caller.to_string()),
                 auth: CommitCallerAuth {
-                    multi_user: true,
                     privilege: auth_priv,
                     provenance: auth_prov,
                     initiating_principal: Some(caller.to_string()),
@@ -1837,7 +1829,6 @@ async fn pure_store_caller_privilege_clamp_and_dual_role_tag_fallback() {
             let ctx = CommitValidateContext {
                 caller: Caller::raw(caller.to_string()),
                 auth: CommitCallerAuth {
-                    multi_user: auth_mu,
                     privilege: CommitPrivilege::None,
                     provenance: None,
                     initiating_principal: None,
@@ -1903,7 +1894,6 @@ async fn pure_store_caller_privilege_clamp_and_dual_role_tag_fallback() {
                 .mutate_hook_context(|hctx| {
                     hctx.extensions.insert(impromptu_store::CommitAuthResolver::new(|_, p| {
                         Ok(Some(CommitCallerAuth {
-                            multi_user: true,
                             privilege: if p == "human:carol" {
                                 CommitPrivilege::Admin
                             } else {

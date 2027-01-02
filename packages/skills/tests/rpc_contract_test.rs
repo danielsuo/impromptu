@@ -1349,7 +1349,7 @@ async fn m1_3j_oop_loopback_pg_parity_scoped_auth_remote_shared_and_uid_redactio
         ChannelPromptFiles, DynamicSkillPaths, RoleSkillBindings, SkillEntry, SkillsState,
     };
     use impromptu_core::state::{
-        Caller, ColSpec, ColType, CommitError, CommitOp, CommitResult, Handle, NodePutReq,
+        Caller, CommitError, CommitOp, CommitResult, Handle, NodePutReq,
         Precondition, StoreBackend, StoreRead, StoreReadResult, StoreSubscription, TableQuery,
         TableSchema, TableSpec,
     };
@@ -1824,18 +1824,7 @@ async fn m1_3j_oop_loopback_pg_parity_scoped_auth_remote_shared_and_uid_redactio
         let counts = Arc::new(Counts::default());
         let be = Arc::new(SpyBackend { inner: Arc::new(MemoryBackend::new()), counts });
         let st = Store::from_backend_unhooked(Arc::clone(&be.inner) as _);
-        st.ensure_table_spec(&TableSpec {
-            name: "store_members".into(),
-            primary_key: "principal".into(),
-            columns: vec![
-                ColSpec::new("principal", ColType::Text),
-                ColSpec::new("role", ColType::Text),
-                ColSpec::new("status", ColType::Text),
-            ],
-            indexes: Vec::new(),
-            versioned: true,
-        })
-        .unwrap();
+        st.seed_owner("human:owner").unwrap();
         let sock = tmp.path().join(format!("pg_ok_{idx}.sock"));
         let (_ro, srv) = spawn_server(&sock, sec, target, be, true);
         let cfg = tmp.path().join(format!("pg_ok_{idx}.toml"));
@@ -2899,8 +2888,9 @@ async fn standalone_oop_skills_binary_bridges_over_store_reverse_rpc_and_fails_c
             .unwrap()
             .is_some());
 
-        // Mid-session MultiUser flip suppresses dirty sync.
-        raw.set_multi_user(true).unwrap();
+        // Mid-session S = 1 -> 2 shared-roster flip suppresses dirty sync.
+        raw.seed_owner("human:alice").unwrap();
+        raw.seed_owner("human:bob").unwrap();
         stats.reset();
         let dirty = SkillsState {
             loaded_count: 1,
@@ -2926,7 +2916,7 @@ async fn standalone_oop_skills_binary_bridges_over_store_reverse_rpc_and_fails_c
         )
         .await
         .unwrap();
-        assert!(stats.meta_reads.load(Ordering::SeqCst) >= 1);
+        assert_eq!(stats.meta_reads.load(Ordering::SeqCst), 0);
         assert_eq!(stats.commits.load(Ordering::SeqCst), 0);
         assert!(raw
             .try_table_get::<impromptu_skills::store::Skill>("post-flip")
@@ -2952,17 +2942,30 @@ async fn standalone_oop_skills_binary_bridges_over_store_reverse_rpc_and_fails_c
         raw.commit_as(
             &Caller::store(),
             &[],
-            &[CommitOp::TablePut {
-                table: STORE_MEMBERS_TABLE.into(),
-                pk: "human:alice".into(),
-                values: BTreeMap::from([
-                    ("principal".into(), SqlVal::Text("human:alice".into())),
-                    ("role".into(), SqlVal::Text("owner".into())),
-                    ("status".into(), SqlVal::Text("active".into())),
-                ]),
-                actor: "store".into(),
-                silent: true,
-            }],
+            &[
+                CommitOp::TablePut {
+                    table: STORE_MEMBERS_TABLE.into(),
+                    pk: "human:alice".into(),
+                    values: BTreeMap::from([
+                        ("principal".into(), SqlVal::Text("human:alice".into())),
+                        ("role".into(), SqlVal::Text("owner".into())),
+                        ("status".into(), SqlVal::Text("active".into())),
+                    ]),
+                    actor: "store".into(),
+                    silent: true,
+                },
+                CommitOp::TablePut {
+                    table: STORE_MEMBERS_TABLE.into(),
+                    pk: "human:bob".into(),
+                    values: BTreeMap::from([
+                        ("principal".into(), SqlVal::Text("human:bob".into())),
+                        ("role".into(), SqlVal::Text("member".into())),
+                        ("status".into(), SqlVal::Text("active".into())),
+                    ]),
+                    actor: "store".into(),
+                    silent: true,
+                },
+            ],
         )
         .unwrap();
         stats.reset();

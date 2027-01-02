@@ -1054,9 +1054,7 @@ pub fn actor_delete_with_report(
         }
     }
     if store.ensure_table(&crate::edges::WatcherCursor::SCHEMA).is_ok() {
-        let defer = !is_store
-            && actor_str != actor_id
-            && impromptu_core::state::is_effective_multi_user_backend(store)?;
+        let defer = !is_store && actor_str != actor_id;
         let actor = if defer { Caller::store().principal } else { actor_str.clone() };
         let op = CommitOp::TableDelete {
             table: "watcher_cursors".into(),

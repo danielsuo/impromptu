@@ -634,32 +634,12 @@ pub fn validate_caller_principal(field: &str, raw: &str) -> Result<String, Commi
     canonical_caller_principal(t).map_err(CommitError::Validation)
 }
 
-// Phase 1b deletion: legacy multi-user principal validator that additionally
-// forbids `DEFAULT_HUMAN_PRINCIPAL`; replace with `validate_caller_principal`.
-pub fn validate_multi_user_principal(field: &str, raw: &str) -> Result<String, CommitError> {
-    let t = raw.trim();
-    if t.is_empty() || t == OMITTED_ACTOR {
-        return Err(CommitError::PermissionDenied(format!(
-            "permission denied: {field} is required on multi-user store"
-        )));
-    }
-    if t.eq_ignore_ascii_case("human") {
-        return Err(CommitError::PermissionDenied(format!(
-            "permission denied: bare 'human' {field} is forbidden on multi-user store"
-        )));
-    }
-    if t.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
-        return Err(CommitError::PermissionDenied(format!(
-            "permission denied: default '{DEFAULT_HUMAN_PRINCIPAL}' {field} is forbidden on multi-user store"
-        )));
-    }
-    canonical_caller_principal(t).map_err(CommitError::Validation)
-}
-
-pub fn validate_multi_user_commit(caller: Option<&str>, ops: &[CommitOp]) -> Result<(), CommitError> {
+/// Validates `caller` (when provided) and every op `owner`/`actor` principal
+/// unconditionally using [`validate_caller_principal`] (ADR 0001 §4.1).
+pub fn validate_commit_actors(caller: Option<&str>, ops: &[CommitOp]) -> Result<(), CommitError> {
     let has_valid_caller = match caller {
         Some(c) => {
-            validate_multi_user_principal("caller", c)?;
+            validate_caller_principal("caller", c)?;
             true
         }
         None => false,
@@ -670,7 +650,7 @@ pub fn validate_multi_user_commit(caller: Option<&str>, ops: &[CommitOp]) -> Res
                 if id.is_some() && owner == OMITTED_ACTOR && has_valid_caller {
                     continue;
                 }
-                validate_multi_user_principal("owner", owner)?;
+                validate_caller_principal("owner", owner)?;
             }
             CommitOp::PatchNode { actor, .. }
             | CommitOp::DeleteNode { actor, .. }
@@ -682,20 +662,11 @@ pub fn validate_multi_user_commit(caller: Option<&str>, ops: &[CommitOp]) -> Res
             | CommitOp::TablePut { actor, .. }
             | CommitOp::TablePatch { actor, .. }
             | CommitOp::TableDelete { actor, .. } => {
-                validate_multi_user_principal("actor", actor)?;
+                validate_caller_principal("actor", actor)?;
             }
         }
     }
     Ok(())
-}
-
-pub fn effective_fallback_caller(caller: &str) -> &str {
-    let t = caller.trim();
-    if t.is_empty() || t == OMITTED_ACTOR {
-        DEFAULT_HUMAN_PRINCIPAL
-    } else {
-        caller
-    }
 }
 
 pub fn stamp_ops_for_caller(caller: &str, ops: &[CommitOp]) -> Vec<CommitOp> {
@@ -2010,15 +1981,16 @@ mod tests {
             owner: OMITTED_ACTOR.into(),
             body: json!({}),
         }];
-        assert!(validate_multi_user_commit(Some("human:alice"), &update).is_ok());
-        assert!(validate_multi_user_commit(None, &update).is_err());
+        assert!(validate_commit_actors(Some("human:alice"), &update).is_ok());
+        assert!(validate_commit_actors(Some("human:owner"), &update).is_ok());
+        assert!(validate_commit_actors(None, &update).is_err());
         let create = [CommitOp::PutNode {
             id: None,
             tags: vec![],
             owner: OMITTED_ACTOR.into(),
             body: json!({}),
         }];
-        assert!(validate_multi_user_commit(Some("human:alice"), &create).is_err());
+        assert!(validate_commit_actors(Some("human:alice"), &create).is_err());
     }
 
     #[tokio::test]

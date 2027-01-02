@@ -1925,7 +1925,7 @@ pub(crate) fn collect_incoming_descendant_ids(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use impromptu_core::state::{CommitOp, Handle, OMITTED_ACTOR};
+    use impromptu_core::state::{CommitOp, Handle};
     use impromptu_store::MemoryBackend;
     use serde_json::json;
     use tempfile::TempDir;
@@ -2072,7 +2072,7 @@ mod tests {
                 &[CommitOp::PutNode {
                     id: Some("n1".into()),
                     tags: vec!["doc".into()],
-                    owner: OMITTED_ACTOR.into(),
+                    owner: "human:alice".into(),
                     body: json!({"v": 1}),
                 }],
             )
@@ -2109,7 +2109,7 @@ mod tests {
                 &[CommitOp::PutNode {
                     id: Some("n2".into()),
                     tags: vec!["acl".into()],
-                    owner: OMITTED_ACTOR.into(),
+                    owner: "human:alice".into(),
                     body: json!({"v": 2}),
                 }],
             )

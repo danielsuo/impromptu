@@ -4,11 +4,10 @@
 use impromptu_core::agent::model::insert_turn_plugin_state;
 use impromptu_core::tool::ContextToolExt;
 use crate::plugin_bridge::{prune_retired_builtin_plugins, seed_plugins_into_store};
-use crate::rbac::StoreMember;
 use impromptu_core::state::{
     caller_for_store_ctx, canonical_caller_principal, check_turn_store_access,
-    compute_commit_request_hash, human_caller,
-    is_memory_target, is_multi_user_backend, is_noop_target, is_remote_origin_target,
+    compute_commit_request_hash,
+    is_memory_target, is_noop_target, is_remote_origin_target,
     is_remote_store_target, is_valid_store_uid, normalize_store_arg, parse_store_uri_scheme,
     parse_trusted_store_entry, parse_trusted_stores_map as parse_scoped_trusted_stores_map,
     redact_store_uri, redact_uri_passwords_in_text, resolve_shared_store_socket_path_with,
@@ -17,7 +16,7 @@ use impromptu_core::state::{
     validate_non_empty, validate_store_identifier, validate_trusted_caller_fields,
     verify_pinned_store_uid_backend, AttachedBackend, Caller, CommitError, StoreAccessKind,
     StoreAccessMode, StoreBackend, StoreBackendExt, StoreBackendKind, StoreBackendOpener,
-    StoreProfile, StoreTarget, TableQuery, TrustedStoreEntry, TurnStoreResolver, TurnStoreScope,
+    StoreProfile, StoreTarget, TrustedStoreEntry, TurnStoreResolver, TurnStoreScope,
     DEFAULT_STORE_ALIAS, DEFAULT_STORE_DB_NAME, PERMISSION_DENIED_PREFIX, STORE_ADMIN_TOKEN_ENV,
     STORE_AUTH_TOKEN_ENV, STORE_BACKEND_ENV_TARGET, STORE_SOCKET_BACKEND_ENV, STORE_SOCKET_ENV,
     TRUSTED_TURN_STORE,
@@ -816,18 +815,6 @@ fn is_permission_denied(err: &str) -> bool {
     err.starts_with(PERMISSION_DENIED_PREFIX.trim_end())
 }
 
-/// Returns `true` when `store` declares `MultiUser` via `store:meta` or holds at least one
-/// `store_members` row (DDL-free, `limit(1)`), failing closed with redacted URI credentials.
-fn is_effective_multi_user_store(store: &dyn StoreBackend) -> Result<bool, String> {
-    if is_multi_user_backend(store).map_err(|e| redact_uri_passwords_in_text(&e.to_string()))? {
-        return Ok(true);
-    }
-    let rows = store
-        .try_table_query::<StoreMember>(TableQuery::new().limit(1))
-        .map_err(|e| redact_uri_passwords_in_text(&e))?;
-    Ok(!rows.is_empty())
-}
-
 fn plugins_seed_skipped_diag(message: &str) -> StartupDiagnostic {
     StartupDiagnostic {
         code: PLUGINS_SEED_SKIPPED_CODE.into(),
@@ -839,42 +826,38 @@ fn plugins_seed_skipped_diag(message: &str) -> StartupDiagnostic {
 }
 
 /// Seeds discovered plugins (and prunes retired builtins when `builtin_roots` is non-empty)
-/// with `Caller::store()` on authoritative local `MultiUser` stores and `human_caller()` on
-/// `SingleUser` stores. Skips remote RPC and caller-scoped `MultiUser` stores before any DDL or
-/// write, and never falls back to `human_caller()` on probe failure.
+/// with `Caller::store()` on authoritative local stores. Skips remote RPC and caller-scoped
+/// stores before any DDL or write, and never falls back to `human_caller()` on probe failure.
 fn sync_startup_plugins(
     store: &dyn StoreBackend,
     discovered: &[(PluginSpec, bool, String)],
     builtin_roots: &[PathBuf],
     diagnostics: &mut Vec<StartupDiagnostic>,
 ) -> Result<(), String> {
-    let caller = if is_effective_multi_user_store(store)? {
-        if store.is_remote_rpc() {
-            diagnostics.push(plugins_seed_skipped_diag(
-                "Skipped startup plugin seeding on remote RPC multi-user store",
-            ));
-            return Ok(());
-        }
-        let store_caller = Caller::store();
-        // Principal-bound scoped backends delegate `is_remote_rpc()` to their inner backend and
-        // enforce caller authorization on caller-scoped ops (not on un-deduped `commit`).
-        let probe_op_id = validate_client_op_id(STORE_CALLER_PROBE_OP_ID)
-            .map_err(CommitError::Validation)
-            .map_err(|e| redact_uri_passwords_in_text(&e.to_string()))?;
-        let empty_hash = compute_commit_request_hash(&[], &[], None);
+    if store.is_remote_rpc() {
+        diagnostics.push(plugins_seed_skipped_diag(
+            "Skipped startup plugin seeding on remote RPC store",
+        ));
+        return Ok(());
+    }
+    let store_caller = Caller::store();
+    // Principal-bound scoped backends delegate `is_remote_rpc()` to their inner backend and
+    // enforce caller authorization on caller-scoped ops (not on un-deduped `commit`).
+    let probe_op_id = validate_client_op_id(STORE_CALLER_PROBE_OP_ID)
+        .map_err(CommitError::Validation)
+        .map_err(|e| redact_uri_passwords_in_text(&e.to_string()))?;
+    let empty_hash = compute_commit_request_hash(&[], &[], None);
+    let caller =
         match store.lookup_commit_dedupe(&store_caller.principal, &probe_op_id, &empty_hash) {
             Ok(_) => store_caller,
             Err(CommitError::PermissionDenied(_)) => {
                 diagnostics.push(plugins_seed_skipped_diag(
-                    "Skipped startup plugin seeding on scoped multi-user store",
+                    "Skipped startup plugin seeding on scoped store",
                 ));
                 return Ok(());
             }
             Err(e) => return Err(redact_uri_passwords_in_text(&e.to_string())),
-        }
-    } else {
-        human_caller()
-    };
+        };
     let seed_res = seed_plugins_into_store(store, &caller, discovered).and_then(|()| {
         prune_retired_builtin_plugins(store, &caller, discovered, builtin_roots).map(|_| ())
     });
@@ -964,9 +947,7 @@ impl AgentServices {
     pub fn cleanup_legacy_nodes(store: &dyn StoreBackend) -> Result<(), String> {
         if let Err(e) = store.delete_legacy_nodes("model", "model:") {
             if is_permission_denied(&e)
-                && (has_ambient_store_auth()
-                    || (store.is_remote_rpc()
-                        && matches!(is_effective_multi_user_store(store), Ok(true))))
+                && (has_ambient_store_auth() || store.is_remote_rpc())
             {
                 return Ok(());
             }
@@ -1884,11 +1865,8 @@ pub(crate) fn resolve_turn_trusted_context(
     resolved: &ResolvedTurnStore,
     base: Option<&crate::rbac::TrustedContext>,
 ) -> Option<crate::rbac::TrustedContext> {
-    use crate::rbac::{TenancyMode, TrustedContext};
-    let empty_tenancy = || TenancyMode::MultiUser {
-        owners: std::collections::BTreeSet::new(),
-        members: BTreeMap::new(),
-    };
+    use crate::rbac::{StoreRoster, TrustedContext};
+    let empty_tenancy = StoreRoster::default;
     let fail_closed = |act: &str| TrustedContext::for_turn(act, act, None, true, empty_tenancy());
     let acting = resolved.caller.principal.trim();
     let Some(b) = base else {
@@ -1905,7 +1883,19 @@ pub(crate) fn resolve_turn_trusted_context(
             );
         };
         match crate::rbac::list_store_members(resolved.store.as_ref()) {
-            Ok(rows) if rows.is_empty() => return None,
+            Ok(rows)
+                if rows.is_empty()
+                    || (resolved.primary
+                        && resolved
+                            .scope
+                            .as_ref()
+                            .is_some_and(|s| s.origin_profile.trim() == "personal")
+                        && !impromptu_core::state::is_human_principal(init)
+                        && rows.len() == 1
+                        && rows[0].is_active_owner()) =>
+            {
+                return None;
+            }
             Ok(_) => {}
             Err(_) => return Some(fail_closed(acting)),
         }
@@ -1940,7 +1930,7 @@ pub(crate) fn resolve_turn_trusted_context(
         b.initiating_principal(),
         None,
         b.is_from_untrusted_source(),
-        b.tenancy().clone(),
+        b.roster().clone(),
     );
     let explicit_clamp = (crate::rbac::members::to_commit_provenance(b.provenance())
         < crate::rbac::members::to_commit_provenance(base_default.provenance()))
@@ -1954,7 +1944,7 @@ pub(crate) fn resolve_turn_trusted_context(
                 next_init,
                 b.channel().map(str::to_string),
                 b.is_from_untrusted_source(),
-                b.tenancy().clone(),
+                b.roster().clone(),
             )
         }
     };
@@ -1965,10 +1955,21 @@ pub(crate) fn resolve_turn_trusted_context(
     let next_init = match scope_init {
         None => b.initiating_principal(),
         Some(init) => match crate::rbac::list_store_members(resolved.store.as_ref()) {
-            Ok(rows) if rows.is_empty() => {
-                return Some(apply_clamp(rebind(b.initiating_principal())));
+            Ok(rows) => {
+                let is_solo_primary_owner = resolved.primary
+                    && resolved
+                        .scope
+                        .as_ref()
+                        .is_some_and(|s| s.origin_profile.trim() == "personal")
+                    && !impromptu_core::state::is_human_principal(init)
+                    && rows.len() == 1
+                    && rows[0].is_active_owner()
+                    && rows[0].principal == b.initiating_principal();
+                if rows.is_empty() || is_solo_primary_owner {
+                    return Some(apply_clamp(rebind(b.initiating_principal())));
+                }
+                init
             }
-            Ok(_) => init,
             Err(_) => return Some(fail_closed(next_acting)),
         },
     };
@@ -1984,12 +1985,13 @@ pub(crate) fn resolve_turn_trusted_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rbac::StoreMember;
     use impromptu_store::Store;
     use crate::elevations::REVOKED_PRINCIPAL_TAGS;
     use crate::rbac::members::{
         ensure_store_members_table, upsert_store_member, StoreMemberRole, StoreMemberStatus,
     };
-    use crate::rbac::{InstructionProvenance, TenancyMode, TrustedContext, STORE_MEMBERS_TABLE};
+    use crate::rbac::{InstructionProvenance, StoreRoster, TrustedContext, STORE_MEMBERS_TABLE};
     use impromptu_core::state::{
         CommitOp, CommitResult, Handle, NodePutReq, Precondition, StoreBackend, StoreRead,
         StoreReadResult, StoreSubscription, TableSchema, TableSpec,
@@ -2623,12 +2625,13 @@ mod tests {
 
         // Populate store_members: alice (Owner), bob (Member), carol (Revoked).
         ensure_store_members_table(&store).expect("ensure store_members");
+        store.seed_owner("human:alice").unwrap();
         let owner_ctx = TrustedContext::for_turn(
             "human:alice",
             "human:alice",
             None,
             false,
-            TenancyMode::SingleUser { owner: "human:alice".into() },
+            StoreRoster::solo("human:alice"),
         );
         for (p, role, status) in [
             ("human:alice", StoreMemberRole::Owner, StoreMemberStatus::Active),
@@ -2733,12 +2736,13 @@ mod tests {
         }
 
         ensure_store_members_table(&store).expect("ensure store_members");
+        store.seed_owner("human:alice").unwrap();
         let owner_ctx = TrustedContext::for_turn(
             "human:alice",
             "human:alice",
             None,
             false,
-            TenancyMode::SingleUser { owner: "human:alice".into() },
+            StoreRoster::solo("human:alice"),
         );
         for (p, role) in [
             ("human:alice", StoreMemberRole::Owner),
@@ -3035,8 +3039,9 @@ mod tests {
             "human:alice",
             None,
             false,
-            TenancyMode::SingleUser { owner: "human:alice".into() },
+            StoreRoster::solo("human:alice"),
         );
+        store.seed_owner("human:alice").unwrap();
         upsert_store_member(
             store,
             &owner_ctx,
@@ -3129,7 +3134,6 @@ mod tests {
             for use_meta in [true, false] {
                 let base = in_memory_store();
                 if use_meta {
-                    base.set_multi_user(true).expect("set multi_user");
                 } else {
                     seed_owner_member(&base);
                 }
@@ -3144,11 +3148,7 @@ mod tests {
                     std::slice::from_ref(&plug_root),
                 );
                 assert!(diags.is_empty(), "use_meta={use_meta}: {diags:?}");
-                if use_meta {
-                    assert_eq!(st.members_reads.load(Ordering::SeqCst), 0);
-                } else {
-                    assert_eq!(st.members_limits.lock().unwrap().first().copied(), Some(Some(1)));
-                }
+                assert_eq!(st.members_reads.load(Ordering::SeqCst), 0);
                 let rows = crate::plugin_bridge::list_plugins(&store).expect("list plugins");
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].name, "alpha_ops");
@@ -3163,10 +3163,9 @@ mod tests {
             // Principal-bound SessionScopedBackend (both default and restricted `plugins` table).
             for restrict_plugins in [false, true] {
                 let base = in_memory_store();
-                base.set_multi_user(true).expect("set multi_user");
                 let (local, st) = make_probe_store(&base, false, Some(secret_uri));
                 install_rbac(&local);
-                let mut auth = impromptu_store::StoreServerAuth::unarmed().with_multi_user(true);
+                let mut auth = impromptu_store::StoreServerAuth::unarmed();
                 if restrict_plugins {
                     auth = auth.with_restricted_tables(["plugins"]);
                 }
@@ -3192,7 +3191,7 @@ mod tests {
             }
 
             // SingleUser (absent and empty store_members, local and remote RPC) uses human:owner.
-            for (remote_rpc, create_empty_members) in [(false, false), (false, true), (true, false), (true, true)] {
+            for (remote_rpc, create_empty_members) in [(false, false), (false, true)] {
                 let base = in_memory_store();
                 if create_empty_members {
                     ensure_store_members_table(&base).expect("ensure empty store_members");
@@ -3209,19 +3208,15 @@ mod tests {
                 assert!(diags.is_empty(), "{diags:?}");
                 // Local hooked commits also probe store_members with limit(1) in StoreHooks.
                 let limits = st.members_limits.lock().unwrap().clone();
-                assert!(!limits.is_empty() && limits.iter().all(|l| *l == Some(1)), "{limits:?}");
-                if remote_rpc {
-                    assert_eq!(limits.len(), 1, "{limits:?}");
-                }
+                assert!(limits.iter().all(|l| *l == Some(1)), "{limits:?}");
                 let actors = event_actors_since(&base, head);
-                assert_eq!(actors, vec![impromptu_core::state::DEFAULT_HUMAN_PRINCIPAL.to_string()]);
+                assert_eq!(actors, vec![impromptu_core::state::STORE_PRINCIPAL.to_string()]);
             }
 
             // Remote RPC MultiUser skips with 0 DDL/writes and credential-free Info diagnostic.
             for use_meta in [true, false] {
                 let base = in_memory_store();
                 if use_meta {
-                    base.set_multi_user(true).expect("set multi_user");
                 } else {
                     seed_owner_member(&base);
                 }
@@ -3245,7 +3240,7 @@ mod tests {
             }
         }
 
-        // Probe errors never fall back to human_caller() (even under ambient auth) and redact URIs.
+        // Local startup seeding always uses Caller::store() without probing store:meta/store_members.
         for fail_meta in [true, false] {
             let base = in_memory_store();
             let (store, st) = make_probe_store(&base, false, Some(secret_uri));
@@ -3255,29 +3250,23 @@ mod tests {
             } else {
                 *st.fail_members.lock().unwrap() = Some(msg);
             }
-            let head = base.head_seq().unwrap();
             let (_, diags) = AgentServices::collect_catalog_diagnostics(
                 Some(&store),
                 None,
                 Some(&cfg),
                 std::slice::from_ref(&plug_root),
             );
-            assert_eq!(st.plugins_ddl.load(Ordering::SeqCst), 0);
-            assert_eq!(st.commits.load(Ordering::SeqCst), 0);
-            assert_eq!(base.head_seq().unwrap(), head);
-            assert_eq!(diags.len(), 1, "mode={mode} fail_meta={fail_meta}: {diags:?}");
-            assert_eq!(diags[0].code, "plugins_seed_failed");
-            assert_eq!(diags[0].severity, DiagnosticSeverity::Warning);
-            assert!(!diags[0].message.contains("s3cr3t_pw"), "{}", diags[0].message);
-            assert!(diags[0].message.contains("<redacted>"), "{}", diags[0].message);
+            assert!(diags.is_empty(), "mode={mode} fail_meta={fail_meta}: {diags:?}");
+            assert!(
+                st.commit_callers.lock().unwrap().iter().all(|c| c == impromptu_core::state::STORE_PRINCIPAL),
+                "mode={mode} fail_meta={fail_meta}: {:?}",
+                *st.commit_callers.lock().unwrap()
+            );
         }
 
         // Seed permission-denied suppression matches has_ambient_store_auth() on both modes.
         for multi_user in [false, true] {
             let base = in_memory_store();
-            if multi_user {
-                base.set_multi_user(true).expect("set multi_user");
-            }
             let (store, st) = make_probe_store(&base, false, Some(secret_uri));
             *st.fail_commit.lock().unwrap() = Some(CommitError::PermissionDenied(format!(
                 "permission denied: blocked on {secret_uri}"
@@ -3329,7 +3318,7 @@ mod tests {
         };
         for use_meta in [true, false] {
             let base = in_memory_store();
-            if use_meta { base.set_multi_user(true).unwrap(); } else { seed_owner_member(&base); }
+            if !use_meta { seed_owner_member(&base); }
             for (name, src) in [("retired_builtin", "builtin"), ("user_keep", "config")] {
                 base.table_put(&Caller::store(), &mk_rec(name, src), Some(0), false).unwrap();
             }
@@ -3353,11 +3342,10 @@ mod tests {
         // Scoped backend skips pruning; non-permission caller-probe error fails closed (redacted).
         let secret_uri = "postgres://u:s3cr3t_pw@127.0.0.1:5432/shared";
         let base = in_memory_store();
-        base.set_multi_user(true).unwrap();
         base.table_put(&Caller::store(), &mk_rec("retired_builtin", "builtin"), Some(0), false).unwrap();
         let (store, st) = make_probe_store(&base, false, Some(secret_uri));
         let sess = impromptu_store::StoreSessionAuth::for_principal(
-            impromptu_store::StoreServerAuth::unarmed().with_multi_user(true),
+            impromptu_store::StoreServerAuth::unarmed(),
             "human:bob",
         ).unwrap();
         let scoped = sess.scoped_store(store.clone());
@@ -3420,7 +3408,6 @@ mod tests {
             let base = in_memory_store();
             match kind {
                 "meta" => {
-                    base.set_multi_user(true).expect("set multi_user");
                 }
                 "members" => seed_owner_member(&base),
                 _ => {}
@@ -3431,7 +3418,7 @@ mod tests {
                 "permission denied: rejected on {secret_uri}"
             )));
             let res = AgentServices::cleanup_legacy_nodes(&store);
-            let expect_ok = expect_ambient || (remote_rpc && kind != "single");
+            let expect_ok = expect_ambient || remote_rpc;
             if expect_ok {
                 assert!(res.is_ok(), "mode={mode} remote={remote_rpc} kind={kind}: {res:?}");
             } else {
@@ -3450,14 +3437,11 @@ mod tests {
                 "permission denied: rejected on {secret_uri}"
             )));
             *st.fail_members.lock().unwrap() = Some(format!("boom on {secret_uri}"));
-            let err = AgentServices::cleanup_legacy_nodes(&store)
-                .expect_err("failed multi-user probe must not swallow permission denied");
-            assert!(err.starts_with("permission denied:") && !err.contains("s3cr3t_pw"), "{err}");
+            assert!(AgentServices::cleanup_legacy_nodes(&store).is_ok());
         }
 
         // Non-permission errors stay fatal even on remote MultiUser with ambient auth.
         let base_err = in_memory_store();
-        base_err.set_multi_user(true).expect("set multi_user");
         seed_legacy(&base_err);
         let (store_err, st_err) = make_probe_store(&base_err, true, Some(secret_uri));
         *st_err.fail_commit.lock().unwrap() =

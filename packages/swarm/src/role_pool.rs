@@ -36,7 +36,7 @@ use impromptu_core::state::{
     opt_trimmed_str, Caller, CommitOp, Node, NodePutReq, StoreRead, StoreReadResult,
     STORE_PRINCIPAL,
 };
-use impromptu_core::state::{format_state_node_id, human_caller, truncate_preview_chars, StoreBackend, StoreBackendExt};
+use impromptu_core::state::{format_state_node_id, truncate_preview_chars, StoreBackend, StoreBackendExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -50,7 +50,6 @@ pub const MAX_ROLE_RUN_RECEIPTS: usize = 32;
 pub const MAX_ENV_PROMPT_BYTES: usize = 65_536;
 const MAX_COMMAND_SUMMARY_CHARS: usize = 160;
 const MAX_POOL_PRINCIPAL_LEN: usize = 64;
-const TAG_STATE: &str = "state";
 const TAG_PREFIX_POOL: &str = "pool:";
 const TAG_PREFIX_FORK_OF: &str = "fork_of:";
 
@@ -60,10 +59,10 @@ pub const EVENT_ROLE_FAILED: &str = "role_pool.failed";
 pub const EVENT_ROLE_ESCALATED: &str = "role_pool.escalated";
 pub const EVENT_ROLE_POOL_STOPPED: &str = "role_pool.stopped";
 pub const EVENT_ROLE_POOL_RESUMED: &str = "role_pool.resumed";
-/// Canonical `state:human:owner:*` node storing rollback-safe per-pool operator stop latches and
-/// deleted-synthesized-default pool suppressions (mirrors `STATE_TASK_DISPATCH_PAUSE`, writable
-/// over Store RPC by `human_caller()` after admin gating, and avoids new TOML keys).
-pub const STATE_ROLE_POOL_STOPPED_NODE_ID: &str = "state:human:owner:swarm.pool.stopped";
+/// Canonical Store-scoped policy node storing rollback-safe per-pool operator stop latches and
+/// deleted-synthesized-default pool suppressions (ADR 0001 §5.4, tagged `kind:policy`, writable
+/// by Store `Owner`/`Admin` or `store`, avoiding new TOML keys).
+pub const STATE_ROLE_POOL_STOPPED_NODE_ID: &str = "policy:swarm.pool.stopped";
 const ROLE_POOL_CONTROL_CAS_RETRIES: usize = 4;
 
 static NEXT_TRACE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -2731,6 +2730,7 @@ pub fn role_pool_control_from_nodes(nodes: &[Node]) -> RolePoolControlState {
 
 fn mutate_role_pool_control_state<R>(
     store: &dyn StoreBackend,
+    caller: &Caller,
     mut apply: impl FnMut(&mut RolePoolControlState) -> (bool, R),
 ) -> Result<R, String> {
     let mut last_err = String::new();
@@ -2745,10 +2745,10 @@ fn mutate_role_pool_control_state<R>(
         let body = serde_json::to_value(&state)
             .map_err(|e| format!("serialize {STATE_ROLE_POOL_STOPPED_NODE_ID}: {e}"))?;
         match store.node_put(
-            &human_caller(),
+            caller,
             NodePutReq {
                 id: Some(STATE_ROLE_POOL_STOPPED_NODE_ID.to_string()),
-                tags: vec![TAG_STATE.to_string()],
+                tags: vec![crate::task_dispatch::TAG_KIND_POLICY.to_string()],
                 body,
                 expected_version,
             },
@@ -2812,7 +2812,7 @@ pub fn set_role_pool_stopped(
         .map_err(RolePoolConfigError::Invalid)?;
     let ctrl = load_role_pool_control_state(store).map_err(RolePoolConfigError::Io)?;
     let _ = require_ephemeral_pool(&cfg, &norm_role, Some(&ctrl))?;
-    let (already_in_state, reason) = mutate_role_pool_control_state(store, |st| {
+    let (already_in_state, reason) = mutate_role_pool_control_state(store, caller, |st| {
         if req.stopped {
             if let Some(prev) = st.stopped.get(&norm_role) {
                 return (false, (true, prev.reason.clone()));
@@ -3045,7 +3045,8 @@ pub fn delete_role_pool_in_store(
     let _guard = lock_or_recover(&ROLE_POOL_CONFIG_LOCK);
     let ctrl = load_role_pool_control_state(store).map_err(RolePoolConfigError::Io)?;
     let upd = delete_role_pool_locked(config_path, protected_paths, &norm_role, Some(&ctrl))?;
-    mutate_role_pool_control_state(store, |st| {
+    let ctrl_caller = store.explicit_caller().unwrap_or_else(Caller::store);
+    mutate_role_pool_control_state(store, &ctrl_caller, |st| {
         let mut changed = st.stopped.remove(&norm_role).is_some();
         if upd.suppressed_legacy_default {
             changed |= st.deleted_legacy.insert(norm_role.clone());
@@ -3174,7 +3175,6 @@ pub(crate) fn read_latest_dispatch_ledger(
     }
     let candidate_ids = [
         format_state_node_id("agent:lead", STATE_TASK_DISPATCH_STATE)?,
-        format_state_node_id("human:owner", STATE_TASK_DISPATCH_STATE)?,
         format_state_node_id(STORE_PRINCIPAL, STATE_TASK_DISPATCH_STATE)?,
         format!("state:{STATE_TASK_DISPATCH_STATE}"),
     ];

@@ -46,7 +46,7 @@ use impromptu_core::state::{
 };
 use impromptu_core::RefFut;
 use impromptu_core::state::{
-    is_human_principal, is_multi_user_backend, resolve_command_backend,
+    is_human_principal, resolve_command_backend,
     resolve_store_members_caller_auth, sha256_hex_json, verify_one_way_approval_backend,
     ApprovalPolicy, Caller, CommitPrivilege, CommitProvenance, EventFilter, EventQuery, Node,
     NodeQuery, PolicyRole, StoreBackend, StoreBackendExt, StoreEvent, StoreEventKind,
@@ -543,24 +543,17 @@ fn verify_active_human_owner(store: &dyn StoreBackend, principal: &str) -> Resul
     if let Some(auth) = resolve_store_members_caller_auth(store, p)
         .map_err(|e| format!("owner authorization failed: {e}"))?
     {
-        if p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
-            return Err("multi-user Store forbids implicit human:owner principal".into());
-        }
-        let ok = auth.multi_user
-            && auth.privilege == CommitPrivilege::Owner
+        let ok = auth.privilege == CommitPrivilege::Owner
             && auth.provenance == Some(CommitProvenance::Directive);
         if !ok {
             return Err(format!("human principal '{p}' is not an active Store Owner"));
         }
         return Ok(());
     }
-    if is_multi_user_backend(store).map_err(|e| format!("tenancy lookup failed: {e}"))? {
-        if p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
-            return Err("multi-user Store forbids implicit human:owner principal".into());
-        }
-        if !actor_node.is_some_and(|n| n.has_tag("role:owner")) {
-            return Err(format!("human principal '{p}' is not an active Store Owner"));
-        }
+    if p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+        || !actor_node.is_some_and(|n| n.has_tag("role:owner"))
+    {
+        return Err(format!("human principal '{p}' is not an active Store Owner"));
     }
     Ok(())
 }

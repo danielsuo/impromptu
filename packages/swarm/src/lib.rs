@@ -378,7 +378,7 @@ pub use read_markers::{
     commit_with_monotonic_read_markers, ensure_read_marker_table, ops_touch_read_markers,
     parse_read_marker_row_pk, read_marker_row_pk, read_markers_for_principal,
     validate_and_normalize_read_marker_commit_ops, validate_read_marker_before_commit,
-    validate_read_marker_before_commit_with_mode, validate_read_marker_scope_key, UiReadMarker, MAX_READ_MARKERS_PER_FEED,
+    validate_read_marker_scope_key, UiReadMarker, MAX_READ_MARKERS_PER_FEED,
     MAX_READ_MARKER_SCOPE_KEY_BYTES, TABLE_UI_READ_MARKERS,
 };
 #[cfg(feature = "store")]
@@ -710,14 +710,8 @@ impl impromptu_core::Plugin for Swarm {
                             }
                             reactions::validate_reaction_before_commit(&caller, &ops)
                                 .map_err(|e| e.to_string())?;
-                            commit_policy::validate_read_marker_before_commit_strict_async(
-                                &caller,
-                                &ops,
-                                &inp.event.meta,
-                                &state,
-                            )
-                            .await
-                            .map_err(|e| e.to_string())?;
+                            read_markers::validate_read_marker_before_commit(&caller, &ops)
+                                .map_err(|e| e.to_string())?;
                             waiting::validate_waiting_before_commit_async(&caller, &ops, &state)
                                 .await?;
                             waiting::validate_linked_decision_wait_clear_async(

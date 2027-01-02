@@ -3,7 +3,7 @@
 
 use impromptu_store::{
     CommitOp, MemoryBackend, ReadAuthContext, ReadAuthorizer, StoreBackend, StoreEvent, StoreRead,
-    StoreReadFn, StoreReadResult, OMITTED_ACTOR,
+    StoreReadFn, StoreReadResult,
 };
 use impromptu_store_http::{
     AuthScope, DeviceAuthStore, DigestTokenAuthBackend, Principal, StoreHttpServer, TokenGrant,
@@ -126,7 +126,7 @@ async fn presence_never_increments_events_seq() {
             &[CommitOp::PutNode {
                 id: Some("scope:shared-canvas".into()),
                 tags: vec!["channel".into()],
-                owner: OMITTED_ACTOR.into(),
+                owner: "store".into(),
                 body: json!({ "title": "Shared Canvas" }),
             }],
         )
@@ -299,7 +299,7 @@ async fn presence_respects_scope_acl_and_no_spoof() {
                 CommitOp::PutNode {
                     id: Some("scope:public".into()),
                     tags: vec!["channel".into()],
-                    owner: OMITTED_ACTOR.into(),
+                    owner: "store".into(),
                     body: json!({ "title": "Public" }),
                 },
             ],

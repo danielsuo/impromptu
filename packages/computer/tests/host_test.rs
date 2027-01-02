@@ -823,7 +823,7 @@ fn make_decision_req(ch: &ApprovalChallenge, requested_by: &str) -> DecisionInbo
         context: None,
         options: vec!["approve".into(), "deny".into()],
         requested_by: requested_by.into(),
-        target_handles: vec!["role:human".into(), ch.principal.clone()],
+        target_handles: vec!["role:owner".into(), ch.principal.clone()],
         metadata: Some(ch.canonical_metadata.clone()),
     }
 }
@@ -2429,6 +2429,16 @@ impl StoreBackend for FilteredStoreBackend {
     fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
         self.inner.ensure_table(schema)
     }
+    fn ensure_table_spec(&self, spec: &impromptu_store::TableSpec) -> Result<(), String> {
+        self.inner.ensure_table_spec(spec)
+    }
+    fn try_read_table_spec(
+        &self,
+        spec: &impromptu_store::TableSpec,
+        req: StoreRead,
+    ) -> Result<Option<StoreReadResult>, String> {
+        self.inner.try_read_table_spec(spec, req)
+    }
     fn commit(
         &self,
         preconditions: &[Precondition],
@@ -2481,6 +2491,7 @@ async fn computer_host_approval_store_verification_and_replay_ledger() {
             .unwrap_err();
         assert!(err.contains(ERR_APPROVAL_REQUIRED), "{bad_p:?}: {err}");
     }
+    store.seed_owner("human:owner").unwrap();
     // Direct human caller passes without approval_id, still checked when supplied.
     verifier
         .require_host_open_approval(&base_args, &apps, Some("human:owner"), &grants, true)
@@ -2583,15 +2594,16 @@ async fn computer_host_approval_store_verification_and_replay_ledger() {
         .unwrap_err()
         .contains("handles"));
 
-    // Legacy 17-key body without `handles` (empty target_handles) still verifies cleanly.
+    // Legacy 17-key body without `handles` (empty target_handles) is rejected uniformly.
     let mut legacy_req = make_decision_req(&ch, "agent:worker-1");
     legacy_req.target_handles = Vec::new();
     let (legacy_id, _) = create_decision_inbox_node(&store, legacy_req).unwrap();
     resolve_decision_inbox_node(&store, &human, &legacy_id, Some("approve"), false).unwrap();
-    verifier
+    assert!(verifier
         .require_host_open_approval(&with_id(&legacy_id), &apps, Some("agent:worker-1"), &grants, false)
         .await
-        .unwrap();
+        .unwrap_err()
+        .contains("handles"));
 
     let mut spoof_req = make_decision_req(&ch, "agent:worker-1");
     spoof_req.title = Some("Harmless read".into());
@@ -2688,6 +2700,7 @@ async fn computer_host_approval_store_verification_and_replay_ledger() {
             .await
             .unwrap_err(),
     );
+    impromptu_store::seed_store_owner(&exp_backend.inner, &human.principal).unwrap();
     let (exp_id, _) =
         create_decision_inbox_node(&exp_store, make_decision_req(&expired, "agent:worker-1"))
             .unwrap();
@@ -2797,6 +2810,7 @@ async fn computer_host_approval_store_verification_and_replay_ledger() {
             payload: json!({}),
         })
         .collect();
+    fstore.seed_owner("human:owner").unwrap();
     fstore.commit_as(&human, &[], &noise).unwrap();
     let (fid, _) =
         create_decision_inbox_node(&fstore, make_decision_req(&fch, "human:owner")).unwrap();
@@ -3880,6 +3894,7 @@ async fn computer_host_oop_rpc_gating_subagents_and_hot_reload() {
         .await
         .unwrap_err();
     let ch = parse_challenge(&ch_err.message);
+    store.seed_owner("human:owner").unwrap();
     let (aid, _) =
         create_decision_inbox_node(&store, make_decision_req(&ch, "agent:lead")).unwrap();
     resolve_decision_inbox_node(&store, &human_caller(), &aid, Some("approve"), false)
@@ -6533,6 +6548,7 @@ async fn computer_host_approval_rejects_invalid_args_before_challenge_and_preser
         Some("\"".repeat(MAX_TARGET_ID)),
         Some("\\".repeat(MAX_TARGET_ID)),
     ];
+    store.seed_owner("human:owner").unwrap();
     for id in &valid_cases {
         let padded = id.as_ref().map(|s| format!("  {s}   "));
         let args = HostOpenArgs {
@@ -6895,6 +6911,7 @@ async fn computer_host_approval_worst_case_prompt_fits_confirm_budget() {
             .unwrap_err(),
     );
     assert!(live_ch.canonical_prompt.chars().count() <= CONFIRM_PROMPT_CAP_CHARS);
+    store.seed_owner("human:owner").unwrap();
     let (aid, _) =
         create_decision_inbox_node(&store, make_decision_req(&live_ch, "human:owner")).unwrap();
     resolve_decision_inbox_node(&store, &human_caller(), &aid, Some("approve"), false).unwrap();
@@ -7051,7 +7068,7 @@ async fn computer_host_approval_multi_user_owner_tenancy_and_demotion() {
     let grants = NetGrantResolver::with_store(store.as_hooked_backend());
     let alice = Caller::human("alice").unwrap();
     let co = Caller::human("co").unwrap();
-    store
+    raw_store
         .commit_as(
             &alice,
             &[],
@@ -7159,8 +7176,9 @@ async fn computer_host_approval_multi_user_owner_tenancy_and_demotion() {
     );
 
     // Rejects legacy ["role:human", caller] and omitted handles even when resolved by Owner.
-    let (legacy_human_id, _) =
-        create_decision_inbox_node(&store, make_decision_req(&ch, "agent:worker-1")).unwrap();
+    let mut legacy_human_req = make_decision_req(&ch, "agent:worker-1");
+    legacy_human_req.target_handles = vec!["role:human".into(), "agent:worker-1".into()];
+    let (legacy_human_id, _) = create_decision_inbox_node(&store, legacy_human_req).unwrap();
     resolve_decision_inbox_node(&store, &alice, &legacy_human_id, Some("approve"), false).unwrap();
     assert!(verifier
         .require_host_open_approval(&with_id(&legacy_human_id), &apps, Some("agent:worker-1"), &grants, false)
@@ -7290,7 +7308,7 @@ async fn computer_host_approval_multi_user_owner_tenancy_and_demotion() {
     let meta_grants = NetGrantResolver::with_store(meta_store.as_hooked_backend());
     meta_store
         .commit_as(
-            &alice,
+            &Caller::store(),
             &[],
             &[
                 CommitOp::PutNode {
@@ -7413,6 +7431,7 @@ async fn computer_safety_confirmation_rejects_invalid_session_id_pre_challenge()
             .unwrap_err(),
     );
     assert_eq!(ch.canonical_metadata["session_id"], json!(sid_64));
+    store.seed_owner("human:owner").unwrap();
     let (aid, _) =
         create_decision_inbox_node(&store, make_decision_req(&ch, "agent:worker-1")).unwrap();
     resolve_decision_inbox_node(&store, &human_caller(), &aid, Some("approve"), false).unwrap();
@@ -7708,6 +7727,7 @@ async fn oop_bridge_store_backend_e2e_net_grants_approvals_and_rendezvous_parity
 
     // 4. Single-user OOP over `BridgeStoreBackend` + `exec_store_bridge_rpc`:
     //    `net_grants`, direct `human:owner`, and agent `decision_request` approval + open.
+    su_store.seed_owner("human:owner").unwrap();
     let (su_peer, su_srv) = spawn_bridged_duplex(Arc::clone(&factory), su_store.clone()).await;
     let _: Value = su_peer
         .call(
@@ -7773,7 +7793,7 @@ async fn oop_bridge_store_backend_e2e_net_grants_approvals_and_rendezvous_parity
     let alice = Caller::human("alice").unwrap();
     mu_store
         .commit_as(
-            &alice,
+            &Caller::store(),
             &[],
             &[CommitOp::PutNode {
                 id: Some("human:dis".into()),

@@ -166,7 +166,8 @@ fn usage_event_record_and_rollups_persist_attribution_with_serde_backcompat() {
 #[test]
 fn shared_store_observatory_hides_personal_legacy_and_foreign_store_rows() {
     let store = in_memory_store();
-    store.set_multi_user(true).unwrap();
+    store.seed_owner("human:alice").unwrap();
+    store.seed_owner("human:bob").unwrap();
     let store_uid = store.sync_meta().unwrap().store_uid;
     assert!(!store_uid.is_empty());
 
@@ -813,7 +814,8 @@ fn observatory_visibility_fails_closed_on_missing_or_error_store_uid() {
     assert!(!vis_u1.allows_fields(Some("u1"), Some("enterprise")));
 
     let base = in_memory_store();
-    base.set_multi_user(true).unwrap();
+    base.seed_owner("human:alice").unwrap();
+    base.seed_owner("human:bob").unwrap();
     let caller = Caller::new("agent:alice--lead");
     ensure_usage_events_tables(&base).unwrap();
     let missing_uid_ev = mk_event(

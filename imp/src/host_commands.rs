@@ -319,16 +319,12 @@ fn load_command_owner_and_blob_auth(
             approval_err(format!("command '{command_id}' missing or deleted"))
         })?;
     let owner = cmd_node.owner.trim().to_string();
-    let multi_user = store
-        .is_multi_user()
-        .map_err(|e| handler_err(format!("multi_user lookup failed: {e}")))?;
     let authz = store
         .declarative_policy_read_authorizer()
         .unwrap_or_else(|| Arc::new(DeclarativePolicyEngine::new()).read_authorizer());
     let rctx = ReadAuthContext {
         principal: owner.clone(),
         is_human: is_human_principal(&owner),
-        multi_user,
     };
     Ok((owner, authz, rctx))
 }
@@ -643,7 +639,7 @@ async fn run_attachments_delete(ctx: &HostCommandCtx, params: Value) -> Result<V
                     let Some(blob_node) = authorize_blob_read_for_owner(&store, authz.as_ref(), &rctx, &sha)? else {
                         return Ok(json!({ "ok": true, "id": sha, "deleted": false }));
                     };
-                    if rctx.multi_user && blob_node.owner != cmd_owner {
+                    if blob_node.owner != cmd_owner {
                         return Err(approval_err(format!(
                             "permission denied: caller '{cmd_owner}' cannot delete blob '{sha}' owned by '{}'",
                             blob_node.owner
@@ -699,7 +695,7 @@ async fn run_inspect_status(ctx: &HostCommandCtx, params: Value) -> Result<Value
         let store = ctx.store.clone();
         let meta = tokio::task::spawn_blocking(move || -> Result<Value, String> {
             let sync = store.sync_meta().map_err(|e| e.to_string())?;
-            let multi_user = store.is_multi_user().map_err(|e| e.to_string())?;
+            let shared = impromptu_core::state::inspect_sovereign_roster(store.backend().as_ref())?.is_shared();
             let mut present_policies = Vec::new();
             if p.include_policy {
                 for id in ALL_POLICY_NODE_IDS.iter().copied() {
@@ -712,7 +708,7 @@ async fn run_inspect_status(ctx: &HostCommandCtx, params: Value) -> Result<Value
                 "store_uid": sync.store_uid,
                 "head_seq": sync.head_seq,
                 "schema_version": sync.schema_version,
-                "multi_user": multi_user,
+                "shared": shared,
                 "present_policies": present_policies,
             }))
         })
@@ -3398,7 +3394,6 @@ mod tests {
             &crate::store_seed::SeedApplyOpts {
                 profile: "oss".to_string(),
                 dry_run: false,
-                multi_user: Some(true),
                 owner: Some("human:alice".to_string()),
             },
         )

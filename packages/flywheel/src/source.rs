@@ -25,7 +25,7 @@ use impromptu_core::redact::redact_secrets;
 use impromptu_core::rpc::{RpcError, RpcErrorCode, RpcPeer, RpcRegistry};
 use impromptu_core::state::{
     canonical_caller_principal, commit_error_to_rpc, epoch_now_ms,
-    is_effective_multi_user_backend, normalize_tag, normalize_tags,
+    inspect_sovereign_roster, normalize_tag, normalize_tags,
     parse_and_validate_bridge_request, redact_uri_passwords_in_text, validate_id,
     BridgeCommitParams, BridgeReadParams, BridgeStoreRequest, Caller, CommitError, CommitOp,
     CommitResult, Edge, Handle, Node, NodeQuery, Precondition, StoreBackend, StoreBackendExt,
@@ -264,8 +264,8 @@ impl StoreChannelSource {
         }
     }
 
-    fn trusted_authors_for_mode(&self, multi_user: bool) -> Vec<String> {
-        if multi_user {
+    fn trusted_authors_for_mode(&self, strict: bool) -> Vec<String> {
+        if strict {
             self.cfg
                 .effective_trusted_authors_with_mode(self.instance_owner.as_deref(), true)
         } else {
@@ -331,8 +331,9 @@ impl FlywheelSource for StoreChannelSource {
                 return Ok(Vec::new());
             }
 
-            let multi_user = is_effective_multi_user_backend(store)?;
-            let effective_trusted = self.trusted_authors_for_mode(multi_user);
+            let roster = inspect_sovereign_roster(store)?;
+            let strict = roster.sole_active_owner() != Some(DEFAULT_HUMAN_PRINCIPAL);
+            let effective_trusted = self.trusted_authors_for_mode(strict);
             let links = collect_task_feedback_links(store)?;
             let mut items = Vec::new();
             let mut seen_ids = HashSet::new();
@@ -359,7 +360,7 @@ impl FlywheelSource for StoreChannelSource {
                     &self.cfg.id,
                     &self.channel,
                     &node,
-                    multi_user,
+                    strict,
                     |a| author_matches_trusted(a, &effective_trusted),
                 ) {
                     if !seen_ids.insert(item.source_item_id.clone()) {
@@ -861,7 +862,7 @@ fn node_to_store_source_item(
     source_name: &str,
     channel: &str,
     node: &Node,
-    multi_user: bool,
+    strict: bool,
     is_trusted: impl Fn(&str) -> bool,
 ) -> Option<SourceItem> {
     let body = first_non_empty_str(&node.body, &["body", "text", "description"])
@@ -888,7 +889,7 @@ fn node_to_store_source_item(
     // `TrustedOwners`. Single-user local UI sessions (`human:owner` / `human:local`) may carry a
     // UI-resolved human `body.author` (`human:<viewer>`); non-owner or non-human `body.author`
     // values remain fail-closed even when `human:owner` is trusted.
-    let (author, trusted_author) = if !multi_user && is_single_user_ui_principal(&node.owner) {
+    let (author, trusted_author) = if !strict && is_single_user_ui_principal(&node.owner) {
         match body_author {
             Some(candidate) if is_display_human_author(candidate) => {
                 (candidate.to_string(), is_trusted(candidate))
@@ -897,7 +898,7 @@ fn node_to_store_source_item(
             None => (node.owner.clone(), is_trusted(&node.owner)),
         }
     } else if is_human_principal_ci(&node.owner)
-        && (!multi_user || !is_single_user_ui_principal(&node.owner))
+        && (!strict || !is_single_user_ui_principal(&node.owner))
     {
         (node.owner.clone(), is_trusted(&node.owner))
     } else {

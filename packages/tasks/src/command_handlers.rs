@@ -1094,10 +1094,15 @@ impl CommandHandler for TasksPipelineControlHandler {
                         .node_get(POLICY_TASK_DISPATCH_PAUSE)
                         .map_err(|e| err_failed(e.to_string()))?
                         .filter(|n| !n.deleted);
-                    let existing_state = store
-                        .node_get(&state_fallback_id)
-                        .map_err(|e| err_failed(e.to_string()))?
-                        .filter(|n| !n.deleted);
+                    let allow_state_fallback = !is_human_principal(actor);
+                    let existing_state = if allow_state_fallback {
+                        store
+                            .node_get(&state_fallback_id)
+                            .map_err(|e| err_failed(e.to_string()))?
+                            .filter(|n| !n.deleted)
+                    } else {
+                        None
+                    };
                     let read_meta = |opt: Option<&Node>| match opt {
                         Some(n) => (
                             n.version,
@@ -1234,7 +1239,8 @@ impl CommandHandler for TasksPipelineControlHandler {
                         Ok(c) => (POLICY_TASK_DISPATCH_PAUSE.to_string(), pol_ver, c),
                         Err(CommitError::PermissionDenied(_))
                         | Err(CommitError::Vetoed { .. })
-                        | Err(CommitError::Validation(_)) => {
+                        | Err(CommitError::Validation(_))
+                            if allow_state_fallback => {
                             if let Some(exp) = expected_version {
                                 if st_ver != exp {
                                     return Err(err_failed(format!(

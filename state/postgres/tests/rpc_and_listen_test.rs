@@ -4233,6 +4233,17 @@ async fn standalone_postgres_store_server_enforces_auth_protected_writes_and_rea
     }
 
     // 2. Valid admin client exercises full `ProtectedWrites` + per-session `read_only` parity.
+    let dsn = "postgres://imp:topsecret@127.0.0.1:5432/app?scope=standalone_sec";
+    {
+        let op = Arc::clone(&opener);
+        tokio::task::spawn_blocking(move || {
+            use impromptu_core::state::StoreServerBackendOpener as _;
+            let opened = op.open_backend(&StoreOpenParams { target: dsn.into(), ..Default::default() }).unwrap();
+            impromptu_store::seed_store_owner(opened.backend.as_ref(), DEFAULT_HUMAN_PRINCIPAL).unwrap();
+            let opened_mu = op.open_backend(&StoreOpenParams { target: "postgres://imp:topsecret@127.0.0.1:5432/app?scope=standalone_mu".into(), ..Default::default() }).unwrap();
+            impromptu_store::seed_store_owner(opened_mu.backend.as_ref(), "human:alice").unwrap();
+        }).await.unwrap();
+    }
     let connect_standalone = move |open: StoreOpenParams| {
         let op = Arc::clone(&opener);
         let tok = admin_hex.clone();
@@ -4255,7 +4266,6 @@ async fn standalone_postgres_store_server_enforces_auth_protected_writes_and_rea
         )
     };
 
-    let dsn = "postgres://imp:topsecret@127.0.0.1:5432/app?scope=standalone_sec";
     let (rw, ro, mut sub, expected_seq) = tokio::task::spawn_blocking(move || {
         let rw = connect_standalone(StoreOpenParams {
             target: dsn.into(),
@@ -4300,7 +4310,7 @@ async fn standalone_postgres_store_server_enforces_auth_protected_writes_and_rea
         rw.ensure_table_spec(&TableSpec {
             name: STORE_MEMBERS_TABLE.into(),
             primary_key: "principal".into(),
-            versioned: false,
+            versioned: true,
             columns: vec![
                 ColSpec::new("principal", ColType::Text),
                 ColSpec::new("role", ColType::Text),
@@ -4659,11 +4669,13 @@ async fn standalone_postgres_store_server_enforces_auth_protected_writes_and_rea
         mu.ensure_table_spec(&TableSpec {
             name: STORE_MEMBERS_TABLE.into(),
             primary_key: "principal".into(),
-            versioned: false,
+            versioned: true,
             columns: vec![
                 ColSpec::new("principal", ColType::Text),
                 ColSpec::new("role", ColType::Text),
                 ColSpec::new("status", ColType::Text),
+                ColSpec::new("joined_at_ms", ColType::Int),
+                ColSpec::new("updated_at_ms", ColType::Int),
             ],
             indexes: vec![],
         })
@@ -4695,6 +4707,8 @@ async fn standalone_postgres_store_server_enforces_auth_protected_writes_and_rea
                     values: BTreeMap::from([
                         ("role".into(), SqlVal::Text("owner".into())),
                         ("status".into(), SqlVal::Text("active".into())),
+                        ("joined_at_ms".into(), SqlVal::Int(1)),
+                        ("updated_at_ms".into(), SqlVal::Int(1)),
                     ]),
                     actor: OMITTED_ACTOR.into(),
                     silent: false,
@@ -4705,6 +4719,8 @@ async fn standalone_postgres_store_server_enforces_auth_protected_writes_and_rea
                     values: BTreeMap::from([
                         ("role".into(), SqlVal::Text("admin".into())),
                         ("status".into(), SqlVal::Text("active".into())),
+                        ("joined_at_ms".into(), SqlVal::Int(1)),
+                        ("updated_at_ms".into(), SqlVal::Int(1)),
                     ]),
                     actor: OMITTED_ACTOR.into(),
                     silent: false,
@@ -4742,6 +4758,8 @@ async fn standalone_postgres_store_server_enforces_auth_protected_writes_and_rea
                     values: BTreeMap::from([
                         ("role".into(), SqlVal::Text("owner".into())),
                         ("status".into(), SqlVal::Text("active".into())),
+                        ("joined_at_ms".into(), SqlVal::Int(1)),
+                        ("updated_at_ms".into(), SqlVal::Int(1)),
                     ]),
                     actor: OMITTED_ACTOR.into(),
                     silent: false,
@@ -4960,6 +4978,19 @@ mod standalone_control_plane_guard_tests {
             format!("postgres://imp:testpw@127.0.0.1:5432/app?scope={scope}")
         }
 
+        fn seed_owner(&self, scope: &str, owner: &str) {
+            use impromptu_core::state::StoreServerBackendOpener as _;
+            let opened = self
+                .opener
+                .open_backend(&StoreOpenParams {
+                    target: Self::dsn(scope),
+                    ..Default::default()
+                })
+                .expect("open scope for seed_owner");
+            impromptu_store::seed_store_owner(opened.backend.as_ref(), owner)
+                .expect("seed scope owner");
+        }
+
         fn connect(&self, scope: &str) -> RpcStoreBackend {
             let op = Arc::clone(&self.opener);
             let entry = impromptu_core::plugin::BuiltinEntry::new(
@@ -5015,11 +5046,13 @@ mod standalone_control_plane_guard_tests {
         be.ensure_table_spec(&TableSpec {
             name: STORE_MEMBERS_TABLE.into(),
             primary_key: "principal".into(),
-            versioned: false,
+            versioned: true,
             columns: vec![
                 ColSpec::new("principal", ColType::Text),
                 ColSpec::new("role", ColType::Text),
                 ColSpec::new("status", ColType::Text),
+                ColSpec::new("joined_at_ms", ColType::Int),
+                ColSpec::new("updated_at_ms", ColType::Int),
             ],
             indexes: vec![],
         })
@@ -5033,6 +5066,8 @@ mod standalone_control_plane_guard_tests {
             values: BTreeMap::from([
                 ("role".into(), SqlVal::Text(role.into())),
                 ("status".into(), SqlVal::Text(status.into())),
+                ("joined_at_ms".into(), SqlVal::Int(1)),
+                ("updated_at_ms".into(), SqlVal::Int(1)),
             ]),
             actor: OMITTED_ACTOR.into(),
             silent,
@@ -5160,6 +5195,7 @@ mod standalone_control_plane_guard_tests {
 
         // SingleUser: default-protected `tool_grants` is denied before `replace_defaults: true`
         // and cleared afterward, while `store_members` and ` STORE_MEMBERS ` remain guarded.
+        h.seed_owner("cp_ec1_su", DEFAULT_HUMAN_PRINCIPAL);
         let su = h.connect("cp_ec1_su");
         ensure_members_table(&su);
         su.ensure_table_spec(&TableSpec {
@@ -5269,6 +5305,7 @@ mod standalone_control_plane_guard_tests {
 
         // MultiUser: only Owner (Directive or None) may write `store_members` under
         // `replace_defaults: true` with empty `human_only_tables`.
+        h.seed_owner("cp_ec1_mu", "human:alice");
         let mu = h.connect("cp_ec1_mu");
         seed_multi_user(&mu);
         install_replace_defaults(
@@ -5380,6 +5417,7 @@ mod standalone_control_plane_guard_tests {
                     if multi_user { "mu" } else { "su" },
                     if replace_defaults { "repl" } else { "def" }
                 );
+                h.seed_owner(&scope, if multi_user { "human:alice" } else { DEFAULT_HUMAN_PRINCIPAL });
                 let be = h.connect(&scope);
                 let owner = if multi_user {
                     seed_multi_user(&be);
@@ -5524,6 +5562,7 @@ mod standalone_control_plane_guard_tests {
 
         for multi_user in [false, true] {
             let scope = if multi_user { "cp_ec3_mu" } else { "cp_ec3_su" };
+            h.seed_owner(scope, if multi_user { "human:alice" } else { DEFAULT_HUMAN_PRINCIPAL });
             let be = h.connect(scope);
             let owner = if multi_user {
                 seed_multi_user(&be);
@@ -5718,6 +5757,7 @@ mod standalone_control_plane_guard_tests {
                     if multi_user { "mu" } else { "su" },
                     if replace_defaults { "repl" } else { "def" }
                 );
+                h.seed_owner(&scope, if multi_user { "human:alice" } else { DEFAULT_HUMAN_PRINCIPAL });
                 let be = h.connect(&scope);
                 let owner = if multi_user {
                     seed_multi_user(&be);

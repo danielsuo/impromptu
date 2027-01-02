@@ -139,7 +139,6 @@ struct OidcResolveParams<'a> {
     store: &'a Store,
     sse_hub: &'a SseHub,
     authorizer: Option<&'a Arc<dyn ReadAuthorizer>>,
-    server_multi_user: bool,
     read_only: bool,
     subject: &'a VerifiedOidcSubject,
     device_scope: DeviceScope,
@@ -636,7 +635,7 @@ impl OidcRuntime {
         let candidate = if used_email_claim && email_verified_claim != Some(true) {
             Err(ApiError::forbidden_reason("OIDC email is not verified"))
         } else {
-            map_external_login_to_human_principal(raw_handle, &[], true).map_err(|_| {
+            map_external_login_to_human_principal(raw_handle, &[]).map_err(|_| {
                 ApiError::forbidden_reason("OIDC identity cannot map to valid human principal")
             })
         };
@@ -836,7 +835,7 @@ fn evaluate_oidc_principal(
     backend: &dyn StoreBackend,
     params: &OidcResolveParams<'_>,
     principal: Principal,
-) -> Result<(AuthenticatedIdentity, bool), ApiError> {
+) -> Result<AuthenticatedIdentity, ApiError> {
     if let Some(expected) = params.expected_principal {
         if &principal != expected {
             return Err(ApiError::forbidden_reason(OIDC_BINDING_MISMATCH_REASON));
@@ -849,9 +848,8 @@ fn evaluate_oidc_principal(
     );
     identity.device_scope = Some(params.device_scope);
     identity.is_external_sso = true;
-    let effective_mu =
-        evaluate_store_member_access(backend, params.server_multi_user, &mut identity)?;
-    Ok((identity, effective_mu))
+    evaluate_store_member_access(backend, &mut identity)?;
+    Ok(identity)
 }
 
 fn inspect_oidc_member(
@@ -874,23 +872,14 @@ fn inspect_oidc_member(
             return Err(ApiError::forbidden_reason(OIDC_NOT_ACTIVE_MEMBER_REASON));
         }
         let candidate = params.subject.candidate.clone()?;
-        let (identity, effective_mu) = evaluate_oidc_principal(backend, params, candidate)?;
-        if effective_mu {
-            return Err(ApiError::conflict(
-                "store_members changed during OIDC resolution",
-            ));
-        }
-        return Ok(OidcMemberLookup::Resolved(ResolvedOidcIdentity {
-            identity,
-            bound: false,
-        }));
+        let _ = evaluate_oidc_principal(backend, params, candidate)?;
+        return Err(ApiError::conflict(
+            "store_members changed during OIDC resolution",
+        ));
     }
 
     if let Some(bound_principal) = matched {
-        let (identity, effective_mu) = evaluate_oidc_principal(backend, params, bound_principal)?;
-        if !effective_mu {
-            return Err(ApiError::forbidden_reason(OIDC_NOT_ACTIVE_MEMBER_REASON));
-        }
+        let identity = evaluate_oidc_principal(backend, params, bound_principal)?;
         return Ok(OidcMemberLookup::Resolved(ResolvedOidcIdentity {
             identity,
             bound: true,
@@ -898,10 +887,7 @@ fn inspect_oidc_member(
     }
 
     let candidate = params.subject.candidate.clone()?;
-    let (identity, effective_mu) = evaluate_oidc_principal(backend, params, candidate)?;
-    if !effective_mu {
-        return Err(ApiError::forbidden_reason(OIDC_NOT_ACTIVE_MEMBER_REASON));
-    }
+    let identity = evaluate_oidc_principal(backend, params, candidate)?;
     if params.require_bound {
         return Err(ApiError::forbidden_reason(OIDC_BINDING_MISMATCH_REASON));
     }
@@ -1328,7 +1314,6 @@ pub(crate) async fn handle_oidc_callback(
     let store_clone = state.store.clone();
     let sse_hub = Arc::clone(&state.sse_hub);
     let authorizer = state.server_auth.read_authorizer().cloned();
-    let server_mu = state.server_auth.is_multi_user();
     let read_only = state.config.read_only;
     let subject_for_resolve = subject.clone();
     let resolved = run_blocking(move || {
@@ -1336,7 +1321,6 @@ pub(crate) async fn handle_oidc_callback(
             store: &store_clone,
             sse_hub: &sse_hub,
             authorizer: authorizer.as_ref(),
-            server_multi_user: server_mu,
             read_only,
             subject: &subject_for_resolve,
             device_scope: DeviceScope::Full,
@@ -1553,7 +1537,6 @@ pub(crate) async fn handle_oidc_exchange(
     let store_clone = state.store.clone();
     let sse_hub = Arc::clone(&state.sse_hub);
     let authorizer = state.server_auth.read_authorizer().cloned();
-    let server_mu = state.server_auth.is_multi_user();
     let read_only = state.config.read_only;
     let checked = run_blocking(move || {
         oidc_clone
@@ -1561,7 +1544,6 @@ pub(crate) async fn handle_oidc_exchange(
                 store: &store_clone,
                 sse_hub: &sse_hub,
                 authorizer: authorizer.as_ref(),
-                server_multi_user: server_mu,
                 read_only,
                 subject: &subject,
                 device_scope,
@@ -2224,7 +2206,6 @@ mod tests {
                     store: &store,
                     sse_hub: &sse,
                     authorizer: Some(&authz),
-                    server_multi_user: true,
                     read_only: false,
                     subject: &alice_sub,
                     device_scope: DeviceScope::Full,
@@ -2256,7 +2237,6 @@ mod tests {
                 store: &store,
                 sse_hub: &sse,
                 authorizer: Some(&authz),
-                server_multi_user: true,
                 read_only: false,
                 subject: &alice_sub,
                 device_scope: DeviceScope::Full,
@@ -2295,7 +2275,6 @@ mod tests {
                         store: &store_c,
                         sse_hub: &sse_c,
                         authorizer: None,
-                        server_multi_user: true,
                         read_only: false,
                         subject: &subj,
                         device_scope: DeviceScope::Full,

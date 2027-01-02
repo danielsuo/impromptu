@@ -2405,6 +2405,8 @@ async fn views_host_rpc_enforces_ro_uid_and_suppresses_non_primary_and_shared_ui
     let p_store = Store::from_backend_unhooked(Arc::clone(&p_be));
     let ro_store = Store::from_backend_unhooked(Arc::clone(&ro_be));
     let meta_store = Store::from_backend_unhooked(Arc::clone(&meta_be));
+    meta_store.seed_owner("human:alice").unwrap();
+    meta_store.seed_owner("human:bob").unwrap();
     meta_store
         .node_put(
             &owner,

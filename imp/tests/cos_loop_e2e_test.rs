@@ -34,7 +34,7 @@ use impromptu_cos::{
 use impromptu_store::policy::{
     apply_bundle_overlay_strict, commit_policy_bundle_cas, parse_policy_overlay_value,
     register_declarative_policy_pipeline, register_lease_commit_pipeline, PolicyDocBundle,
-    PolicyTenancyMode,
+    StoreRoster,
 };
 use impromptu_store::{
     Caller, ColSpec, ColType, MemoryBackend, SqlVal, Store, TableSpec, OMITTED_ACTOR,
@@ -152,9 +152,7 @@ fn make_store() -> (Arc<AtomicI64>, Arc<Store>) {
     );
     bundle.rbac.enabled = true;
     bundle.rbac.members_table = Some("store_members".into());
-    bundle.rbac.tenancy = Some(PolicyTenancyMode::SingleUser {
-        owner: OWNER.into(),
-    });
+    bundle.rbac.roster = Some(StoreRoster::solo(OWNER));
     apply_bundle_overlay_strict(&mut bundle, COS_NAMESPACE, &parsed).expect("apply overlay");
     commit_policy_bundle_cas(&store, &Caller::new(OWNER), &bundle, true).expect("commit bundle");
     (clock, Arc::new(store))

@@ -10,7 +10,7 @@ pub use crate::memory::{
     effective_expires_at_ms, has_generalized_lesson_evidence, independent_evidence_ids,
     is_expired_at, is_lesson_generalized, kb_budget_for_role, render_kb_index_markdown,
     resolve_kb_budget_bytes, resolve_kb_budget_for_profile, uses_default_provisional_ttl,
-    HydrationProfile, MemoryStatePatch, MemoryTurnState, ProvenanceMode, StartupMemoryState,
+    HydrationProfile, MemoryStatePatch, MemoryTurnState, StartupMemoryState,
     StoredExpiry, APPLIES_WHEN_TAG_PREFIX,
     DECISIONS_DELTA_CLOSE, DECISIONS_DELTA_OPEN, DEFAULT_PROVISIONAL_TTL_MS,
     DREAM_DISMISSED_TAG_PREFIX, DREAM_FP_TAG_PREFIX, EVIDENCE_TAG_PREFIX, KB_BUDGET_DEFAULT_BYTES,
@@ -26,7 +26,7 @@ use crate::memory::{
 };
 use impromptu_core::pkg::runtime::{parse_config_str, ConfigFormat};
 use impromptu_core::state::{
-    canonical_human_principal, is_human_principal, is_known_node_kind_tag, is_multi_user_backend,
+    canonical_human_principal, is_human_principal, is_known_node_kind_tag,
     is_store_principal, normalize_tag, normalize_tags, resolve_store_members_caller_auth,
     validate_store_relative_path, Caller, CommitError, CommitOp, CommitPrivilege, CommitProvenance,
     Node, NodeQuery, Precondition, StoreAccessKind, StoreBackend, StoreBackendExt,
@@ -340,9 +340,6 @@ pub struct KnowledgeConfig {
     pub default_author: Option<String>,
     pub inject_shared_decisions: bool,
     pub max_decisions_injected: usize,
-    /// Trusted instruction-provenance mode (`single_user` or `multi_user`), falling back to
-    /// `[plugins.rbac.tenancy]` in the host config when unset.
-    pub provenance_mode: Option<ProvenanceMode>,
     /// Trusted human owner principals (`human:<id>` or `<id>`) authorized for directives and
     /// `visibility:owner_only` knowledge items.
     pub owners: Vec<String>,
@@ -367,7 +364,6 @@ impl Default for KnowledgeConfig {
             default_author: None,
             inject_shared_decisions: true,
             max_decisions_injected: MAX_DECISIONS_INJECTED,
-            provenance_mode: None,
             owners: Vec::new(),
             role: None,
             agent_tags: Vec::new(),
@@ -396,12 +392,6 @@ impl KnowledgeConfig {
             if seen.insert(canon.clone()) {
                 norm_owners.push(canon);
             }
-        }
-        if self.provenance_mode == Some(ProvenanceMode::SingleUser) && norm_owners.len() > 1 {
-            return Err(format!(
-                "invalid knowledge config: provenance_mode 'single_user' allows at most 1 owner (got {})",
-                norm_owners.len()
-            ));
         }
         self.owners = norm_owners;
         self.role = match self.role.take() {
@@ -447,29 +437,29 @@ pub(crate) fn validate_trusted_role(raw: &str) -> Result<String, String> {
     Ok(bare.to_string())
 }
 
-/// Loads optional trusted `(ProvenanceMode, owners)` from `[plugins.rbac.tenancy]` (including
-/// store-scoped `[stores.<alias>.plugins.rbac.tenancy]`) in `config_path`.
-pub(crate) fn load_trusted_tenancy(
+/// Loads optional trusted `owners` from `[plugins.rbac.roster]` (including
+/// store-scoped `[stores.<alias>.plugins.rbac.roster]`) in `config_path`.
+pub(crate) fn load_trusted_roster_owners(
     config_path: &Path,
     store_alias: Option<&str>,
-) -> Result<Option<(ProvenanceMode, Vec<String>)>, String> {
-    load_trusted_tenancy_inner(config_path, store_alias, true)
+) -> Result<Option<Vec<String>>, String> {
+    load_trusted_roster_owners_inner(config_path, store_alias, true)
 }
 
-/// Loads optional trusted `(ProvenanceMode, owners)` strictly from
-/// `[stores.<alias>.plugins.rbac.tenancy]`, never inheriting global/primary `[plugins.rbac.tenancy]`.
-pub(crate) fn load_store_scoped_tenancy(
+/// Loads optional trusted `owners` strictly from `[stores.<alias>.plugins.rbac.roster]`,
+/// never inheriting global/primary `[plugins.rbac.roster]`.
+pub(crate) fn load_store_scoped_roster_owners(
     config_path: &Path,
     store_alias: &str,
-) -> Result<Option<(ProvenanceMode, Vec<String>)>, String> {
-    load_trusted_tenancy_inner(config_path, Some(store_alias), false)
+) -> Result<Option<Vec<String>>, String> {
+    load_trusted_roster_owners_inner(config_path, Some(store_alias), false)
 }
 
-fn load_trusted_tenancy_inner(
+fn load_trusted_roster_owners_inner(
     config_path: &Path,
     store_alias: Option<&str>,
     allow_global: bool,
-) -> Result<Option<(ProvenanceMode, Vec<String>)>, String> {
+) -> Result<Option<Vec<String>>, String> {
     if !config_path.exists() {
         return Ok(None);
     }
@@ -502,68 +492,36 @@ fn load_trusted_tenancy_inner(
     if !entry.enabled || entry.config.is_null() {
         return Ok(None);
     }
-    let Some(tenancy) = entry.config.get("tenancy").filter(|v| !v.is_null()) else {
+    let Some(roster_val) = entry.config.get("roster").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
-    let obj = tenancy.as_object().ok_or_else(|| {
+    let roster: impromptu_core::state::StoreRoster =
+        serde_json::from_value(roster_val.clone()).map_err(|e| {
+            format!(
+                "invalid [plugins.rbac.roster] in {}: {e}",
+                config_path.display()
+            )
+        })?;
+    roster.validate().map_err(|e| {
         format!(
-            "invalid [plugins.rbac.tenancy] in {}: expected table",
+            "invalid [plugins.rbac.roster] in {}: {e}",
             config_path.display()
         )
     })?;
-    match obj.get("mode").and_then(Value::as_str) {
-        Some("single_user") => {
-            let owner_raw = obj.get("owner").and_then(Value::as_str).ok_or_else(|| {
-                format!(
-                    "invalid [plugins.rbac.tenancy] in {}: single_user requires string 'owner'",
-                    config_path.display()
-                )
-            })?;
-            let owner = canonical_human_principal(owner_raw).map_err(|e| {
-                format!(
-                    "invalid [plugins.rbac.tenancy].owner in {}: {e}",
-                    config_path.display()
-                )
-            })?;
-            Ok(Some((ProvenanceMode::SingleUser, vec![owner])))
+    let mut seen = BTreeSet::new();
+    let mut owners = Vec::with_capacity(roster.owners.len());
+    for s in &roster.owners {
+        let canon = canonical_human_principal(s).map_err(|e| {
+            format!(
+                "invalid [plugins.rbac.roster].owners in {}: {e}",
+                config_path.display()
+            )
+        })?;
+        if seen.insert(canon.clone()) {
+            owners.push(canon);
         }
-        Some("multi_user") => {
-            let arr = obj.get("owners").and_then(Value::as_array).ok_or_else(|| {
-                format!(
-                    "invalid [plugins.rbac.tenancy] in {}: multi_user requires array 'owners'",
-                    config_path.display()
-                )
-            })?;
-            let mut seen = BTreeSet::new();
-            let mut owners = Vec::with_capacity(arr.len());
-            for item in arr {
-                let s = item.as_str().ok_or_else(|| {
-                    format!(
-                        "invalid [plugins.rbac.tenancy].owners in {}: expected strings",
-                        config_path.display()
-                    )
-                })?;
-                let canon = canonical_human_principal(s).map_err(|e| {
-                    format!(
-                        "invalid [plugins.rbac.tenancy].owners in {}: {e}",
-                        config_path.display()
-                    )
-                })?;
-                if seen.insert(canon.clone()) {
-                    owners.push(canon);
-                }
-            }
-            Ok(Some((ProvenanceMode::MultiUser, owners)))
-        }
-        Some(other) => Err(format!(
-            "invalid [plugins.rbac.tenancy].mode '{other}' in {}: expected 'single_user' or 'multi_user'",
-            config_path.display()
-        )),
-        None => Err(format!(
-            "invalid [plugins.rbac.tenancy] in {}: missing 'mode'",
-            config_path.display()
-        )),
     }
+    Ok(Some(owners))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -1360,21 +1318,15 @@ impl KnowledgeEngine {
         if !is_human_principal(p) {
             return Ok(false);
         }
-        let is_default_human = p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL);
         if let Some(auth) = resolve_store_members_caller_auth(self.store.as_ref(), p)? {
-            let is_active_owner = auth.multi_user
-                && !is_default_human
-                && auth.privilege == CommitPrivilege::Owner
+            let is_active_owner = auth.privilege == CommitPrivilege::Owner
                 && auth.provenance == Some(CommitProvenance::Directive);
             if !is_active_owner {
                 return Ok(false);
             }
             return Ok(!self.store.node_get(p)?.as_ref().is_some_and(node_is_revoked));
         }
-        if is_default_human
-            && (self.config.provenance_mode == Some(ProvenanceMode::MultiUser)
-                || is_multi_user_backend(self.store.as_ref()).map_err(String::from)?)
-        {
+        if p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
             return Ok(false);
         }
         if !self.config.owners.is_empty() {
@@ -1395,24 +1347,7 @@ impl KnowledgeEngine {
         {
             return Ok(true);
         }
-        if self.config.provenance_mode.is_some()
-            || caller_node.is_some()
-            || p != DEFAULT_HUMAN_PRINCIPAL
-        {
-            return Ok(false);
-        }
-        // Only allow the unconfigured `human:owner` bootstrap fallback when no active
-        // (non-deleted, non-revoked) `human:*` `role:owner` principal is provisioned in Store.
-        let provisioned_owners = self.store.node_query(NodeQuery {
-            tags: vec!["role:owner".into()],
-            exclude_tags: REVOKED_NODE_TAGS.iter().map(|&t| t.to_string()).collect(),
-            limit: None,
-            ..Default::default()
-        })?;
-        let has_active_human_owner = provisioned_owners
-            .iter()
-            .any(|n| !n.deleted && !node_is_revoked(n) && is_human_principal(&n.id));
-        Ok(!has_active_human_owner)
+        Ok(false)
     }
 
     fn ensure_node_visible(&self, node: &Node, kid: &KnowledgeId) -> Result<(), String> {
@@ -1493,7 +1428,6 @@ impl KnowledgeEngine {
             is_owner,
             role: role.as_deref(),
             agent_tags: &agent_tags,
-            provenance_mode: self.config.provenance_mode,
             owners: &self.config.owners,
             inject_shared_decisions: self.config.inject_shared_decisions,
             max_decisions_injected: self.config.max_decisions_injected,
@@ -1528,7 +1462,6 @@ impl KnowledgeEngine {
             is_owner,
             role: role.as_deref(),
             agent_tags: &agent_tags,
-            provenance_mode: self.config.provenance_mode,
             owners: &self.config.owners,
             inject_shared_decisions: self.config.inject_shared_decisions,
             max_decisions_injected: self.config.max_decisions_injected,

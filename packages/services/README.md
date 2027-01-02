@@ -40,7 +40,7 @@ Shared Layer-3 runtime services crate used by both `imp` and `ui`, keeping
 - **`input_bridge`** (`src/input_bridge.rs`): Generic `Store`-backed
   [`GetInput`] handler (`store_get_input_handler`) bridging `input.requested`
   <-> `input.responded` over `Inbox` nodes for non-TTY agents.
-- **`rbac`** (`src/rbac.rs`): Multi-tenant RBAC & provenance (`TenancyMode`,
+- **`rbac`** (`src/rbac.rs`): Unified RBAC & provenance (`StoreRoster`,
   `PrincipalRole`, `InstructionProvenance`, `TrustedContext`), persisted
   per-channel ACLs (`ChannelAcl` `"channel_acls"`), and higher-layer
   `ScopedStoreGuard` gating Store operations outside `state/store/`.

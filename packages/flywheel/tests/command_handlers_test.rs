@@ -1,6 +1,6 @@
 use impromptu_core::state::{
     AgentCommandSpec, CommandHandlerRegistry, DefaultCommandHandlerRegistry, OneWayApproval,
-    E_APPROVAL_REQUIRED, E_HANDLER_FAILED,
+    E_APPROVAL_REQUIRED,
 };
 use impromptu_store::{
     register_agent_command_graph_schema, CommandExecutor, CommandExecutorConfig,
@@ -1035,7 +1035,7 @@ async fn flywheel_handlers_fail_closed_when_store_members_table_is_read_restrict
             &backing,
             &cmd_id,
             &out,
-            &["tenancy lookup failed", "E_PERMISSION_DENIED"],
+            &["roster lookup failed", "E_PERMISSION_DENIED"],
         ) {
             failures.push(err);
         }
@@ -1100,18 +1100,12 @@ async fn flywheel_handlers_fail_closed_when_store_members_table_is_read_restrict
         .process_command("cmd:restricted-self-status", &stop)
         .await
         .expect("process restricted self status");
+    // ADR 0001: flywheel.status reads only canonical state:store:* / policy:* keys (no store_members probe).
     assert!(
-        matches!(
-            &restricted_self_out,
-            CommandProcessOutcome::Failed { code, .. } if code == E_HANDLER_FAILED
-        ),
-        "cmd:restricted-self-status: expected {E_HANDLER_FAILED}, got {restricted_self_out:?}"
+        matches!(&restricted_self_out, CommandProcessOutcome::Executed { .. }),
+        "cmd:restricted-self-status: expected Executed, got {restricted_self_out:?}"
     );
-    let restricted_self_msg = error_message(&backing, "cmd:restricted-self-status");
-    assert!(
-        restricted_self_msg.contains("E_PERMISSION_DENIED"),
-        "cmd:restricted-self-status: {restricted_self_msg}"
-    );
+
     assert_eq!(restricted_human_reads.load(Ordering::SeqCst), 0);
     assert_eq!(get_restricted_human_reads.load(Ordering::SeqCst), 0);
     for (exec, caller, target, cmd_id, needle) in [
@@ -1224,7 +1218,7 @@ async fn flywheel_handlers_fail_closed_when_store_members_table_is_read_restrict
             let expected: &[&str] = if spec.door == DoorClass::OneWay {
                 &["E_PERMISSION_DENIED"]
             } else {
-                &["tenancy lookup failed", "E_PERMISSION_DENIED"]
+                &["roster lookup failed", "E_PERMISSION_DENIED"]
             };
             commit_cmd_spec(&backing, caller, spec);
             let out = exec.process_command(&cmd_id, &stop).await.expect("process stale-owner cmd");
@@ -1299,6 +1293,8 @@ async fn flywheel_handlers_fail_closed_when_store_members_table_is_read_restrict
     let single_user = setup_store();
     ensure_store_members_table(&single_user);
     assert_eq!(store_members_is_populated(single_user.backend().as_ref()), Ok(false));
+    single_user.seed_owner(ALICE).unwrap();
+    single_user.seed_owner(DEFAULT_HUMAN_PRINCIPAL).unwrap();
     put_actor_node(&single_user, MALLORY, &["actor", "disabled"]);
     let su_exec = make_executor(single_user.clone(), FlywheelConfig::default());
     for (caller, spec) in [
@@ -1343,11 +1339,11 @@ async fn flywheel_handlers_fail_closed_when_store_members_table_is_read_restrict
         .body["result"];
     assert_eq!(
         su_status_res["merge_train"]["state_id"],
-        json!("state:human:owner:flywheel.merge_train.state")
+        json!("state:store:flywheel.merge_train.state")
     );
     assert_eq!(
         su_status_res["promote_train"]["state_id"],
-        json!("state:human:owner:flywheel.promote_train.state")
+        json!("state:store:flywheel.promote_train.state")
     );
 
     // 4b. Empty-roster `multi_user` parity: non-revoked, non-`human:owner` `role:owner` succeeds;
@@ -1362,7 +1358,6 @@ async fn flywheel_handlers_fail_closed_when_store_members_table_is_read_restrict
         DEFAULT_HUMAN_PRINCIPAL,
         cmd_spec("cmd:mu-empty-default-owner", "worker-fw", OP_FLYWHEEL_STATUS, DoorClass::Read, json!({})),
     );
-    empty_mu.set_multi_user(true).expect("enable multi_user");
     put_actor_node(&empty_mu, ALICE, &["actor", "role:owner"]);
     put_actor_node(&empty_mu, MALLORY, &["actor", "role:owner", "role:revoked"]);
 
@@ -1424,7 +1419,6 @@ async fn flywheel_handlers_fail_closed_when_store_members_table_is_read_restrict
         )
         .expect("seed meta_mu legacy owner pause");
     enable_multi_user_owner(&meta_mu, ALICE);
-    meta_mu.set_multi_user(true).expect("enable store:meta multi_user");
     let meta_human_reads = Arc::new(AtomicUsize::new(0));
     let meta_restricted_exec = make_executor_for(
         Store::from_backend_unhooked(Arc::new(ReadRestrictedStoreBackend {
@@ -1490,7 +1484,7 @@ async fn flywheel_handlers_fail_closed_when_store_members_table_is_read_restrict
             &meta_mu,
             "cmd:meta-restricted-alice-status",
             &meta_alice_out,
-            &["tenancy lookup failed", "E_PERMISSION_DENIED"],
+            &["roster lookup failed", "E_PERMISSION_DENIED"],
         ),
         None
     );
@@ -1941,6 +1935,7 @@ async fn v1_flywheel_decision_actuator_all_nine_options_and_triage_command() {
             .count()
     };
 
+    store.seed_owner(ALICE).unwrap();
     // 1. Triage scope: accept, defer, reject (+ inbox_for, resolves, snoozed_until_ms, replay).
     for opt in ["accept", "defer", "reject"] {
         let b = mk_binding("github", &format!("t-{opt}"), "impromptu", json!({}));
@@ -2102,28 +2097,9 @@ async fn v1_flywheel_decision_actuator_all_nine_options_and_triage_command() {
             ops: &'a [CommitOp],
             _state: &'a Option<impromptu_core::StateFn>,
         ) -> impromptu_store::PipelineFut<'a, Result<(), impromptu_store::CommitError>> {
-            // Pre-existing `packages/flywheel/src/control.rs:1776-1784` (shared with
-            // `FlywheelControlHandler`) writes `state:<owner>:flywheel.{merge,promote}_train`
-            // as `Caller::store()` when `caller != state_owner` (required by
-            // `check_state_namespace`). Every actuator-owned commit (`decision.applied`,
-            // `resolves`, `fw-alert:*`, triage, and `flywheel.triage`) must strictly pass
-            // `authorize_commit_with_mode`.
-            let is_legacy_train_state_only = !ops.is_empty()
-                && ops.iter().all(|op| match op {
-                    CommitOp::PutNode { id: Some(id), .. } => {
-                        id.starts_with("state:")
-                            && (id.ends_with(impromptu_flywheel::STATE_PROMOTE_TRAIN_KEY)
-                                || id.ends_with(impromptu_flywheel::STATE_MERGE_TRAIN_KEY))
-                    }
-                    CommitOp::EmitEvent { kind, .. } => kind == "trace.flywheel_control",
-                    _ => false,
-                });
-            if is_legacy_train_state_only {
-                return Box::pin(async { Ok(()) });
-            }
             let res = self
                 .0
-                .authorize_commit_with_mode(Some(&ctx.caller.principal), ops, &[], false)
+                .authorize_commit(Some(&ctx.caller.principal), ops, &[])
                 .map(|_| ());
             Box::pin(async move { res })
         }

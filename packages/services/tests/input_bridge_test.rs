@@ -42,6 +42,7 @@ async fn wait_for_pending_input_node(store: &Store, prompt_substr: &str) -> impr
 #[tokio::test]
 async fn store_get_input_handler_round_trips_requested_and_responded_with_schema_and_media() {
     let store = impromptu_store::in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     let mut human_sub = store.subscribe(&[Handle::Role("human".into())]).unwrap();
 
     let mut ctx = Context::default();
@@ -140,6 +141,7 @@ async fn store_get_input_handler_round_trips_requested_and_responded_with_schema
 #[tokio::test]
 async fn store_get_input_handler_supports_text_coercion_cancel_and_timeout() {
     let store = impromptu_store::in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     let cancel = CancellationToken::new();
     let mut ctx = Context::default();
     let gi = store_get_input_handler(store.clone(), "worker2", Some(cancel.clone()));
@@ -849,6 +851,7 @@ async fn store_get_input_delayed_first_poll_and_commit_exceeding_timeout_mark_ex
     // 4. Timely `input.responded` before deadline still resolves `responded`.
     {
         let store = impromptu_store::in_memory_store();
+        store.seed_owner("human:owner").unwrap();
         let mut ctx = Context::default();
         store_get_input_handler(store.clone(), "worker-respond", None).register(&mut ctx);
         let tool = ctx.funcs.iter().find(|f| f.name == "get_input").unwrap().clone();
@@ -972,7 +975,7 @@ async fn standalone_services_inbox_lifecycle_events_and_sqlite_restart_durabilit
     use impromptu_services::tool_access::{resolve_tool_access_inbox_node, AoDDecision};
     use impromptu_services::{
         approve_elevation, drop_elevation, elevation_inbox_node_id, request_elevation,
-        sweep_expired_elevations, ElevationRequest, PowerGroup, PrincipalRole, TenancyMode,
+        sweep_expired_elevations, ElevationRequest, PowerGroup, PrincipalRole, StoreRoster,
         TrustedContext, ELEVATION_APPROVED_EVENT, ELEVATION_DROPPED_EVENT,
         ELEVATION_EXPIRED_EVENT, ELEVATION_REQUESTED_EVENT,
     };
@@ -1096,7 +1099,7 @@ async fn standalone_services_inbox_lifecycle_events_and_sqlite_restart_durabilit
     let now_ms = store.now_ms();
     let mut members = BTreeMap::new();
     members.insert("human:bob".into(), PrincipalRole::Member);
-    let tenancy = TenancyMode::multi_user(["human:owner"], members);
+    let tenancy = StoreRoster::new(["human:owner"], members);
     let owner_ctx = TrustedContext::for_turn("human:owner", "human:owner", None, false, tenancy.clone());
     let worker_ctx = TrustedContext::for_turn("agent:worker1", "human:owner", None, false, tenancy);
 
@@ -1126,6 +1129,7 @@ async fn standalone_services_inbox_lifecycle_events_and_sqlite_restart_durabilit
     .unwrap();
     drop(store);
 
+    impromptu_store::seed_store_owner_path(&db, "human:owner").unwrap();
     let reopened = open_store_path(&db).unwrap();
     let el_approve_inbox = elevation_inbox_node_id(&el_approve.id);
     let el_drop_inbox = elevation_inbox_node_id(&el_drop.id);
@@ -1177,7 +1181,7 @@ async fn standalone_services_inbox_lifecycle_events_and_sqlite_restart_durabilit
     // 3. Configured non-default human owner handles and `inbox_node_id` propagate on
     //    `elevation.requested` and `elevation.expired` with zero extra tags.
     let local = impromptu_store::in_memory_store();
-    let alice_tenancy = TenancyMode::single_user("human:alice");
+    let alice_tenancy = StoreRoster::solo("human:alice");
     let alice_ctx =
         TrustedContext::for_turn("human:alice", "human:alice", None, false, alice_tenancy.clone());
     let alice_worker =

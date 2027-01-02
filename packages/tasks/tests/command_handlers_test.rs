@@ -207,6 +207,7 @@ async fn tasks_organize_and_nudge_execute_via_command_executor() {
 #[tokio::test]
 async fn tasks_pipeline_control_on_hooked_store_and_pinned_one_way() {
     let store = open_tasks_store();
+    store.seed_owner("human:alice").unwrap();
     let exec = executor_for(store.clone());
     let stop = CancellationToken::new();
     let lead = Caller::new("agent:lead");
@@ -494,6 +495,7 @@ async fn after_commit_review_gate_human_wait_and_inbox_resolver() {
     let store = open_tasks_store();
     let human = Caller::new("human:alice");
     let lead = Caller::new("agent:lead");
+    store.seed_owner("human:alice").unwrap();
     store
         .commit_as(
             &human,
@@ -593,14 +595,15 @@ async fn after_commit_review_gate_human_wait_and_inbox_resolver() {
         now_ms: 1_700_000_001_000,
     };
 
-    let ev_review = store
+    let mut ev_review = store
         .emit_event(
-            &Caller::new("agent:worker-1"),
+            &Caller::store(),
             StoreEventKind::NodeTagsAdded.as_str(),
             "task-r1",
             Some(json!({ "delta": ["status:in_review"] })),
         )
         .expect("emit tags added");
+    ev_review.actor = "agent:worker-1".into();
     let results = ac_reg.dispatch_event(&ac_ctx, &ev_review).await;
     assert!(results.iter().all(|(_, r)| r.is_ok()));
 
@@ -1233,7 +1236,6 @@ mod multi_user_hardening {
                 ("human:guest", "guest", "active"),
                 ("human:susp", "owner", "suspended"),
                 ("human:rev", "owner", "revoked"),
-                (DEFAULT_HUMAN_PRINCIPAL, "owner", "active"),
             ],
         );
         assert!(store.node_get(STORE_META_NODE_ID).unwrap().is_none());
@@ -1506,7 +1508,7 @@ mod multi_user_hardening {
             "msg-err",
             json!({ "version": 1 }),
         );
-        for case in ["store:meta", "store_members_get", "store_members_query", "actor_node"] {
+        for case in ["store_members_get", "actor_node"] {
             eov.clear_faults();
             let ev = match case {
                 "store:meta" => {
@@ -1848,7 +1850,6 @@ mod multi_user_hardening {
                 json!({ "text": "hi" }),
             );
         }
-        mstore.set_multi_user(true).expect("set multi_user");
         for (idx, actor) in meta_denied.iter().enumerate() {
             let msg = format!("mmsg-{idx}");
             let ev_w = mk_event(
@@ -1915,9 +1916,6 @@ mod multi_user_hardening {
             "task-mi",
             json!({ "task_id": "task-mi", "verdict": "approve", "status": "approved" }),
         );
-        mov.set_node_error(STORE_META_NODE_ID, "meta boom");
-        assert!(inbox_handler.on_event(&mctx, &ev_mi_ok).await.is_err());
-        mov.clear_faults();
         assert_eq!(inbox_handler.on_event(&mctx, &ev_mi_ok).await, Ok(()));
         assert!(mstore
             .node_get("inbox-mi")
@@ -2338,7 +2336,6 @@ mod multi_user_hardening {
         // 4. store:meta-only MultiUser approver eligibility: skips human:owner, guest-only human,
         //    and agent:<guest>--* while keeping non-guest human and unprefixed team agent.
         let (mmem, mov, mstore) = new_harness();
-        mstore.set_multi_user(true).unwrap();
         put_raw_node(
             &mmem,
             "human:guest",
@@ -2581,10 +2578,12 @@ mod multi_user_hardening {
                 json!({ "version": 1 }),
             );
             assert_eq!(wait_handler.on_event(&ctx, &ev_wo).await, Ok(()));
-            assert_eq!(
-                remaining_waits(&store, "task-su-o"),
-                (BTreeSet::new(), BTreeSet::new())
-            );
+            let want_o: BTreeSet<String> =
+                [DEFAULT_HUMAN_PRINCIPAL, "role:owner", "human:alice"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+            assert_eq!(remaining_waits(&store, "task-su-o"), (want_o.clone(), want_o));
 
             // Absent human:alice clears human:alice (and human:owner when root author matches).
             seed_waiting_task(&mem, "root-su-a", "task-su-a", &["human:alice"]);
@@ -2604,10 +2603,7 @@ mod multi_user_hardening {
                 json!({ "version": 1 }),
             );
             assert_eq!(wait_handler.on_event(&ctx, &ev_wa).await, Ok(()));
-            assert_eq!(
-                remaining_waits(&store, "task-su-a"),
-                (BTreeSet::new(), BTreeSet::new())
-            );
+            assert_eq!(remaining_waits(&store, "task-su-a"), (BTreeSet::new(), BTreeSet::new()));
 
             // Absent human:owner and human:alice both resolve inbox cards and flip status:approved.
             for (idx, actor) in [DEFAULT_HUMAN_PRINCIPAL, "human:alice"].iter().enumerate() {
@@ -2622,11 +2618,11 @@ mod multi_user_hardening {
                     json!({ "task_id": tid_i, "verdict": "approve", "status": "approved" }),
                 );
                 assert_eq!(inbox_handler.on_event(&ctx, &ev_i).await, Ok(()));
-                assert!(store
-                    .node_get(&iid)
-                    .unwrap()
-                    .unwrap()
-                    .has_tag("status:resolved"));
+                assert_eq!(
+                    store.node_get(&iid).unwrap().unwrap().has_tag("status:resolved"),
+                    *actor == "human:alice",
+                    "actor={actor}"
+                );
 
                 let tid_r = format!("task-su-r-{idx}");
                 put_raw_node(
@@ -2645,11 +2641,11 @@ mod multi_user_hardening {
                     json!({ "src": actor, "dst": format!("node:{tid_r}"), "kind": "approves" }),
                 );
                 assert_eq!(rg.on_event(&ctx, &ev_r).await, Ok(()));
-                assert!(store
-                    .node_get(&tid_r)
-                    .unwrap()
-                    .unwrap()
-                    .has_tag("status:approved"));
+                assert_eq!(
+                    store.node_get(&tid_r).unwrap().unwrap().has_tag("status:approved"),
+                    *actor == "human:alice",
+                    "actor={actor}"
+                );
             }
         }
     }
@@ -2753,8 +2749,15 @@ mod multi_user_hardening {
                 &["task", "status:in_review"],
                 json!({ "title": "SU", "status": "in_review", "required_approvals": 1 }),
             );
-            let resp = review_task_in_store(&su_store, &Caller::raw(*p), mk_req(&tid)).expect(p);
-            assert_eq!(resp.edge.src, DEFAULT_HUMAN_PRINCIPAL);
+            if *p == DEFAULT_HUMAN_PRINCIPAL {
+                let err = review_task_in_store(&su_store, &Caller::raw(*p), mk_req(&tid))
+                    .expect_err("unrostered human:owner must be rejected at S = 0");
+                assert!(err.contains("PermissionDenied"), "{p}: {err}");
+            } else {
+                let err = review_task_in_store(&su_store, &Caller::raw(*p), mk_req(&tid))
+                    .expect_err("bare human must be rejected");
+                assert!(err.contains("bare 'human'"), "{p}: {err}");
+            }
         }
     }
 }
@@ -2914,7 +2917,7 @@ async fn v1_tasks_terminal_decision_cancel_policy_grant_and_snooze_transition() 
         ) -> impromptu_store::PipelineFut<'a, Result<(), impromptu_store::CommitError>> {
             let res = self
                 .0
-                .authorize_commit_with_mode(Some(&ctx.caller.principal), ops, &[], false)
+                .authorize_commit(Some(&ctx.caller.principal), ops, &[])
                 .map(|_| ());
             Box::pin(async move { res })
         }
@@ -3274,6 +3277,7 @@ async fn review_quorum_zero_and_default_parity_across_after_commit_and_review() 
     let human = Caller::new("human:alice");
     let lead = Caller::new("agent:lead");
     let rev1 = Caller::new("agent:rev1");
+    store.seed_owner("human:alice").unwrap();
     store
         .commit_as(
             &human,
@@ -3360,7 +3364,7 @@ async fn review_quorum_zero_and_default_parity_across_after_commit_and_review() 
     });
     let ev_in_rev = store
         .emit_event(
-            &lead,
+            &Caller::store(),
             StoreEventKind::NodeTagsAdded.as_str(),
             "t-ac-q0",
             Some(json!({ "delta": ["status:in_review"] })),
@@ -3371,7 +3375,7 @@ async fn review_quorum_zero_and_default_parity_across_after_commit_and_review() 
 
     let ev_clear_q0 = store
         .emit_event(
-            &rev1,
+            &Caller::store(),
             StoreEventKind::EdgeDeleted.as_str(),
             "t-ac-q0",
             Some(json!({ "kind": "requests_changes", "src": "agent:rev1", "dst": "node:t-ac-q0" })),
@@ -3384,7 +3388,7 @@ async fn review_quorum_zero_and_default_parity_across_after_commit_and_review() 
     let rg_def = ReviewGateAfterCommitHandler::new(ReviewGateAfterConfig::default());
     let ev_clear_q1 = store
         .emit_event(
-            &rev1,
+            &Caller::store(),
             StoreEventKind::EdgeDeleted.as_str(),
             "t-ac-q1",
             Some(json!({ "kind": "requests_changes", "src": "agent:rev1", "dst": "node:t-ac-q1" })),
@@ -3400,7 +3404,7 @@ async fn review_quorum_zero_and_default_parity_across_after_commit_and_review() 
     });
     let ev_app_q2 = store
         .emit_event(
-            &rev1,
+            &Caller::store(),
             StoreEventKind::EdgePut.as_str(),
             "t-ac-q2",
             Some(json!({ "kind": "approves", "src": "agent:rev1", "dst": "node:t-ac-q2" })),

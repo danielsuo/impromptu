@@ -15,7 +15,8 @@ use crate::types::{
 };
 use impromptu_core::state::{
     check_controller_conflict, count_distinct_approvers_backend, effective_controller_backend,
-    is_effective_multi_user_backend, next_node_id, normalize_tag, normalize_tags, Caller,
+    next_node_id, normalize_tag, normalize_tags, resolve_store_members_caller_auth, Caller,
+    CommitProvenance,
     CommitError, CommitOp, CommitResult, Edge, Handle, Node, Precondition, StoreBackend,
     StoreBackendExt, StoreRead, StoreReadResult, DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR,
 };
@@ -366,18 +367,21 @@ fn resolve_reviewer_principal(store: &dyn StoreBackend, raw: &str) -> Result<Str
         );
     }
     if trimmed.eq_ignore_ascii_case("human") {
-        if is_effective_multi_user_backend(store)? {
-            return Err(
-                "PermissionDenied: bare 'human' principal is forbidden on multi-user stores; expected 'human:<id>'"
-                    .into(),
-            );
-        }
-        return Ok(DEFAULT_HUMAN_PRINCIPAL.to_string());
+        return Err(
+            "PermissionDenied: bare 'human' principal is forbidden; expected 'human:<id>'"
+                .into(),
+        );
     }
-    let reject_default_owner = || -> Result<(), String> {
-        if is_effective_multi_user_backend(store)? {
+    let require_rostered_default_owner = |candidate: &str| -> Result<(), String> {
+        let rostered = candidate == DEFAULT_HUMAN_PRINCIPAL
+            && resolve_store_members_caller_auth(store, DEFAULT_HUMAN_PRINCIPAL)?
+                .is_some_and(|a| {
+                    a.provenance
+                        .is_some_and(|p| p != CommitProvenance::UntrustedData)
+                });
+        if !rostered {
             return Err(format!(
-                "PermissionDenied: default '{DEFAULT_HUMAN_PRINCIPAL}' principal is forbidden on multi-user stores; expected 'human:<id>'"
+                "PermissionDenied: unrostered default '{DEFAULT_HUMAN_PRINCIPAL}' principal is forbidden; expected 'human:<id>'"
             ));
         }
         Ok(())
@@ -388,7 +392,7 @@ fn resolve_reviewer_principal(store: &dyn StoreBackend, raw: &str) -> Result<Str
         .trim()
         .eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
     {
-        reject_default_owner()?;
+        require_rostered_default_owner(trimmed.trim_start_matches('@').trim())?;
         checked_default_owner = true;
     }
     if trimmed.starts_with("role:") || trimmed.starts_with("node:") {
@@ -408,7 +412,7 @@ fn resolve_reviewer_principal(store: &dyn StoreBackend, raw: &str) -> Result<Str
                 );
             }
             if !checked_default_owner && s.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
-                reject_default_owner()?;
+                require_rostered_default_owner(&s)?;
             }
             Ok(s)
         }

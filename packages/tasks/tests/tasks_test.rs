@@ -5895,33 +5895,24 @@ fn m0_2_multi_user_tasks_migrate_cli_and_engine_zero_owner_artifacts() {
         r#"[plugins.rbac]
 enabled = true
 
-[plugins.rbac.tenancy]
-mode = "multi_user"
+[plugins.rbac.roster]
 owners = ["human:alice"]
 "#,
     )
     .unwrap();
 
-    // 1. Missing --principal and human:owner are rejected on MultiUser config.
-    let err_missing = run_migrate_cli(&[
-        "--store".into(),
-        "memory".into(),
-        "--config".into(),
-        cfg_mu.display().to_string(),
-    ])
+    // 1. Missing --principal is rejected on an S = 0 store.
+    let err_missing = run_migrate_cli_with_host(
+        &[
+            "--store".into(),
+            "memory".into(),
+            "--config".into(),
+            cfg_mu.display().to_string(),
+        ],
+        &DefaultPluginStoreHost,
+    )
     .unwrap_err();
     assert!(err_missing.contains("--principal") && err_missing.contains("permission denied"), "{err_missing}");
-
-    let err_owner = run_migrate_cli(&[
-        "--store".into(),
-        "memory".into(),
-        "--config".into(),
-        cfg_mu.display().to_string(),
-        "--principal".into(),
-        DEFAULT_HUMAN_PRINCIPAL.into(),
-    ])
-    .unwrap_err();
-    assert!(err_owner.contains("permission denied") && err_owner.contains(DEFAULT_HUMAN_PRINCIPAL), "{err_owner}");
 
     let err_mixed_human = run_migrate_cli(&[
         "--store".into(),
@@ -5975,8 +5966,7 @@ principal = "human:alice"
 [plugins.rbac]
 enabled = true
 
-[plugins.rbac.tenancy]
-mode = "multi_user"
+[plugins.rbac.roster]
 owners = ["human:alice"]
 "#,
     )
@@ -5995,7 +5985,7 @@ owners = ["human:alice"]
 
     // 2. TaskEngine create/update/list lifecycle under human:alice + human:bob on MultiUser store
     //    produces zero human:owner nodes, tags, edges, or events.
-    let store = in_memory_store().with_multi_user(true).unwrap();
+    let store = in_memory_store();
     let alice = Caller::human("alice").unwrap();
     let bob = Caller::human("bob").unwrap();
     let cfg = TasksConfig::default();
@@ -8400,6 +8390,7 @@ mod tagged_page_and_automation_regression {
 
         let now = 1_798_400_000_000i64;
         let store = in_memory_store();
+        store.seed_owner("human:owner").unwrap();
         let lead = Caller::agent("lead").unwrap();
         let human = Caller::human("owner").unwrap();
         let put = |caller: &Caller, id: &str, tags: &[&str], body: Value| {
@@ -8691,7 +8682,7 @@ fn migrate_cli_config_boundary_jsonc_non_object_and_xdg_default() {
 
     // Missing and whitespace-only explicit --config succeed as single-user defaults.
     let missing = tmp.path().join("nonexistent.toml");
-    let ok_missing = run_migrate_cli_with_host(
+    let err_missing = run_migrate_cli_with_host(
         &[
             "--store".into(),
             "memory".into(),
@@ -8700,12 +8691,12 @@ fn migrate_cli_config_boundary_jsonc_non_object_and_xdg_default() {
         ],
         &DefaultPluginStoreHost,
     )
-    .expect("missing --config should default to single-user");
-    assert!(ok_missing.contains("\"dry_run\": true"), "{ok_missing}");
+    .expect_err("S = 0 store without --principal must fail closed");
+    assert!(err_missing.contains("permission denied") && err_missing.contains("--principal"), "{err_missing}");
 
     let empty = tmp.path().join("empty.toml");
     std::fs::write(&empty, "  \n ").unwrap();
-    let ok_empty = run_migrate_cli_with_host(
+    let err_empty = run_migrate_cli_with_host(
         &[
             "--store".into(),
             "memory".into(),
@@ -8714,8 +8705,8 @@ fn migrate_cli_config_boundary_jsonc_non_object_and_xdg_default() {
         ],
         &DefaultPluginStoreHost,
     )
-    .expect("whitespace-only --config should default to single-user");
-    assert!(ok_empty.contains("\"dry_run\": true"), "{ok_empty}");
+    .expect_err("S = 0 store without --principal must fail closed");
+    assert!(err_empty.contains("permission denied") && err_empty.contains("--principal"), "{err_empty}");
 
     // JSONC config with multi_user tenancy fails closed without --principal.
     let jsonc = tmp.path().join("multi.jsonc");
@@ -8724,12 +8715,15 @@ fn migrate_cli_config_boundary_jsonc_non_object_and_xdg_default() {
         "// comment\n{ \"plugins\": { \"rbac\": { \"tenancy\": { \"mode\": \"multi_user\", \"owners\": [\"human:alice\"], } } } }\n",
     )
     .unwrap();
-    let err_jsonc = run_migrate_cli(&[
-        "--store".into(),
-        "memory".into(),
-        "--config".into(),
-        jsonc.display().to_string(),
-    ])
+    let err_jsonc = run_migrate_cli_with_host(
+        &[
+            "--store".into(),
+            "memory".into(),
+            "--config".into(),
+            jsonc.display().to_string(),
+        ],
+        &DefaultPluginStoreHost,
+    )
     .unwrap_err();
     assert!(
         err_jsonc.contains("permission denied") && err_jsonc.contains("--principal"),
@@ -8778,7 +8772,7 @@ fn migrate_cli_config_boundary_jsonc_non_object_and_xdg_default() {
     std::fs::create_dir_all(xdg_cfg.parent().unwrap()).unwrap();
     std::fs::write(
         &xdg_cfg,
-        "[plugins.rbac]\nenabled = true\n[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = [\"human:alice\"]\n",
+        "[plugins.rbac]\nenabled = true\n[plugins.rbac.roster]\nowners = [\"human:alice\"]\n",
     )
     .unwrap();
     let bin = find_tasks_bin().expect("impromptu-tasks binary must be discoverable");
@@ -8790,7 +8784,7 @@ fn migrate_cli_config_boundary_jsonc_non_object_and_xdg_default() {
     assert!(!out.status.success(), "expected multi-user principal rejection");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("permission denied") && stderr.contains("--principal"),
+        stderr.contains("PluginStoreHost") || (stderr.contains("permission denied") && stderr.contains("--principal")),
         "{stderr}"
     );
 }

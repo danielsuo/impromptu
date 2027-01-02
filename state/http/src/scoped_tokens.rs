@@ -12,7 +12,8 @@ pub(crate) use revocation::{
 };
 
 use crate::auth::{
-    ct_eq, is_hex128, is_multi_user_store_meta, lookup_store_member_row,
+    ct_eq, is_hex128, lookup_store_member_row, validate_non_default_principal,
+    PRINCIPAL_NOT_PERMITTED_REASON,
     principal_node_revoked_reason, require_principal_or_rostered_default, AuthBackend, AuthContext,
     AuthCredential, AuthError, AuthScope,
     AuthTransport, AuthenticatedIdentity, Principal, NOT_ACTIVE_MEMBER_REASON,
@@ -34,7 +35,7 @@ use axum::response::Response;
 use axum::Json;
 use impromptu_core::lock_or_recover;
 use impromptu_core::state::{
-    epoch_now_ms, is_human_principal, validate_multi_user_principal, StoreBackend, StoreRead,
+    epoch_now_ms, is_human_principal, StoreBackend, StoreRead,
     StoreReadResult,
 };
 use impromptu_store::backend::store_members_is_populated;
@@ -153,7 +154,7 @@ pub(crate) fn validate_human_member_principal(
     raw: &str,
     non_human_err: impl FnOnce() -> ApiError,
 ) -> Result<String, ApiError> {
-    let canon = validate_multi_user_principal(field, raw)
+    let canon = validate_non_default_principal(field, raw)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     if !is_human_principal(&canon) {
         return Err(non_human_err());
@@ -682,11 +683,9 @@ fn auth_scope_for_token(
     }
 }
 
-const MULTI_USER_PRINCIPAL_DENIED: &str = "principal is not permitted in MultiUser mode";
-
-fn require_multi_user_principal(field: &str, raw: &str) -> Result<String, ApiError> {
-    validate_multi_user_principal(field, raw)
-        .map_err(|_| ApiError::forbidden_reason(MULTI_USER_PRINCIPAL_DENIED))
+fn require_non_default_principal(field: &str, raw: &str) -> Result<String, ApiError> {
+    validate_non_default_principal(field, raw)
+        .map_err(|_| ApiError::forbidden_reason(PRINCIPAL_NOT_PERMITTED_REASON))
 }
 
 fn require_unrevoked_principal(
@@ -718,22 +717,17 @@ fn require_active_owned_agent_controller(
     Ok(())
 }
 
-/// Live Store backend, verified `store_uid`, and server-level `MultiUser` flag
+/// Live Store backend and verified `store_uid`
 /// shared by scoped token mint and directive consumption checks.
 #[derive(Clone, Copy)]
 pub(crate) struct TokenStoreCtx<'a> {
     pub(crate) backend: &'a dyn StoreBackend,
     pub(crate) live_store_uid: &'a str,
-    pub(crate) server_multi_user: bool,
 }
 
 impl TokenStoreCtx<'_> {
-    fn resolve_tenancy(self) -> Result<(bool, bool), ApiError> {
-        let has_members =
-            store_members_is_populated(self.backend).map_err(|_| ApiError::internal())?;
-        let effective_mu =
-            self.server_multi_user || has_members || is_multi_user_store_meta(self.backend)?;
-        Ok((has_members, effective_mu))
+    fn has_members(self) -> Result<bool, ApiError> {
+        store_members_is_populated(self.backend).map_err(|_| ApiError::internal())
     }
 }
 
@@ -1189,7 +1183,6 @@ impl ScopedTokenStore {
         let TokenStoreCtx {
             backend,
             live_store_uid,
-            server_multi_user: _,
         } = ctx;
         if live_store_uid != self.inner.store_uid {
             return Err(ApiError::forbidden_reason("store_uid mismatch"));
@@ -1199,10 +1192,8 @@ impl ScopedTokenStore {
                 "only an authenticated human member can mint agent child tokens",
             ));
         };
-        let (has_members, effective_mu) = ctx.resolve_tenancy()?;
-        if effective_mu {
-            require_principal_or_rostered_default(backend, has_members, "parent principal", human_id)?;
-        }
+        let has_members = ctx.has_members()?;
+        require_principal_or_rostered_default(backend, has_members, "parent principal", human_id)?;
         let member_role = if has_members {
             let Some((role, status)) =
                 lookup_store_member_row(backend, human_id).map_err(|_| ApiError::internal())?
@@ -1215,7 +1206,7 @@ impl ScopedTokenStore {
                 ));
             }
             role
-        } else if effective_mu && parent.is_external_sso {
+        } else if parent.is_external_sso {
             return Err(ApiError::forbidden_reason(NOT_ACTIVE_MEMBER_REASON));
         } else if parent.scope == AuthScope::Owner {
             "owner".to_string()
@@ -1239,7 +1230,7 @@ impl ScopedTokenStore {
                 "invalid child agent principal format",
             ));
         };
-        let canon_agent = validate_multi_user_principal("child agent", &candidate_agent)
+        let canon_agent = validate_non_default_principal("child agent", &candidate_agent)
             .map_err(|_| ApiError::forbidden_reason("invalid child agent principal"))?;
         let Some(bare_agent) = canon_agent.strip_prefix("agent:") else {
             return Err(ApiError::forbidden_reason("invalid child agent principal"));
@@ -1448,7 +1439,6 @@ impl ScopedTokenStore {
         let TokenStoreCtx {
             backend,
             live_store_uid,
-            server_multi_user: _,
         } = ctx;
         if live_store_uid != self.inner.store_uid {
             return Err(ApiError::forbidden_reason("store_uid mismatch"));
@@ -1463,10 +1453,8 @@ impl ScopedTokenStore {
                 "only a Store Owner can mint a Directive token",
             ));
         }
-        let (has_members, effective_mu) = ctx.resolve_tenancy()?;
-        if effective_mu {
-            require_principal_or_rostered_default(backend, has_members, "issuer principal", owner_id)?;
-        }
+        let has_members = ctx.has_members()?;
+        require_principal_or_rostered_default(backend, has_members, "issuer principal", owner_id)?;
         if has_members {
             let Some((role, status)) =
                 lookup_store_member_row(backend, owner_id).map_err(|_| ApiError::internal())?
@@ -1480,12 +1468,12 @@ impl ScopedTokenStore {
                     "only an active Store Owner can mint a Directive token",
                 ));
             }
-        } else if effective_mu && issuer.is_external_sso {
+        } else if issuer.is_external_sso {
             return Err(ApiError::forbidden_reason(NOT_ACTIVE_MEMBER_REASON));
         }
         require_unrevoked_principal(backend, &issuer.principal)?;
 
-        let canon_agent = validate_multi_user_principal("agent principal", raw_agent_principal)
+        let canon_agent = validate_non_default_principal("agent principal", raw_agent_principal)
             .map_err(|_| ApiError::bad_request("invalid agent principal"))?;
         let parsed_agent = Principal::parse(&canon_agent)
             .map_err(|_| ApiError::bad_request("invalid agent principal"))?;
@@ -1609,7 +1597,6 @@ impl ScopedTokenStore {
         let TokenStoreCtx {
             backend,
             live_store_uid,
-            server_multi_user: _,
         } = ctx;
         if live_store_uid != self.inner.store_uid {
             return Err(ApiError::forbidden_reason("store_uid mismatch"));
@@ -1685,16 +1672,14 @@ impl ScopedTokenStore {
                 "invalid directive token principal",
             ));
         }
-        let (has_members, effective_mu) = ctx.resolve_tenancy()?;
-        if effective_mu {
-            require_principal_or_rostered_default(
-                backend,
-                has_members,
-                "initiating principal",
-                &rec_init,
-            )?;
-            require_multi_user_principal("agent principal", &rec_agent)?;
-        }
+        let has_members = ctx.has_members()?;
+        require_principal_or_rostered_default(
+            backend,
+            has_members,
+            "initiating principal",
+            &rec_init,
+        )?;
+        require_non_default_principal("agent principal", &rec_agent)?;
         if has_members {
             let ok = lookup_store_member_row(backend, &rec_init)
                 .map_err(|_| ApiError::internal())?
@@ -2201,12 +2186,11 @@ pub(crate) async fn handle_mint_token(
     let store = state.store.clone();
     let scoped = state.scoped_tokens.clone();
     let read_only = state.config.read_only;
-    let server_multi_user = state.server_auth.is_multi_user();
     let mode = req.mode.unwrap_or(TokenAccessMode::Rw);
 
     let out = run_blocking(move || {
         let live_uid = resolve_checked_store_uid(&store, &headers, req.store_uid.as_deref())?;
-        let canon = validate_multi_user_principal("principal", &req.principal)
+        let canon = validate_non_default_principal("principal", &req.principal)
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
         let backend = store.backend().as_ref();
 
@@ -2216,7 +2200,6 @@ pub(crate) async fn handle_mint_token(
                     TokenStoreCtx {
                         backend,
                         live_store_uid: &live_uid,
-                        server_multi_user,
                     },
                     &auth.identity,
                     &canon,
@@ -2234,7 +2217,6 @@ pub(crate) async fn handle_mint_token(
         };
         let (caller_role, has_members) = require_active_owner_or_admin(
             backend,
-            server_multi_user,
             &auth.identity,
             "minting human member tokens requires active Owner or Admin role",
             None,
@@ -2387,7 +2369,6 @@ pub(crate) async fn handle_mint_child_token(
     let req = extract_json(payload)?;
     let store = state.store.clone();
     let scoped = state.scoped_tokens.clone();
-    let server_multi_user = state.server_auth.is_multi_user();
     let parent = auth.identity.clone();
     let out = run_blocking(move || {
         let live_uid = resolve_checked_store_uid(&store, &headers, req.store_uid.as_deref())?;
@@ -2395,7 +2376,6 @@ pub(crate) async fn handle_mint_child_token(
             TokenStoreCtx {
                 backend: store.backend().as_ref(),
                 live_store_uid: &live_uid,
-                server_multi_user,
             },
             &parent,
             &req.agent_principal,
@@ -2434,7 +2414,6 @@ pub(crate) async fn handle_mint_directive_token(
     let req = extract_json(payload)?;
     let store = state.store.clone();
     let scoped = state.scoped_tokens.clone();
-    let server_multi_user = state.server_auth.is_multi_user();
     let issuer = auth.identity.clone();
     let out = run_blocking(move || {
         let live_uid = resolve_checked_store_uid(&store, &headers, req.store_uid.as_deref())?;
@@ -2442,7 +2421,6 @@ pub(crate) async fn handle_mint_directive_token(
             TokenStoreCtx {
                 backend: store.backend().as_ref(),
                 live_store_uid: &live_uid,
-                server_multi_user,
             },
             &issuer,
             &req.agent_principal,

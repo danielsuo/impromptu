@@ -772,11 +772,30 @@ pub async fn bootstrap_zero_config(layout: &SuperviseLayout) -> Result<Bootstrap
     let docs = compose_policy_docs(DEFAULT_SEED_PROFILE, &[])?;
     let server_auth =
         StoreServerAuth::from_env().with_config_path(layout.config_path.clone());
+    // ADR 0001: bootstrap the solo `Owner` strictly on a brand-new local
+    // SQLite Store when local loopback auth applies (never on an existing /
+    // migrated empty-roster shared Store, `--allow-remote`, or external auth).
+    let is_fresh_sqlite =
+        matches!(backend, SupervisedStoreBackend::Sqlite) && !layout.store_path.exists();
+    let bootstrap_owner = if is_fresh_sqlite {
+        let auth_mode = crate::store_server::resolve_supervised_auth_mode(
+            layout.config_path.as_deref(),
+            &layout.config_dir,
+        )?;
+        if auth_mode.allow_auto_bearer && !auth_mode.allow_remote {
+            Some(crate::store_server::configured_solo_owner_or_default(
+                layout.config_path.as_deref(),
+            )?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let apply_opts = SeedApplyOpts {
         profile: DEFAULT_SEED_PROFILE.to_string(),
         dry_run: false,
-        multi_user: None,
-        owner: None,
+        owner: bootstrap_owner,
     };
     let seed_report = match backend {
         SupervisedStoreBackend::Sqlite => {

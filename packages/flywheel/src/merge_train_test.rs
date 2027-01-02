@@ -1,7 +1,13 @@
 use super::*;
-use impromptu_store::{in_memory_store, Caller, Store};
+use impromptu_store::{Caller, Store};
 use std::fs;
 use std::path::Path;
+
+fn in_memory_store() -> Store {
+    let s = impromptu_store::in_memory_store();
+    s.seed_owner("human:owner").unwrap();
+    s
+}
 
 const BROAD_SCOPES: &[&str] = &["clients/web/**", "packages/swarm/**", "vendor/plugins/swarm/**"];
 const PLUGIN_ROOTS: &[&str] = &["packages", "vendor/plugins"];

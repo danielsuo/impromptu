@@ -252,6 +252,7 @@ fn store_persistence_enforces_human_only_rbac_and_provenance() {
     let once = mk_rule("r-once", RuleEffect::Allow, vec![], vec![], RuleLifetime::Once);
     assert!(save_permission_rule(&store, &human, once).is_err());
 
+    store.seed_owner(&human.principal).unwrap();
     save_permission_rule(&store, &human, rule.clone()).unwrap();
     set_default_permission_policy(&store, &human, Some(AgentPermissionPolicy::AutoAllowAll))
         .unwrap();

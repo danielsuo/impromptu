@@ -327,7 +327,6 @@ pub(super) async fn send_fenced_frame(
 #[derive(Clone, Copy)]
 pub(crate) struct WatchFenceCtx<'a> {
     pub(crate) backend: &'a Arc<dyn StoreBackend>,
-    pub(crate) server_mu: bool,
     pub(crate) identity: &'a AuthenticatedIdentity,
     pub(crate) revoke_token: Option<&'a CancellationToken>,
 }
@@ -373,7 +372,7 @@ pub(crate) async fn settle_acl_epoch(
         if let Some(authz) = ctx.identity.read_authorizer.as_ref() {
             authz.invalidate_all();
         }
-        if !is_store_member_active_async(ctx.backend, ctx.server_mu, ctx.identity, false).await {
+        if !is_store_member_active_async(ctx.backend, ctx.identity, false).await {
             return AclSettle::Closed;
         }
     }
@@ -546,7 +545,6 @@ mod tests {
             let ctx = TraceDrainCtx {
                 hub: &hub,
                 backend: &backend,
-                server_mu: true,
                 auth: &auth,
                 revoke_token: revoke_token.as_ref(),
                 query: all_query(16),
@@ -1047,7 +1045,6 @@ mod tests {
             let backend: Arc<dyn StoreBackend> = be.clone();
             let ctx = WatchFenceCtx {
                 backend: &backend,
-                server_mu: true,
                 identity: &sub.identity,
                 revoke_token: None,
             };
@@ -1104,7 +1101,6 @@ mod tests {
                 let h = tokio::spawn(async move {
                     let ctx = WatchFenceCtx {
                         backend: &backend,
-                        server_mu: true,
                         identity: &id,
                         revoke_token: Some(&tok_t),
                     };
@@ -1196,7 +1192,6 @@ mod tests {
             let backend: Arc<dyn StoreBackend> = be.clone();
             let ctx = WatchFenceCtx {
                 backend: &backend,
-                server_mu: true,
                 identity: &id,
                 revoke_token: Some(&tok),
             };
@@ -1269,7 +1264,6 @@ mod tests {
             let h = tokio::spawn(async move {
                 let ctx = WatchFenceCtx {
                     backend: &backend,
-                    server_mu: true,
                     identity: &id,
                     revoke_token: None,
                 };
@@ -1331,7 +1325,6 @@ mod tests {
                 let h = tokio::spawn(async move {
                     let ctx = WatchFenceCtx {
                         backend: &backend,
-                        server_mu: true,
                         identity: &id,
                         revoke_token: None,
                     };
@@ -1445,7 +1438,6 @@ mod tests {
         let backend: Arc<dyn StoreBackend> = be.clone();
         let ctx = WatchFenceCtx {
             backend: &backend,
-            server_mu: true,
             identity: &sub.identity,
             revoke_token: None,
         };
@@ -1465,7 +1457,6 @@ mod tests {
         let hw = tokio::spawn(async move {
             let ctx = WatchFenceCtx {
                 backend: &be_w,
-                server_mu: true,
                 identity: &id_w,
                 revoke_token: None,
             };

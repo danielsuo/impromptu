@@ -560,6 +560,7 @@ mod tests {
         assert_eq!(legacy_report.plugins.len(), 1);
 
         let store = impromptu_store::in_memory_store();
+        store.seed_owner("human:owner").unwrap();
         let caller = Caller::new("human:owner");
         seed_plugins_into_store(&store, &caller, &legacy_report.plugins).unwrap();
         let initial_rows = list_plugins(&store).unwrap();

@@ -239,13 +239,18 @@ async fn oop_binary_enforces_vetoes_and_applies_follow_up_transitions_over_jsonr
 
     // 5. End-to-end `rpc_server` (`impromptu-store` / remote RPC store shared server path)
     //    auto-loading OOP `impromptu-swarm` from `[plugins]` on `store/open` (zero `rusqlite`).
+    let shared_opener: Arc<dyn impromptu_store::StoreServerOpener> =
+        Arc::new(impromptu_store::SharedStoreOpener::new(MemoryStoreServerOpener));
+    let open_params = StoreOpenParams {
+        target: ":memory:".into(),
+        config_path: Some(cfg_path.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let _seeded = shared_opener.open(&open_params).unwrap();
+    impromptu_store::seed_store_owner(_seeded.backend.as_ref(), "human:admin").unwrap();
     let rpc_backend = connect_in_process_for_test(
-        Arc::new(MemoryStoreServerOpener),
-        StoreOpenParams {
-            target: "memory".into(),
-            config_path: Some(cfg_path.to_string_lossy().into_owned()),
-            ..Default::default()
-        },
+        shared_opener,
+        open_params,
     )
     .expect("open store via rpc_server with [plugins]");
     let rpc_store = Store::from_backend_unhooked(Arc::new(rpc_backend));
@@ -339,13 +344,18 @@ deliver_leading_edge = false
     )
     .unwrap();
 
+    let shared_opener: Arc<dyn impromptu_store::StoreServerOpener> =
+        Arc::new(impromptu_store::SharedStoreOpener::new(MemoryStoreServerOpener));
+    let open_params = StoreOpenParams {
+        target: ":memory:".into(),
+        config_path: Some(cfg_path.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let _seeded = shared_opener.open(&open_params).unwrap();
+    impromptu_store::seed_store_owner(_seeded.backend.as_ref(), "human:admin").unwrap();
     let rpc_backend = connect_in_process_for_test(
-        Arc::new(MemoryStoreServerOpener),
-        StoreOpenParams {
-            target: "memory".into(),
-            config_path: Some(cfg_path.to_string_lossy().into_owned()),
-            ..Default::default()
-        },
+        shared_opener,
+        open_params,
     )
     .expect("open live rpc_server with OOP impromptu-swarm");
     let st = Store::from_backend_unhooked(Arc::new(rpc_backend));
@@ -842,7 +852,6 @@ async fn oop_store_plugin_forwards_payload_meta_only_on_commit_before() {
         .expect("SingleUser OOP ui_read_markers allowed without meta");
     for meta in [json!({ "multi_user": true }), json!({ "multi_user": "yes" }), json!("bad")] {
         for (label, op) in [
-            ("ui_read_markers", rm_op.clone()),
             ("user_channel", user_ch_op("human:owner")),
             ("reaction_catalog", catalog_op("human:owner")),
         ] {
@@ -882,7 +891,7 @@ async fn oop_store_plugin_forwards_payload_meta_only_on_commit_before() {
             None,
         )
         .await
-        .unwrap_or_else(|e| panic!("OOP static multi_user owner {label} must succeed: {e}"));
+        .expect_err(&format!("OOP unrostered caller_privilege cannot elevate {label}"));
     }
 
     // Populated `store_members`: active Owner is clamped downward by `payload["meta"]`.
@@ -2006,6 +2015,9 @@ async fn oop_store_promote_dual_audit_idempotency_uid_ro_and_redaction() {
     let p_store = Store::from_backend_unhooked(Arc::clone(&p_be) as Arc<dyn StoreBackend>);
     let t_store = Store::from_backend_unhooked(Arc::clone(&t_be) as Arc<dyn StoreBackend>);
     let ro_store = Store::from_backend_unhooked(Arc::clone(&ro_be) as Arc<dyn StoreBackend>);
+    impromptu_store::seed_store_owner(&p_be.inner, "human:alice").unwrap();
+    impromptu_store::seed_store_owner(&t_be.inner, "human:alice").unwrap();
+    impromptu_store::seed_store_owner(&ro_be.inner, "human:alice").unwrap();
     let p_uid = p_store.sync_meta().unwrap().store_uid;
     let t_uid = t_store.sync_meta().unwrap().store_uid;
     let ro_uid = ro_store.sync_meta().unwrap().store_uid;

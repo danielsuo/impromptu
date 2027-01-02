@@ -610,9 +610,6 @@ pub fn build_human_side_chat_digest_with_metadata(
         ));
     }
 
-    let multi_user =
-        metadata_backend.is_multi_user()? || store_members_is_populated(metadata_backend)?;
-
     let sync_meta = store.sync_meta()?;
     let events_floor = sync_meta.events_floor_seq;
     let first_join = last_seen_seq == 0;
@@ -715,7 +712,6 @@ pub fn build_human_side_chat_digest_with_metadata(
         let visible = pure_is_node_visible_for_principal(
             metadata_backend,
             &agent,
-            multi_user,
             &node,
             authorizer,
         )
@@ -743,7 +739,6 @@ pub fn build_human_side_chat_digest_with_metadata(
     }
 
     let mut role_cache: BTreeMap<String, DigestMemberRole> = BTreeMap::new();
-    let multi_user = metadata_backend.is_multi_user()?;
     let members_populated = store_members_is_populated(metadata_backend)?;
 
     let mut resolved_entries = Vec::with_capacity(matched.len());
@@ -754,7 +749,6 @@ pub fn build_human_side_chat_digest_with_metadata(
             let r = resolve_digest_member_role(
                 metadata_backend,
                 &actor,
-                multi_user,
                 members_populated,
             )?;
             role_cache.insert(actor.clone(), r);
@@ -1064,19 +1058,16 @@ fn node_is_revoked(node: &Node) -> bool {
 fn resolve_digest_member_role(
     store: &dyn StoreBackend,
     actor: &str,
-    multi_user: bool,
     members_populated: bool,
 ) -> Result<DigestMemberRole, String> {
     let trimmed = actor.trim();
     if !is_human_principal(trimmed) {
         return Ok(DigestMemberRole::Unknown);
     }
-    if trimmed.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
-        return Ok(if multi_user || members_populated {
-            DigestMemberRole::Unknown
-        } else {
-            DigestMemberRole::Owner
-        });
+    if trimmed.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+        && (!members_populated || trimmed != DEFAULT_HUMAN_PRINCIPAL)
+    {
+        return Ok(DigestMemberRole::Unknown);
     }
     if members_populated {
         let req = StoreRead::TableGet {

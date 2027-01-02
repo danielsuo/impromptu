@@ -205,6 +205,7 @@ fn channel_crud_legacy_read_compat_and_manifest_contract() {
     assert!(serde_json::from_value::<ChannelPolicy>(json!({"primary_lead": "agent:lead"})).is_err());
 
     let st = hooked_store(&Swarm::default());
+    st.seed_owner("human:owner").unwrap();
     let owner = Caller::new("human:owner");
     impromptu_swarm::actor_upsert(
         &st,

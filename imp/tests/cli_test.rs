@@ -415,6 +415,7 @@ async fn agent_with_ui_and_cli_ui_subcommand_serve_http() {
     let watch_db = watch_dir.join("watch.db");
     #[cfg(unix)]
     let _reaper = DetachedDaemonReaper::new(&[&db, &watch_db]);
+    impromptu_store::seed_store_owner_path(&db, "human:owner").unwrap();
     let _ = impromptu_store::open_store_path(&db).unwrap();
 
     let parsed_ui = parse_cli("agent ui --port 0");
@@ -3052,4 +3053,100 @@ fn cli_version_and_status_commit_metadata_contract() {
         let _ = UnixStream::connect(&sock_path);
         let _ = handle.join();
     }
+}
+
+#[tokio::test]
+async fn static_ui_host_loopback_auto_bearer_rejects_forwarded_and_shuts_off_on_s1_to_s2() {
+    use std::io::{BufRead, BufReader};
+    use std::net::SocketAddr;
+    use std::process::{Command, Stdio};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let stores = tmp.path().join("stores");
+    std::fs::create_dir_all(&stores).unwrap();
+    let db = stores.join("solo_ui.db");
+
+    let bin = common::find_runfile_any(&["imp"]);
+    let mut ui_cmd = Command::new(&bin);
+    ui_cmd
+        .env("HOME", &home)
+        .env("IMP_STATE_DIR", &state)
+        .env_remove("IMP_UI_TOKEN")
+        .env_remove("IMP_UI_AUTH_TOKEN")
+        .env_remove("IMP_STORE_SOCKET")
+        .env_remove("IMP_STORE_AUTH_TOKEN")
+        .args(["--state", &db.to_string_lossy(), "ui", "--port", "0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = common::ChildProcessGroup::spawn(ui_cmd, true).unwrap();
+    let (_, stdout, _) = child.take_std_pipes();
+    let stdout = stdout.unwrap();
+    let (url_tx, url_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(rest) = line.strip_prefix("store-ui listening on http://") {
+                let _ = url_tx.send(rest.trim().to_string());
+                break;
+            }
+        }
+    });
+    let bound: SocketAddr = url_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("imp ui did not emit listening URL")
+        .parse()
+        .unwrap();
+
+    // 1. S = 1 direct unforwarded loopback authenticates via upstream loopback_auto_bearer.
+    let direct =
+        common::http::raw_http(bound, "GET", "/stores/default/api/auth/status", &[], None).await;
+    assert_eq!(direct.status, 200, "S=1 direct loopback: {}", direct.body());
+    let direct_json: serde_json::Value =
+        serde_json::from_str(direct.body()).expect("parse /api/auth/status");
+    assert_eq!(direct_json["principal"], "human:owner", "{direct_json}");
+
+    // 2. Forwarded ingress (X-Forwarded-For, and hop-by-hop Connection smuggling) is rejected 401.
+    let xff = common::http::raw_http(
+        bound,
+        "GET",
+        "/stores/default/api/auth/status",
+        &[("x-forwarded-for", "203.0.113.9")],
+        None,
+    )
+    .await;
+    assert_eq!(xff.status, 401, "x-forwarded-for must be rejected: {}", xff.body());
+    let xff_conn = common::http::raw_http(
+        bound,
+        "GET",
+        "/stores/default/api/auth/status",
+        &[
+            ("x-forwarded-for", "203.0.113.9"),
+            ("connection", "x-forwarded-for, via"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        xff_conn.status,
+        401,
+        "x-forwarded-for with Connection hop-by-hop strip must be rejected: {}",
+        xff_conn.body()
+    );
+
+    // 3. Adding a second active owner mid-process (S = 1 -> 2) shuts off auto-bearer with zero restart.
+    impromptu_store::seed_store_owner_path(&db, "human:bob").expect("seed second owner");
+    let after_s2 =
+        common::http::raw_http(bound, "GET", "/stores/default/api/auth/status", &[], None).await;
+    assert_eq!(
+        after_s2.status,
+        401,
+        "S=2 direct loopback must immediately reject auto-bearer: {}",
+        after_s2.body()
+    );
+
+    child.kill_group();
+    let _ = child.wait();
 }

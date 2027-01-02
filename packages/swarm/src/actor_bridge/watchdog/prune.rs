@@ -434,6 +434,7 @@ mod tests {
     use serde_json::json;
 
     fn open_test_sqlite(path: std::path::PathBuf) -> Store {
+        impromptu_store::seed_store_owner_path(&path, "human:owner").unwrap();
         RpcStoreOpener::default()
             .open(&StoreTarget::Sqlite(path))
             .expect("open SQLite store via RPC")

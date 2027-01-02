@@ -68,8 +68,6 @@ pub struct StoreSeedReport {
     pub profile: String,
     pub dry_run: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub multi_user: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_seeded: Option<String>,
     pub created: usize,
     pub updated: usize,
@@ -81,7 +79,6 @@ pub struct StoreSeedReport {
 pub struct SeedApplyOpts {
     pub profile: String,
     pub dry_run: bool,
-    pub multi_user: Option<bool>,
     pub owner: Option<String>,
 }
 
@@ -423,7 +420,7 @@ pub fn build_oss_policy_bundle() -> PolicyDocBundle {
 
     let rbac = PolicyRbacDoc {
         enabled: true,
-        tenancy: None,
+        roster: None,
         members_table: Some("store_members".to_string()),
         scope_acl_table: Some("channel_acls".to_string()),
         scope_acl_node_prefix: Some("channel_acl:".to_string()),
@@ -453,7 +450,6 @@ pub fn build_oss_policy_bundle() -> PolicyDocBundle {
         guest_write_allow_tags: sset(&["message", "comment"]),
         guest_write_allow_tables: sset(&["message_reactions", "ui_read_markers"]),
         reject_untrusted_writes: true,
-        enforce_owner_only_in_multi_user: true,
         ..PolicyRbacDoc::default()
     };
 
@@ -1433,8 +1429,8 @@ fn apply_overlay_to_bundle(
             }
             POLICY_RBAC => {
                 let ov: PolicyRbacDoc = serde_json::from_value(body).map_err(parse_err)?;
-                if ov.tenancy.is_some() {
-                    bundle.rbac.tenancy = ov.tenancy;
+                if ov.roster.is_some() {
+                    bundle.rbac.roster = ov.roster;
                 }
                 if ov.members_table.is_some() {
                     bundle.rbac.members_table = ov.members_table;
@@ -1592,23 +1588,14 @@ pub(crate) fn normalized_tags(tags: &[String]) -> Vec<String> {
 
 /// Validates an optional `--owner` principal for `imp store seed` before any
 /// Store open or mutation, returning the trimmed canonical `human:<id>`.
-pub(crate) fn validate_seed_owner(
-    owner: Option<&str>,
-    multi_user: Option<bool>,
-) -> Result<Option<&str>, String> {
+pub(crate) fn validate_seed_owner(owner: Option<&str>) -> Result<Option<&str>, String> {
     let Some(raw_owner) = owner else {
         return Ok(None);
     };
-    if multi_user != Some(true) {
-        return Err(
-            "--owner requires --multi-user (seeding store_members switches the Store to shared multi-user mode)"
-                .to_string(),
-        );
-    }
     let trimmed = raw_owner.trim();
-    if trimmed.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+    if trimmed.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) && trimmed != DEFAULT_HUMAN_PRINCIPAL {
         return Err(format!(
-            "--owner '{raw_owner}' cannot be the default single-user principal '{DEFAULT_HUMAN_PRINCIPAL}'"
+            "--owner '{raw_owner}' must use exact canonical casing '{DEFAULT_HUMAN_PRINCIPAL}'"
         ));
     }
     // `is_human_principal` trims the suffix after `human:`, so also run
@@ -1619,24 +1606,15 @@ pub(crate) fn validate_seed_owner(
     Ok(Some(trimmed))
 }
 
-/// Idempotently seeds all 8 `policy:*` nodes into `store` (and optionally sets
-/// `multi_user` + seeds an active `owner` in `store_members`).
+/// Idempotently seeds all 8 `policy:*` nodes into `store` (and optionally seeds
+/// an active `owner` in `store_members`).
 pub fn seed_policy_docs_into_store(
     store: &Store,
     caller: &Caller,
     docs: &BTreeMap<String, Value>,
     opts: &SeedApplyOpts,
 ) -> Result<StoreSeedReport, String> {
-    let validated_owner = validate_seed_owner(opts.owner.as_deref(), opts.multi_user)?;
-    if opts.multi_user == Some(true) && !opts.dry_run && !store.is_multi_user()? {
-        if store.backend().is_remote_rpc() {
-            return Err(
-                "cannot flip store:meta multi_user=true over remote RPC; start target store with IMP_MULTI_USER=1 or seed the local store directly"
-                    .to_string(),
-            );
-        }
-        store.set_multi_user(true)?;
-    }
+    let validated_owner = validate_seed_owner(opts.owner.as_deref())?;
 
     let expected_tags = vec!["policy".to_string()];
     let mut items = Vec::with_capacity(ALL_POLICY_NODE_IDS.len());
@@ -1728,7 +1706,6 @@ pub fn seed_policy_docs_into_store(
     Ok(StoreSeedReport {
         profile: opts.profile.clone(),
         dry_run: opts.dry_run,
-        multi_user: opts.multi_user,
         owner_seeded,
         created,
         updated,

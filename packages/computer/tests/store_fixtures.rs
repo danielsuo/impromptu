@@ -7,7 +7,6 @@ use impromptu_core::state::{
     CommitMeta, CommitOp, CommitPrivilege, CommitProvenance, Node, Precondition, SqlVal, TableSpec,
 };
 use impromptu_store::backend::{resolve_store_members_caller_auth, store_members_is_populated};
-use impromptu_store::policy::is_multi_user_store;
 use impromptu_store::{Store, PERMISSION_DENIED_PREFIX};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -44,7 +43,7 @@ pub fn create_decision_inbox_node(
     let created_at = store.now_ms();
     let explicit_handles = req.target_handles.clone();
     let handles = if req.target_handles.is_empty() {
-        vec!["role:human".to_string(), requested_by.clone()]
+        vec!["role:owner".to_string(), requested_by.clone()]
     } else {
         req.target_handles
     };
@@ -130,8 +129,7 @@ fn is_active_owner(store: &Store, has_members: bool, principal: &str) -> Result<
         return Ok(false);
     }
     if let Some(auth) = resolve_store_members_caller_auth(store.backend().as_ref(), principal)? {
-        return Ok(auth.multi_user
-            && auth.privilege == CommitPrivilege::Owner
+        return Ok(auth.privilege == CommitPrivilege::Owner
             && auth.provenance == Some(CommitProvenance::Directive));
     }
     if has_members {
@@ -155,9 +153,8 @@ pub fn resolve_decision_inbox_node(
         .filter(|n| !n.deleted)
         .ok_or_else(|| format!("decision inbox item '{node_id}' not found"))?;
     let has_members = store_members_is_populated(store.backend().as_ref())?;
-    let multi_user = has_members || is_multi_user_store(store)?;
-    let is_owner = multi_user && is_active_owner(store, has_members, &caller.principal)?;
-    if multi_user && !is_owner {
+    let is_owner = is_active_owner(store, has_members, &caller.principal)?;
+    if !is_owner {
         return Err(format!(
             "{PERMISSION_DENIED_PREFIX}only an active Store Owner may resolve computer approval '{node_id}'"
         ));
@@ -233,7 +230,7 @@ pub fn resolve_decision_inbox_node(
             payload: ev_payload,
         },
     ];
-    let meta = if multi_user && is_owner {
+    let meta = if is_owner {
         CommitMeta {
             provenance: Some(CommitProvenance::Directive),
             caller_privilege: Some(CommitPrivilege::Owner),

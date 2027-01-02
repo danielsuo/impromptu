@@ -15,7 +15,7 @@ use crate::contract::{
 };
 use crate::framing::sanitize_untrusted_text;
 use crate::host::approval::{
-    is_active_multi_user_owner, read_store_tenancy, ANSWER_APPROVE, ANSWER_DENY,
+    is_active_store_owner, ANSWER_APPROVE, ANSWER_DENY,
     ATTENTION_DECISION, EVENT_DECISION_RESOLVED, INBOX_KIND_DECISION_REQUEST, STATUS_RESPONDED,
     TAG_ATTENTION_PREFIX, TAG_INBOX, TAG_STATUS_RESPONDED, TAG_TASK, TRIGGER_HOST_OPEN,
     TRIGGER_SAFETY_DECISION,
@@ -32,7 +32,7 @@ use impromptu_core::state::{
     Caller, CommandContext, CommandHandler, CommandHandlerRegistry, CommitError, CommitMeta,
     CommitOp, CommitPrivilege, CommitProvenance, EventFilter, EventQuery, Node, NodeQuery,
     OneWayApprovalVerifier, Precondition, StoreBackend, StoreBackendExt, StoreEvent,
-    StoreEventKind, StoreFileAction, StoreFileResult, DEFAULT_HUMAN_PRINCIPAL,
+    StoreEventKind, StoreFileAction, StoreFileResult,
     E_APPROVAL_REQUIRED, E_HANDLER_FAILED, E_INVALID_COMMAND, OMITTED_ACTOR, STORE_PRINCIPAL,
 };
 use impromptu_core::tool::DoorClass;
@@ -208,21 +208,14 @@ fn verify_active_human_owner(
         )));
     }
     verify_principal_not_revoked(store, p)?;
-    let tenancy = read_store_tenancy(store)
-        .map_err(|e| err_approval(format!("tenancy lookup failed: {e}")))?;
-    if tenancy.multi_user {
-        if p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
-            return Err(err_approval(
-                "multi-user Store forbids implicit human:owner principal",
-            ));
-        }
-        let ok = is_active_multi_user_owner(store, tenancy, p)
-            .map_err(|e| err_approval(format!("owner authorization failed: {e}")))?;
-        if !ok {
-            return Err(err_approval(format!(
-                "human principal '{p}' is not an active Store Owner"
-            )));
-        }
+    let has_members = impromptu_core::state::store_members_is_populated(store)
+        .map_err(|e| err_approval(format!("roster lookup failed: {e}")))?;
+    let ok = is_active_store_owner(store, has_members, p)
+        .map_err(|e| err_approval(format!("owner authorization failed: {e}")))?;
+    if !ok {
+        return Err(err_approval(format!(
+            "human principal '{p}' is not an active Store Owner"
+        )));
     }
     Ok(())
 }
@@ -1982,17 +1975,11 @@ impl CommandHandler for ComputerApprovalDecideHandler {
                 "handles": handles,
             });
 
-            let tenancy = read_store_tenancy(ctx_store)
-                .map_err(|e| err_failed(format!("tenancy check failed: {e}")))?;
-            let meta = if tenancy.multi_user {
-                CommitMeta {
-                    provenance: Some(CommitProvenance::Directive),
-                    caller_privilege: Some(CommitPrivilege::Owner),
-                    initiating_principal: Some(approved_by.clone()),
-                    ..Default::default()
-                }
-            } else {
-                CommitMeta::default()
+            let meta = CommitMeta {
+                provenance: Some(CommitProvenance::Directive),
+                caller_privilege: Some(CommitPrivilege::Owner),
+                initiating_principal: Some(approved_by.clone()),
+                ..Default::default()
             };
 
             let res = ctx_store

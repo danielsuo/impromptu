@@ -20,7 +20,7 @@ use impromptu_core::pkg::runtime::{
     lookup_config_value, opt_trimmed, parse_config_str, ConfigFormat,
 };
 use impromptu_core::plugin::{
-    core_contract_methods, resolve_named_plugin_group, CallbackDecl, CallbackDelivery,
+    core_contract_methods, CallbackDecl, CallbackDelivery,
     CallbackMode, Capability, ConfigReloadParams, ConfigReloadResult, EmitMsg, EventHandleResult,
     EventParams, HelloParams, OnTimeout, PluginBuilder, PluginPeerSlot, StateView,
     ToolCallEnvelope, ToolCallResult, ToolDecl, CORE_PLUGIN_RPC_VERSION, METHOD_CONFIG_RELOAD,
@@ -29,14 +29,14 @@ use impromptu_core::plugin::{
 };
 use impromptu_core::rpc::{MethodSpec, RpcError, RpcErrorCode, RPC_CANCEL_METHOD, RPC_METHODS_METHOD};
 use impromptu_core::state::{
-    check_turn_store_access, is_direct_store_target_syntax, is_effective_multi_user_backend,
+    check_turn_store_access, is_direct_store_target_syntax,
     is_memory_target, is_noop_target, is_remote_store_target, normalize_store_arg,
     parse_store_uri_scheme, parse_trusted_stores_map, redact_store_uri,
     redact_uri_passwords_in_text, resolve_alias_caller, socket_backend_matches,
-    store_targets_match_with, turn_store_scope_from_trusted, validate_multi_user_principal,
+    store_targets_match_with, turn_store_scope_from_trusted, validate_caller_principal,
     validate_store_identifier, verify_pinned_store_uid_backend, BridgeStoreBackend, Caller,
     PluginStoreHost, ResolvedTurnChoice, StoreAccessKind, StoreAccessMode, StoreBackend,
-    StoreBackendKind, StoreTarget, TurnRouteRequest, DEFAULT_HUMAN_PRINCIPAL,
+    StoreBackendKind, StoreTarget, TurnRouteRequest,
     DEFAULT_STORE_ALIAS, DEFAULT_STORE_DB_NAME, EVENT_STORE_COMMIT_AFTER,
     EVENT_STORE_COMMIT_BEFORE, PERMISSION_DENIED_PREFIX, STORE_SOCKET_BACKEND_ENV, STORE_SOCKET_ENV,
 };
@@ -2066,26 +2066,6 @@ fn resolve_config_path(explicit: Option<&Path>) -> Option<PathBuf> {
     )
 }
 
-fn config_has_multi_user_tenancy(cfg_path: Option<&Path>) -> Result<bool, String> {
-    let Some(path) = cfg_path.filter(|p| p.exists()) else {
-        return Ok(false);
-    };
-    let root = load_config_json(path)?;
-    let entry = resolve_named_plugin_group(
-        root.as_object(),
-        "store",
-        "rbac",
-        true,
-        None,
-        None,
-    )?;
-    Ok(entry
-        .config
-        .pointer("/tenancy/mode")
-        .and_then(Value::as_str)
-        .is_some_and(|m| m.trim().eq_ignore_ascii_case("multi_user")))
-}
-
 fn read_identity_principal(cfg_path: Option<&Path>) -> Result<Option<String>, String> {
     let Some(path) = cfg_path.filter(|p| p.is_file()) else {
         return Ok(None);
@@ -2172,17 +2152,9 @@ fn run_migrate_cli_inner(
     let target =
         store_target.unwrap_or_else(|| default_store_db_path().to_string_lossy().into_owned());
     let identity_principal = read_identity_principal(cfg_path.as_deref())?;
-    let is_cfg_multi_user = config_has_multi_user_tenancy(cfg_path.as_deref())?;
     let explicit_principal = principal_arg.or(identity_principal);
-    if is_cfg_multi_user {
-        let Some(ref raw_p) = explicit_principal else {
-            return Err(
-                "permission denied: --principal (or [identity].principal in config.toml) is \
-                 required for shared/multi-user task migrations"
-                    .into(),
-            );
-        };
-        validate_multi_user_principal("principal", raw_p).map_err(|e| e.to_string())?;
+    if let Some(ref raw_p) = explicit_principal {
+        validate_caller_principal("principal", raw_p).map_err(|e| e.to_string())?;
         let _ = Caller::from_external(raw_p)?;
     }
     let Some(host) = host else {
@@ -2196,21 +2168,22 @@ fn run_migrate_cli_inner(
     let store = host
         .open_from_config(&parsed_target, cfg_path.as_deref())
         .map_err(|e| redact_uri_passwords_in_text(&e))?;
-    let is_shared = is_cfg_multi_user || is_effective_multi_user_backend(store.as_ref())?;
     let principal = match explicit_principal {
         Some(p) => p,
-        None if is_shared => {
-            return Err(
-                "permission denied: --principal (or [identity].principal in config.toml) is \
-                 required for shared/multi-user task migrations"
-                    .into(),
-            );
-        }
-        None => DEFAULT_HUMAN_PRINCIPAL.to_string(),
+        None => match impromptu_core::state::inspect_sovereign_roster(store.as_ref())?
+            .sole_active_owner()
+        {
+            Some(sole) => sole.to_string(),
+            None => {
+                return Err(
+                    "permission denied: --principal (or [identity].principal in config.toml) is \
+                     required for task migrations"
+                        .into(),
+                );
+            }
+        },
     };
-    if is_shared {
-        validate_multi_user_principal("principal", &principal).map_err(|e| e.to_string())?;
-    }
+    validate_caller_principal("principal", &principal).map_err(|e| e.to_string())?;
     let caller = Caller::from_external(&principal)?;
     let resp = TaskMigrator::migrate(
         store.as_ref(),
@@ -2235,12 +2208,10 @@ mod tests {
 
         let missing = tmp.path().join("missing.toml");
         assert_eq!(load_config_json(&missing).unwrap(), json!({}));
-        assert!(!config_has_multi_user_tenancy(Some(&missing)).unwrap());
 
         let empty_json = tmp.path().join("empty.json");
         std::fs::write(&empty_json, "  \n\t ").unwrap();
         assert_eq!(load_config_json(&empty_json).unwrap(), json!({}));
-        assert!(!config_has_multi_user_tenancy(Some(&empty_json)).unwrap());
 
         let jsonc = tmp.path().join("config.jsonc");
         std::fs::write(
@@ -2248,7 +2219,7 @@ mod tests {
             "// multi-user config\n{\n  \"plugins\": { \"rbac\": { \"tenancy\": { \"mode\": \"multi_user\", }, } },\n}\n",
         )
         .unwrap();
-        assert!(config_has_multi_user_tenancy(Some(&jsonc)).unwrap());
+        assert!(load_config_json(&jsonc).unwrap().is_object());
 
         let non_obj = tmp.path().join("array.json");
         std::fs::write(&non_obj, "[1, 2, 3]").unwrap();

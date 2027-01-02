@@ -554,12 +554,10 @@ impl SwarmStoreHost for TestSwarmStoreHost {
             Some(st) => st.backend().as_ref(),
             None => store,
         };
-        let multi_user = impromptu_core::state::is_effective_multi_user_backend(target)?;
         let policy = SessionReadPolicy::Principal {
             bound: caller.to_string(),
             is_human: impromptu_core::state::is_human_principal(caller),
             restricted_tables: BTreeSet::new(),
-            multi_user,
             authorizer: auth,
         };
         policy.execute_events_page(target, query).map_err(|e| e.to_string())
@@ -574,7 +572,6 @@ impl SwarmStoreHost for TestSwarmStoreHost {
             bound: req.caller.to_string(),
             is_human: req.is_human,
             restricted_tables: BTreeSet::new(),
-            multi_user: req.multi_user,
             authorizer: auth,
         };
         let tracked = lookup_test_store(req.store);

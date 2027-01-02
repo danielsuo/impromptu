@@ -7,10 +7,9 @@ mod runners;
 
 #[cfg(feature = "sqlite")]
 use auth::read_store_path_from_config;
-pub(crate) use auth::ensure_store_multi_user_sync;
 use auth::SessionScopedBackend;
 pub use auth::{
-    propagate_sibling_multi_user, store_method_auth_tier, SessionReadPolicy, StoreInitFn,
+    store_method_auth_tier, SessionReadPolicy, StoreInitFn,
     StoreMethodAuthTier, StoreServerAuth, StoreSessionAuth, DEFAULT_ALLOWED_SIBLING_DB,
     DEFAULT_STORE_CRON_TICK_INTERVAL, MAX_EVENT_PAGE_SCAN_EVENTS, STORE_ALLOWED_SIBLINGS_ENV,
     STORE_AUTH_SCOPE_ENV, STORE_METHOD_AUTH_TIERS, STORE_RESTRICTED_TABLES_ENV,
@@ -187,11 +186,7 @@ async fn build_authoritative_store_inner(
     // Single-hook rule: an authoritative remote RPC backend already runs StoreHooks,
     // replay, and cron, and rejects external `Caller::store()` commits.
     if backend.is_remote_rpc() {
-        let store = Store::from_backend_unhooked(backend);
-        if auth.is_multi_user() {
-            auth::verify_remote_store_multi_user(&store).await.map_err(|e| e.message)?;
-        }
-        return Ok(store);
+        return Ok(Store::from_backend_unhooked(backend));
     }
     let cfg_override = if allow_client_config {
         raw_override.map(PathBuf::from)
@@ -209,9 +204,6 @@ async fn build_authoritative_store_inner(
     };
     if let Some(hooks) = auth.preinstalled_hooks().cloned() {
         let store = Store::from_backend_unhooked(backend).with_hooks(hooks);
-        if !read_only && auth.is_multi_user() {
-            auth::ensure_store_multi_user(&store).await.map_err(|e| e.message)?;
-        }
         if let (Some(init), Some(hooks)) = (auth.store_initializer(), store.hooks()) {
             hooks.run_initializer_once(|| init(&store, pw_cfg_path))?;
         }
@@ -261,9 +253,6 @@ async fn build_authoritative_store_inner(
             s.ensure_hooks(store_key.clone())?
         }
     };
-    if !read_only && auth.is_multi_user() {
-        auth::ensure_store_multi_user(&store).await.map_err(|e| e.message)?;
-    }
     if !disable_protected_writes {
         if let (Some(init), Some(hooks)) = (auth.store_initializer(), store.hooks()) {
             hooks.run_initializer_once(|| init(&store, pw_cfg_path))?;
@@ -1120,10 +1109,6 @@ impl StoreTable {
         )
         .await
         .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
-        if let Some(prim) = sibling_primary.filter(|_| !read_only || store.backend().is_remote_rpc())
-        {
-            auth::propagate_sibling_multi_user(prim, &store, auth.is_multi_user(), 0).await?;
-        }
         let is_sibling = sibling_primary.is_some();
         let mut stores = self.stores.write().await;
         if stores.is_empty() {
@@ -1445,7 +1430,7 @@ async fn handle_tool_call(
                 &bound_caller,
             );
             session
-                .authorize_commit_with_mode(Some(&req_caller.principal), &[], &[], false)
+                .authorize_commit(Some(&req_caller.principal), &[], &[])
                 .map_err(commit_error_to_rpc)?;
         }
         (bound_caller, None)
@@ -1901,23 +1886,7 @@ fn register_open_close(
                 };
                 RpcError::new(code, e)
             })?;
-            let is_remote = store.backend().is_remote_rpc();
-            let mut head_seq = if !read_only && session.server().is_multi_user() && !is_remote {
-                let b = store.backend().clone();
-                run_blocking(move || head_seq_sync(b.as_ref())).await?
-            } else {
-                head_seq
-            };
             let is_sibling = sibling_primary.is_some();
-            if let Some(prim_store) = sibling_primary.filter(|_| !read_only || is_remote) {
-                head_seq = auth::propagate_sibling_multi_user(
-                    &prim_store,
-                    &store,
-                    session.server().is_multi_user(),
-                    head_seq,
-                )
-                .await?;
-            }
             let isolated_edge_kinds = store.backend().isolated_edge_kinds();
             let mutable_tag_prefixes = store.mutable_tag_prefixes();
             let store_id = t.insert(None, store, read_only, is_sibling).await;
@@ -2024,17 +1993,6 @@ fn register_open_close(
                     .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
             }
             let read_only = primary_ro || unauth;
-            let head_seq = if !read_only || is_remote {
-                auth::propagate_sibling_multi_user(
-                    &primary_store,
-                    &sib_store,
-                    s.server().is_multi_user(),
-                    head_seq,
-                )
-                .await?
-            } else {
-                head_seq
-            };
             let isolated_edge_kinds = sib_store.backend().isolated_edge_kinds();
             let mutable_tag_prefixes = sib_store.mutable_tag_prefixes();
             let store_id = t.insert(None, sib_store, read_only, true).await;

@@ -362,11 +362,17 @@ impl MediaStoreSlot {
     }
 
     fn resolve_caller_for_store(spec: &PendingMediaStore, store: &Store) -> Result<Caller, String> {
-        if spec.is_store_host && store.is_multi_user()? {
-            return match spec.config.instance_owner_principal.as_deref() {
-                Some(owner) => Caller::from_external(owner),
-                None => Ok(Caller::raw(OMITTED_ACTOR)),
-            };
+        if spec.is_store_host {
+            if let Some(owner) = spec.config.instance_owner_principal.as_deref() {
+                return Caller::from_external(owner);
+            }
+            if let Some(sole) =
+                impromptu_core::state::inspect_sovereign_roster(store.backend().as_ref())?
+                    .sole_active_owner()
+            {
+                return Caller::from_external(sole);
+            }
+            return Ok(Caller::raw(OMITTED_ACTOR));
         }
         Ok(spec.caller.clone())
     }

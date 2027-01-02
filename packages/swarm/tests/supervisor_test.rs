@@ -220,6 +220,7 @@ fn sup_cfg(
 async fn supervisor_spawn_start_stop_cursor_ui_events_and_shutdown_drain() {
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("store.db");
+    impromptu_store::seed_store_owner_path(&db, "human:ui").unwrap();
     let st = impromptu_store::open_store_path(&db).unwrap();
     let log_dir = dir.path().join("logs");
     let mock_bin = mock_imp_script(dir.path(), &log_dir);
@@ -403,6 +404,7 @@ async fn supervisor_spawn_start_stop_cursor_ui_events_and_shutdown_drain() {
 async fn supervisor_enforces_depth_limit_and_emits_agent_exit_on_unexpected_exit() {
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("store.db");
+    impromptu_store::seed_store_owner_path(&db, "human:owner").unwrap();
     let st = impromptu_store::open_store_path(&db).unwrap();
     let log_dir = dir.path().join("logs");
     let mock_bin = mock_imp_script(dir.path(), &log_dir);
@@ -627,6 +629,7 @@ async fn supervisor_enforces_depth_limit_and_emits_agent_exit_on_unexpected_exit
 async fn supervisor_handles_oneshot_failure_model_respawn_sigterm_ignore_and_wait_restart() {
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("store.db");
+    impromptu_store::seed_store_owner_path(&db, "human:owner").unwrap();
     let st = impromptu_store::open_store_path(&db).unwrap();
     let log_dir = dir.path().join("logs");
     fs::create_dir_all(&log_dir).unwrap();
@@ -4904,6 +4907,7 @@ done
     };
 
     let st = Store::from_backend(Arc::new(impromptu_store::MemoryBackend::new()));
+    st.seed_owner("human:admin").unwrap();
     configure_swarm_store(&st);
     st.install_hook_plugin(&Swarm {
         review_gate: ReviewGate {
@@ -5534,6 +5538,7 @@ async fn paged_out_single_flight_stop_revert_and_failed_page_in_retry_backoff_es
 
     let dir = TempDir::new().unwrap();
     let st = Store::from_backend(Arc::new(impromptu_store::MemoryBackend::new()));
+    st.seed_owner("human:admin").unwrap();
     configure_swarm_store(&st);
     st.install_hook_plugin(&Swarm {
         attention_cap: AttentionCap {
@@ -5883,6 +5888,7 @@ async fn agent_type_id_validation_serde_crud_and_supervisor_capabilities() {
 
     // Store actor CRUD round-trip for `cos` and `cos/workflow-auditor`.
     let store = in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     support::configure_swarm_store(&store);
     let human = Caller::new("human:owner");
     let created = actor_create_agent(
@@ -6060,6 +6066,7 @@ fn watchdog_stall_nudge_targets_active_assignee_never_creator_owner_and_skips_un
     use impromptu_swarm::{Swarm, EDGE_KIND_ASSIGNED_TO, EDGE_KIND_WORKING_ON};
 
     let store = impromptu_store::in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     store.install_hook_plugin(&Swarm::default()).unwrap();
     let admin = Caller::new("human:owner");
     let lead = Caller::new("lead");
@@ -6248,6 +6255,7 @@ fn watchdog_skips_stall_nudges_for_paused_scope_deferred_tasks_without_live_work
     };
 
     let store = impromptu_store::in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     store.install_hook_plugin(&Swarm::default()).unwrap();
     let admin = Caller::new("human:owner");
     let lead = Caller::new("lead");
@@ -6540,6 +6548,7 @@ async fn peer_runtime_standing_actor_protected_from_watchdog_and_bridge() {
 
     let tmp = TempDir::new().unwrap();
     let store = impromptu_store::in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     let marker = tmp.path().join("spawned.marker");
     let bin = tmp.path().join("fake-imp.sh");
     write_exec_script(&bin, &format!("#!/bin/sh\necho \"$@\" >> \"{}\"\nsleep 30\n", marker.display()));
@@ -6921,6 +6930,7 @@ async fn primary_peer_runtime_lead_allows_stop_start_while_native_self_stop_and_
 
     // 1. Primary peer-runtime `agent:lead` supervised by host ActorBridge (`self_principal="lead"`).
     let store = impromptu_store::in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     let lead_caller = Caller::agent("lead").unwrap();
     let t0 = store.now_ms();
     store
@@ -7042,6 +7052,7 @@ async fn primary_peer_runtime_lead_allows_stop_start_while_native_self_stop_and_
 
     // 2. Non-peer native `agent:lead` still rejects self-stop and delete requests.
     let native_store = impromptu_store::in_memory_store();
+    native_store.seed_owner("human:owner").unwrap();
     native_store
         .commit_with_delegated_tags(
             &lead_caller,
@@ -8013,10 +8024,12 @@ async fn m1_3d1_actor_bridge_wake_origin_gate_and_pm_index_suppression() {
     let sh = spawn.handle();
     ctx.install(&spawn).unwrap();
     let mut ab_cfg = ActorBridgeConfig::new(support::wrap_test_store(personal.clone()), sh.clone()).with_store_host(support::test_swarm_store_host());
+    personal.seed_owner("human:alice").unwrap();
     ab_cfg.human_sink = Some(human_sink.clone());
     ctx.install(&ActorBridge::new(ab_cfg)).unwrap();
 
     let q = EventQueue::default();
+    team_a.seed_owner("human:alice").unwrap();
     let stop = tokio_util::sync::CancellationToken::new();
     let wake_ev = team_a
         .emit_event(&human, "wake.deliver", "human:alice", Some(json!({"target": "human:alice", "text": "hi"})))
@@ -8241,6 +8254,7 @@ async fn m1_3d1_ro_primary_and_escalation_scoped_to_origin_alias() {
 
     // 1. mode = "ro" primary: attach_error_escalation returns None and ActorBridge writes 0 events.
     let ro_pri = m1_3d1_mem_store();
+    ro_pri.seed_owner("human:alice").unwrap();
     actor_upsert(
         &ro_pri,
         &Caller::new("lead"),
@@ -10678,7 +10692,7 @@ async fn superseded_meta_pid_skips_shutdown_offline_and_fatal_exit() {
             Some("lead"),
         )
         .expect("ghost relay");
-        assert!(actor_delete(store.as_ref(), &Caller::new("human:owner"), "ghost-w").unwrap());
+        assert!(actor_delete(store.as_ref(), &Caller::new("ghost-w"), "ghost-w").unwrap());
         assert!(actor_get(store.as_ref(), "ghost-w").unwrap().is_none());
 
         let head = store.head_seq().unwrap();

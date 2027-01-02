@@ -12,7 +12,7 @@ use crate::backend::{
     IncomingTreeResult, Node, NodePutReq, NodeQuery, NodeTagEntry, OpCompletion, OpReserveResult,
     OpStatusRecord, Precondition, StoreBackend, StoreEvent, StoreFileAction, StoreFileResult,
     StoreRead, StoreReadResult, StoreSnapshot, StoreSubscription, StoreSyncMeta, TagCount,
-    TaggedPageQuery, TaggedPageResult, DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR, STORE_PRINCIPAL,
+    TaggedPageQuery, TaggedPageResult, OMITTED_ACTOR, STORE_PRINCIPAL,
 };
 use crate::hooks::{
     current_commit_meta, store_read_state_fn, store_write_state_fn, StoreHooks,
@@ -290,6 +290,11 @@ impl Store {
             default_commit_meta: None,
             scope_token: None,
         }
+    }
+    /// Ensures `store_members` exists and silently seeds `principal` as an active
+    /// `owner` row as `store` (see [`crate::backend::seed_store_owner`]).
+    pub fn seed_owner(&self, principal: &str) -> Result<(), String> {
+        crate::backend::seed_store_owner(self.backend.as_ref(), principal)
     }
     pub fn with_hooks(mut self, hooks: Arc<StoreHooks>) -> Self {
         self.hooks = Some(hooks);
@@ -973,100 +978,6 @@ impl Store {
     pub fn has_explicit_caller(&self) -> bool {
         self.explicit_caller
     }
-    /// Returns `true` when this Store enforces strict multi-user canonical callers
-    /// (rejecting omitted actors, bare `"human"`, and `DEFAULT_HUMAN_PRINCIPAL`),
-    /// driven by the persisted `store:meta` node (`specs/multi-user.md` §3.1, §5.4).
-    /// Propagates backend read/decode errors so callers fail closed.
-    pub fn is_multi_user(&self) -> Result<bool, String> {
-        crate::policy::is_multi_user_store(self)
-    }
-    /// Marks or clears `store:meta` multi-user tenancy (`profile = "shared"` vs `"personal"`),
-    /// returning `Ok(true)` when `store:meta` was updated and `Ok(false)` when already matching.
-    ///
-    /// Commits `store:meta` as internal `"store"` with a `Precondition::NodeVersion` CAS (retrying
-    /// up to 4 times on concurrent modification) so both unhooked and hooked Stores share a single
-    /// durable source of truth across restarts, sibling handles, and wrappers without expanding
-    /// the `StoreBackend` trait. Propagates read/commit errors and preserves unrelated `store:meta`
-    /// object fields and tags on transition.
-    pub fn set_multi_user(&self, multi_user: bool) -> Result<bool, CommitError> {
-        const MAX_CAS_ATTEMPTS: usize = 4;
-        let meta_id = crate::policy::STORE_META_NODE_ID;
-        let mut last_conflict = None;
-        for _ in 0..MAX_CAS_ATTEMPTS {
-            let existing = self
-                .node_get(meta_id)
-                .map_err(CommitError::Backend)?
-                .filter(|n| !n.deleted);
-            let currently = existing
-                .as_ref()
-                .is_some_and(crate::policy::is_multi_user_meta_node);
-            if currently == multi_user {
-                return Ok(false);
-            }
-            let mut map = match existing.as_ref() {
-                Some(n) => n.body.as_object().cloned().ok_or_else(|| {
-                    CommitError::Backend(format!("invalid '{meta_id}' body: expected JSON object"))
-                })?,
-                None => serde_json::Map::new(),
-            };
-            let profile = if multi_user { "shared" } else { "personal" };
-            let mode = if multi_user { "multi_user" } else { "single_user" };
-            map.insert("profile".to_string(), serde_json::Value::String(profile.to_string()));
-            if !multi_user {
-                map.remove("multi_user");
-            } else if map.contains_key("multi_user") {
-                map.insert("multi_user".to_string(), serde_json::Value::Bool(true));
-            }
-            match map.get_mut("tenancy") {
-                Some(serde_json::Value::Object(t)) => {
-                    t.insert("mode".to_string(), serde_json::Value::String(mode.into()));
-                }
-                Some(serde_json::Value::String(s)) if multi_user => {
-                    *s = mode.to_string();
-                }
-                Some(_) if !multi_user => {
-                    map.remove("tenancy");
-                }
-                _ => {}
-            }
-            let mut tags = match existing.as_ref() {
-                Some(n) if !n.tags.is_empty() => n.tags.clone(),
-                _ => vec!["kind:policy".to_string()],
-            };
-            if !multi_user {
-                tags.retain(|t| {
-                    !t.trim()
-                        .eq_ignore_ascii_case(crate::backend::LEGACY_MULTI_USER_META_TAG)
-                });
-                if tags.is_empty() {
-                    tags.push("kind:policy".to_string());
-                }
-            }
-            let expected = existing.as_ref().map_or(0, |n| n.version);
-            match self.commit_as(
-                &Caller::store(),
-                &[Precondition::NodeVersion { id: meta_id.to_string(), expected }],
-                &[CommitOp::PutNode {
-                    id: Some(meta_id.to_string()),
-                    tags,
-                    owner: STORE_PRINCIPAL.to_string(),
-                    body: serde_json::Value::Object(map),
-                }],
-            ) {
-                Ok(_) => return Ok(true),
-                Err(e @ CommitError::PreconditionFailed(_)) => last_conflict = Some(e),
-                Err(e) => return Err(e),
-            }
-        }
-        Err(last_conflict.unwrap_or_else(|| {
-            CommitError::PreconditionFailed(format!("{meta_id} CAS retries exhausted"))
-        }))
-    }
-    /// Builder variant of [`Self::set_multi_user`].
-    pub fn with_multi_user(self, multi_user: bool) -> Result<Self, CommitError> {
-        self.set_multi_user(multi_user)?;
-        Ok(self)
-    }
     fn actor(&self, c: &Caller) -> Result<String, String> {
         canonical_caller_principal(&c.principal)
     }
@@ -1083,13 +994,7 @@ impl Store {
         if self.explicit_caller {
             return Ok(self.default_caller.clone());
         }
-        let fallback = || -> Result<Caller, CommitError> {
-            if self.is_multi_user().map_err(CommitError::Backend)? {
-                Ok(Caller::raw(OMITTED_ACTOR))
-            } else {
-                Ok(self.default_caller.clone())
-            }
-        };
+        let fallback = || -> Result<Caller, CommitError> { Ok(Caller::raw(OMITTED_ACTOR)) };
         let mut seen: Option<String> = None;
         for op in ops {
             let raw = match op {
@@ -2303,7 +2208,6 @@ impl Store {
         let mut by_owner: std::collections::BTreeMap<String, Vec<CommitOp>> =
             std::collections::BTreeMap::new();
         let mut seen = std::collections::BTreeSet::new();
-        let mut multi_user: Option<bool> = None;
         for n in self
             .node_query(NodeQuery {
                 tags: vec![norm_tag.clone()],
@@ -2317,18 +2221,10 @@ impl Store {
             if seen.insert(n.id.clone()) {
                 let actor =
                     if n.owner.trim().is_empty() || crate::backend::is_store_principal(&n.owner) {
-                        let is_mu = match multi_user {
-                            Some(v) => v,
-                            None => *multi_user.insert(self.is_multi_user()?),
-                        };
-                        if is_mu {
-                            if self.explicit_caller {
-                                self.default_caller.principal.clone()
-                            } else {
-                                STORE_PRINCIPAL.to_string()
-                            }
+                        if self.explicit_caller {
+                            self.default_caller.principal.clone()
                         } else {
-                            DEFAULT_HUMAN_PRINCIPAL.to_string()
+                            STORE_PRINCIPAL.to_string()
                         }
                     } else {
                         Caller::new(&n.owner).principal

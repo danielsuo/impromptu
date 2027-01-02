@@ -9,7 +9,7 @@ use std::sync::{Arc, RwLock};
 use crate::plugin_bridge::{row_to_json, RowFormat};
 use impromptu_core::state::{
     canonical_caller_principal, evaluate_scope_chain, is_agent_principal, is_human_principal,
-    is_multi_user_meta_body, node_visibility_markers, owned_agent_namespace_owner,
+    node_visibility_markers, owned_agent_namespace_owner,
     parse_actor_state_node_id, validate_id, Node, PolicyRole, ReadAuthContext, ReadAuthorizer,
     ScopeOpKind, ScopeSubject, SqlVal, StoreEvent, StoreRead, StoreReadFn, StoreReadResult,
     TableQuery, DEFAULT_HUMAN_PRINCIPAL, EDGE_KIND_OWNED_BY, MAX_SCOPE_INHERITANCE_HOPS,
@@ -35,7 +35,7 @@ use super::members::{
     is_member_suspended_or_revoked, tenancy_from_members, StoreMember, StoreMemberRole,
     StoreMemberStatus, MAX_MEMBERS_SCAN, STORE_MEMBERS_TABLE,
 };
-use super::{json_node_tags, PrincipalRole, Rbac, RbacConfig, TenancyMode, CHANNEL_ACLS_TABLE};
+use super::{json_node_tags, PrincipalRole, Rbac, RbacConfig, StoreRoster, CHANNEL_ACLS_TABLE};
 
 /// Stable diagnostic identifier returned by [`RbacReadAuthorizer::name`].
 pub const RBAC_READ_AUTHORIZER_NAME: &str = "rbac";
@@ -45,7 +45,7 @@ const MAX_CACHE_ENTRIES: usize = 4_096;
 #[derive(Debug, Clone)]
 struct CachedMembers {
     rows: Vec<StoreMember>,
-    tenancy: Option<TenancyMode>,
+    tenancy: Option<StoreRoster>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -103,7 +103,6 @@ struct ReadAuthCache {
     members_epoch: u64,
     acls_epoch: u64,
     principals_epoch: u64,
-    store_meta_multi_user: Option<bool>,
     members: Option<Arc<CachedMembers>>,
     channel_acls: BTreeMap<String, Option<ParsedChannelAcl>>,
     principals: BTreeMap<String, CachedPrincipalNode>,
@@ -151,11 +150,10 @@ impl SubjectTier {
 struct ResolvedSubject {
     principal: String,
     is_human: bool,
-    multi_user: bool,
     tier: SubjectTier,
 }
 
-/// Monotonic [`ReadAuthorizer`] enforcing `TenancyMode`, `store_members`, `table:channel_acls`,
+/// Monotonic [`ReadAuthorizer`] enforcing `StoreRoster`, `store_members`, `table:channel_acls`,
 /// `MultiUser` `Owner`-only `visibility:owner_only`, host-local `tool_access_request` controller
 /// scoping, and `blob:<sha256>` `blob_ref` visibility.
 ///
@@ -223,31 +221,6 @@ impl RbacReadAuthorizer {
             return Ok(basic_node_visibility_allows(ctx, &node));
         }
         self.can_read_node(ctx, &node, Some(read))
-    }
-
-    fn load_store_meta_multi_user(&self, read: Option<&StoreReadFn<'_>>) -> Result<bool, String> {
-        let epoch = {
-            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(cached) = guard.store_meta_multi_user {
-                return Ok(cached);
-            }
-            guard.meta_epoch
-        };
-        let Some(read_fn) = read else {
-            return Err("rbac read authorizer: uncached store:meta requires store reader".into());
-        };
-        let is_mu = match read_fn(StoreRead::Node {
-            id: STORE_META_NODE_ID.to_string(),
-        })? {
-            StoreReadResult::Node(Some(n)) if !n.deleted => is_multi_user_meta_body(&n.body),
-            StoreReadResult::Node(_) => false,
-            other => return Err(format!("unexpected {STORE_META_NODE_ID} read result: {other:?}")),
-        };
-        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
-        if guard.meta_epoch == epoch {
-            guard.store_meta_multi_user = Some(is_mu);
-        }
-        Ok(is_mu)
     }
 
     fn load_members(&self, read: Option<&StoreReadFn<'_>>) -> Result<Arc<CachedMembers>, String> {
@@ -443,12 +416,11 @@ impl RbacReadAuthorizer {
         Ok(acl)
     }
 
-    fn resolve_multi_user_human_tier(
+    fn resolve_human_tier(
         &self,
         human: &str,
         members: &CachedMembers,
-        eff_tenancy: Option<&TenancyMode>,
-        meta_mu: bool,
+        eff_tenancy: Option<&StoreRoster>,
         read: Option<&StoreReadFn<'_>>,
     ) -> Result<SubjectTier, String> {
         if is_member_suspended_or_revoked(&members.rows, human) {
@@ -458,18 +430,12 @@ impl RbacReadAuthorizer {
         if pnode.revoked {
             return Ok(SubjectTier::Revoked);
         }
-        if human.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
-            && (!members.rows.is_empty()
-                || meta_mu
-                || !matches!(
-                    eff_tenancy,
-                    Some(t @ TenancyMode::MultiUser { .. }) if tenancy_has_human_owner(t, human)
-                ))
-        {
-            return Ok(SubjectTier::Unlisted);
-        }
         if !members.rows.is_empty() {
-            let Some(m) = members.rows.iter().find(|m| m.principal.trim() == human) else {
+            let Some(m) = members
+                .rows
+                .iter()
+                .find(|m| super::members::member_matches_principal(m, human))
+            else {
                 return Ok(SubjectTier::Unlisted);
             };
             if m.parsed_status()? != StoreMemberStatus::Active {
@@ -482,7 +448,14 @@ impl RbacReadAuthorizer {
                 StoreMemberRole::Guest => SubjectTier::Guest,
             });
         }
-        if let Some(t @ TenancyMode::MultiUser { members: roster, .. }) = eff_tenancy {
+        if human.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+            && (human != DEFAULT_HUMAN_PRINCIPAL
+                || !eff_tenancy.is_some_and(|t| tenancy_has_human_owner(t, human)))
+        {
+            return Ok(SubjectTier::Unlisted);
+        }
+        if let Some(t) = eff_tenancy {
+            let roster = &t.members;
             if tenancy_has_human_owner(t, human) {
                 return Ok(SubjectTier::Owner);
             }
@@ -516,66 +489,19 @@ impl RbacReadAuthorizer {
         let p = ctx.principal.trim();
         let is_human = ctx.is_human && is_human_principal(p);
         let members = self.load_members(read)?;
-        let eff_tenancy = members.tenancy.as_ref().or(self.config.tenancy.as_ref());
-        let static_mu = ctx.multi_user || matches!(eff_tenancy, Some(TenancyMode::MultiUser { .. }));
+        let eff_tenancy = members.tenancy.as_ref().or(self.config.roster.as_ref());
         let ctrl_opt = (!is_human)
             .then(|| owned_agent_namespace_owner(p))
             .flatten();
-        let needs_meta_for_default = p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
-            || ctrl_opt
-                .as_deref()
-                .is_some_and(|c| c.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL));
-        let meta_mu = if static_mu && !needs_meta_for_default {
-            false
-        } else {
-            self.load_store_meta_multi_user(read)?
-        };
-        let multi_user = static_mu || meta_mu;
 
-        let tier = if !multi_user {
-            let pnode = self.load_principal_node(p, read)?;
-            if pnode.revoked {
-                SubjectTier::Revoked
-            } else if is_human {
-                match eff_tenancy {
-                    Some(t @ TenancyMode::SingleUser { .. }) => {
-                        if tenancy_has_human_owner(t, p) || pnode.is_owner_tag {
-                            SubjectTier::Owner
-                        } else {
-                            SubjectTier::Unlisted
-                        }
-                    }
-                    _ => SubjectTier::Owner,
-                }
-            } else if is_agent_principal(p) || p.starts_with("worker") || p.starts_with("plugin:") {
-                if let Some(ref ctrl) = ctrl_opt {
-                    if self.load_principal_node(ctrl, read)?.revoked {
-                        SubjectTier::Revoked
-                    } else {
-                        SubjectTier::Agent {
-                            controller: Some(ctrl.clone()),
-                        }
-                    }
-                } else {
-                    SubjectTier::Agent { controller: None }
-                }
-            } else {
-                SubjectTier::Unlisted
-            }
-        } else if is_human {
-            self.resolve_multi_user_human_tier(p, &members, eff_tenancy, meta_mu, read)?
+        let tier = if is_human {
+            self.resolve_human_tier(p, &members, eff_tenancy, read)?
         } else if is_agent_principal(p) {
             let pnode = self.load_principal_node(p, read)?;
             if pnode.revoked {
                 SubjectTier::Revoked
             } else if let Some(ctrl) = ctrl_opt {
-                match self.resolve_multi_user_human_tier(
-                    &ctrl,
-                    &members,
-                    eff_tenancy,
-                    meta_mu,
-                    read,
-                )? {
+                match self.resolve_human_tier(&ctrl, &members, eff_tenancy, read)? {
                     SubjectTier::Revoked => SubjectTier::Revoked,
                     SubjectTier::Owner | SubjectTier::Admin | SubjectTier::Member => {
                         SubjectTier::Agent {
@@ -594,7 +520,6 @@ impl RbacReadAuthorizer {
         Ok(ResolvedSubject {
             principal: p.to_string(),
             is_human,
-            multi_user,
             tier,
         })
     }
@@ -736,9 +661,6 @@ impl RbacReadAuthorizer {
         if t_lc.is_empty() || matches!(subj.tier, SubjectTier::Revoked | SubjectTier::Unlisted) {
             return false;
         }
-        if !subj.multi_user {
-            return subj.tier.is_authorized_non_guest();
-        }
         match subj.tier {
             SubjectTier::Owner => true,
             SubjectTier::Admin | SubjectTier::Member | SubjectTier::Agent { .. } => {
@@ -851,8 +773,7 @@ impl ReadAuthorizer for RbacReadAuthorizer {
                 return Ok(false);
             }
         }
-        if subj.multi_user
-            && is_tool_access_inbox_node(node)
+        if is_tool_access_inbox_node(node)
             && !can_subject_view_tool_access(&subj, node, read)?
         {
             return Ok(false);
@@ -1158,7 +1079,6 @@ impl ReadAuthorizer for RbacReadAuthorizer {
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
         if drop_meta {
             guard.meta_epoch = guard.meta_epoch.wrapping_add(1);
-            guard.store_meta_multi_user = None;
         }
         if drop_members {
             guard.members_epoch = guard.members_epoch.wrapping_add(1);
@@ -1194,7 +1114,6 @@ impl ReadAuthorizer for RbacReadAuthorizer {
         guard.members_epoch = guard.members_epoch.wrapping_add(1);
         guard.acls_epoch = guard.acls_epoch.wrapping_add(1);
         guard.principals_epoch = guard.principals_epoch.wrapping_add(1);
-        guard.store_meta_multi_user = None;
         guard.members = None;
         guard.channel_acls.clear();
         guard.principals.clear();

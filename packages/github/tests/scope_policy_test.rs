@@ -263,6 +263,7 @@ fn make_clocked_store(initial_ms: i64) -> (Store, Arc<AtomicI64>) {
     let backend =
         Arc::new(MemoryBackend::new().with_clock(Arc::new(move || clock_c.load(Ordering::SeqCst))));
     let store = Store::from_backend(backend);
+    store.seed_owner("human:alice").unwrap();
     store
         .register_graph_schemas(register_github_graph_schemas)
         .unwrap();

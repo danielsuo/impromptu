@@ -6,9 +6,9 @@ use crate::store::{
 };
 use crate::{SkillSelection, SkillsState};
 use impromptu_core::state::{
-    compute_commit_request_hash, human_caller, is_effective_multi_user_backend,
+    compute_commit_request_hash, inspect_sovereign_roster,
     redact_uri_passwords_in_text, Caller, CommitError, CommitOp, Node, NodeQuery, StoreBackend,
-    StoreBackendExt, DEFAULT_HUMAN_PRINCIPAL, STORE_PRINCIPAL,
+    StoreBackendExt, STORE_PRINCIPAL,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -228,9 +228,10 @@ pub(crate) fn migrate_legacy_skills_state(
         return Ok(());
     }
 
-    let is_multi_user =
-        is_effective_multi_user_backend(store).map_err(|e| redact_uri_passwords_in_text(&e))?;
-    let (migrator, actor) = if is_multi_user {
+    let roster = inspect_sovereign_roster(store).map_err(|e| redact_uri_passwords_in_text(&e))?;
+    let (migrator, actor_owned): (Caller, String) = if let Some(sole) = roster.sole_active_owner() {
+        (Caller::from_external(sole)?, sole.to_string())
+    } else {
         if store.is_remote_rpc() {
             return Ok(());
         }
@@ -243,13 +244,12 @@ pub(crate) fn migrate_legacy_skills_state(
             STORE_CALLER_PROBE_OP_ID,
             &req_hash,
         ) {
-            Ok(_) => (store_caller, STORE_PRINCIPAL),
+            Ok(_) => (store_caller, STORE_PRINCIPAL.to_string()),
             Err(CommitError::PermissionDenied(_)) => return Ok(()),
             Err(e) => return Err(redact_uri_passwords_in_text(&e.to_string())),
         }
-    } else {
-        (human_caller(), DEFAULT_HUMAN_PRINCIPAL)
     };
+    let actor = actor_owned.as_str();
 
     let existing_skills: BTreeMap<String, Skill> = store
         .table_list::<Skill>()?

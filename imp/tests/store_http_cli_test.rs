@@ -1258,6 +1258,10 @@ async fn imp_store_http_sqlite_e2e_and_rolling_restart() {
     let auth = write_auth_fixture(tmp.path());
     let cfg = write_fast_http_config(tmp.path());
     let db = tmp.path().join("shared.db");
+    {
+        let st = impromptu::supervise::open_sqlite_store_at(&db, false).await.unwrap();
+        st.seed_owner("human:alice").unwrap();
+    }
     let (auth_s, cfg_s, db_s) = (
         auth.config_path.to_string_lossy().into_owned(),
         cfg.to_string_lossy().into_owned(),
@@ -1459,6 +1463,27 @@ async fn imp_store_http_postgres_17_e2e_and_rolling_restart_if_available() {
         Err(e) => panic!("spawn postgres replica A: {e}"),
     };
 
+    let seed_out = isolated_imp_cmd(&home, &state)
+        .args([
+            "state",
+            "seed",
+            "--backend",
+            "postgres",
+            "--scope",
+            "s1b_canary",
+            "--database-url-file",
+            &dsn_file_s,
+            "--owner",
+            "human:alice",
+        ])
+        .output()
+        .expect("run imp state seed for postgres");
+    assert!(
+        seed_out.status.success(),
+        "postgres seed failed: {}",
+        String::from_utf8_lossy(&seed_out.stderr)
+    );
+
     let rep_b = SpawnedStore::spawn(
         &home,
         &state,
@@ -1602,6 +1627,7 @@ async fn colocated_store_http_over_unix_socket_e2e_postgres_sqlite_and_fail_clos
     let pg_shared = MemoryStoreServerOpener
         .open(&StoreOpenParams { target: "memory://".into(), ..Default::default() })
         .unwrap();
+    impromptu_store::seed_store_owner(pg_shared.backend.as_ref(), DEFAULT_HUMAN_PRINCIPAL).unwrap();
     let pg_seen = Arc::new(Mutex::new(Vec::new()));
     let pg_count = Arc::new(Mutex::new(0usize));
     let pg_opener: Arc<dyn StoreServerOpener> = Arc::new(SharedMemOpener {
@@ -1911,11 +1937,11 @@ async fn colocated_store_http_over_unix_socket_e2e_postgres_sqlite_and_fail_clos
         "{bad_tok_err}"
     );
 
-    // server_mu mismatch fails closed when config demands multi_user but remote store is single-user.
+    // ADR 0001: shared roster config without authentication fails closed even over loopback.
     let mu_cfg = tmp.path().join("mu_pg.toml");
     fs::write(
         &mu_cfg,
-        "[store]\nbackend = \"postgres\"\n\n[store.postgres]\nschema = \"impromptu\"\nscope = \"default\"\n\n[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = [\"human:alice\"]\n",
+        "[store]\nbackend = \"postgres\"\n\n[store.postgres]\nschema = \"impromptu\"\nscope = \"default\"\n\n[plugins.rbac.roster]\nowners = [\"human:alice\", \"human:bob\"]\n",
     )
     .unwrap();
     let mu_err = match start_colocated_store_http(ColocatedStoreHttpOpts {
@@ -1928,7 +1954,7 @@ async fn colocated_store_http_over_unix_socket_e2e_postgres_sqlite_and_fail_clos
         non_loopback: false,
         allow_remote: false,
         allow_unauthenticated: false,
-        auth_token: Some(ALICE_TOKEN),
+        auth_token: None,
         device_auth: false,
         auth_dir: None,
         default_auth_dir: &auth_dir,
@@ -1941,11 +1967,11 @@ async fn colocated_store_http_over_unix_socket_e2e_postgres_sqlite_and_fail_clos
     {
         Ok(r) => {
             r.shutdown().await;
-            panic!("server_mu mismatch must fail closed");
+            panic!("unauthenticated shared roster must fail closed");
         }
         Err(e) => e,
     };
-    assert!(mu_err.contains("multi_user"), "{mu_err}");
+    assert!(mu_err.contains("shared store") || mu_err.contains("authentication"), "{mu_err}");
 
     // Test (d): sqlite primary with unset IMP_STORE_SOCKET_BACKEND routes over the sqlite socket
     // (and fails closed if dead rather than falling back to local SQLite).
@@ -1956,6 +1982,7 @@ async fn colocated_store_http_over_unix_socket_e2e_postgres_sqlite_and_fail_clos
     let sqlite_shared = MemoryStoreServerOpener
         .open(&StoreOpenParams { target: "memory://".into(), ..Default::default() })
         .unwrap();
+    impromptu_store::seed_store_owner(sqlite_shared.backend.as_ref(), DEFAULT_HUMAN_PRINCIPAL).unwrap();
     let sqlite_seen = Arc::new(Mutex::new(Vec::new()));
     let sqlite_count = Arc::new(Mutex::new(0usize));
     let sqlite_opener: Arc<dyn StoreServerOpener> = Arc::new(SharedMemOpener {
@@ -3001,9 +3028,14 @@ description = "Test API key"
 
     let cfg_path = tmp.path().join("config.toml");
     fs::write(&cfg_path, "[plugins.optprov]\nenabled = true\n").expect("write config.toml");
+    let seal_db = tmp.path().join("seal_rot.db");
+    {
+        let st = impromptu::supervise::open_sqlite_store_at(&seal_db, false).await.unwrap();
+        st.seed_owner("human:owner").unwrap();
+    }
     let server = start_store_http_server(StoreServerCliOpts {
         http: Some("127.0.0.1:0"),
-        backend: Some("memory"),
+        store_path: Some(&seal_db),
         auth_config: Some(&auth_cfg),
         ..Default::default()
     })
@@ -3259,7 +3291,7 @@ description = "Test API key"
                 "PutNode": {
                     "id": "policy:rbac",
                     "tags": ["kind:policy"],
-                    "body": { "enabled": true, "enforce_owner_only_in_multi_user": true }
+                    "body": { "enabled": true }
                 }
             }]
         }),

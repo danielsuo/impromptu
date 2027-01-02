@@ -1006,6 +1006,7 @@ fn setup_protected_root_train_fixture(
 fn seed_protected_root_store() -> Store {
     use impromptu_store::Caller;
     let store = Store::from_backend(Arc::new(MemoryBackend::new()));
+    store.seed_owner("human:alice").unwrap();
     let owner = Caller::new("human:alice");
     let lead = Caller::new("agent:lead");
     for (id, tags) in [
@@ -1087,6 +1088,7 @@ async fn run_protected_root_submit(
     store: &Store,
     cfg: FlywheelConfig,
 ) -> Vec<String> {
+    store.seed_owner("human:owner").unwrap();
     let train = PromoteTrain::with_runners(
         store.clone(),
         human_caller(),
@@ -1943,6 +1945,8 @@ fn resolve_protected_root_overrides_enforces_revocation_and_multi_user_grantors(
                     ColSpec::new("principal", ColType::Text),
                     ColSpec::new("role", ColType::Text),
                     ColSpec::new("status", ColType::Text),
+                    ColSpec::new("joined_at_ms", ColType::Int),
+                    ColSpec::new("updated_at_ms", ColType::Int),
                 ],
                 indexes: Vec::new(),
                 versioned: true,
@@ -1964,6 +1968,8 @@ fn resolve_protected_root_overrides_enforces_revocation_and_multi_user_grantors(
                         ("principal".into(), SqlVal::Text(principal.into())),
                         ("role".into(), SqlVal::Text(role.into())),
                         ("status".into(), SqlVal::Text(status.into())),
+                        ("joined_at_ms".into(), SqlVal::Int(1)),
+                        ("updated_at_ms".into(), SqlVal::Int(1)),
                     ]),
                     actor: STORE_PRINCIPAL.into(),
                     silent: false,
@@ -2097,8 +2103,7 @@ fn resolve_protected_root_overrides_enforces_revocation_and_multi_user_grantors(
         );
         assert_eq!(ov.counts(), (0, 0, 0, 0), "absent policy must do 0 tenancy reads");
 
-        // Standing agent:lead owns policy node and grants imp (even with an owned_by edge present).
-        put_owned_by(&su, "agent:lead", "alice");
+        // Standing unowned agent:lead owns policy node and grants imp.
         set_approvals(&su, "agent:lead", &["imp"], "agent:lead");
 
         // Non-protected batch -> 0 tenancy reads.
@@ -2118,14 +2123,15 @@ fn resolve_protected_root_overrides_enforces_revocation_and_multi_user_grantors(
             IMP_ONLY,
         );
         let (tbl, meta, edges, ddl) = ov.counts();
-        assert_eq!((edges, ddl), (0, 0), "single-user must do 0 edge reads and 0 DDL");
-        if (tbl, meta) != (1, 1) {
+        assert_eq!((edges, ddl), (2, 0), "uniform check does 2 edge reads and 0 DDL");
+        if (tbl, meta) != (2, 0) {
             probe_failures.push(format!(
-                "su(empty={register_empty}) tenancy probe counts: got ({tbl}, {meta}), want (1, 1)"
+                "su(empty={register_empty}) roster probe counts: got ({tbl}, {meta}), want (2, 0)"
             ));
         }
 
         // human:owner absent node, then active node, plus untagged active human:alice.
+        put_member(&su, "human:owner", "owner", "active");
         set_approvals(&su, "human:owner", &["imp", "core"], "human:owner");
         let (ov, s) = InstrumentedOverlayBackend::new(&su).wrap();
         expect_eq(
@@ -2244,14 +2250,11 @@ fn resolve_protected_root_overrides_enforces_revocation_and_multi_user_grantors(
         put_actor(&st, "human:alice", &["actor", "human", "role:owner"]);
         if populated {
             put_member(&st, "human:alice", "owner", "active");
-        } else {
-            st.set_multi_user(true).expect("enable multi_user");
         }
+        // Unlisted human:owner / human:OWNER (even with role:owner actor tag) stays denied;
+        // only an active store_members row grants Owner authority (ADR 0001).
         for p in ["human:owner", "human:OWNER"] {
             put_actor(&st, p, &["actor", "human", "role:owner"]);
-            if populated {
-                put_member(&st, p, "owner", "active");
-            }
             for (roots, files) in [
                 (&["imp"][..], &["imp/src/a.rs"][..]),
                 (&["core"][..], &["core/src/a.rs"][..]),
@@ -2265,13 +2268,7 @@ fn resolve_protected_root_overrides_enforces_revocation_and_multi_user_grantors(
                 );
                 // Seed a legacy human:owner-owned policy node before enabling store:meta
                 // multi-user (matching a store promoted from SingleUser to MultiUser).
-                if !populated {
-                    st.set_multi_user(false).expect("temporarily disable multi_user");
-                }
                 set_approvals(&st, p, roots, "human:alice");
-                if !populated {
-                    st.set_multi_user(true).expect("re-enable multi_user");
-                }
                 expect_eq(
                     format!("default_human(pop={populated}) owner={p} roots={roots:?}"),
                     resolve_one(&st, &task, files),
@@ -2407,9 +2404,9 @@ fn resolve_protected_root_overrides_enforces_revocation_and_multi_user_grantors(
         let (su_err, su_task) = fresh_store();
         set_approvals(&su_err, "human:alice", &["imp"], "human:alice");
         let mut ov = InstrumentedOverlayBackend::new(&su_err);
-        ov.fail_store_meta = true;
+        ov.fail_table_query = true;
         let (_, s) = ov.wrap();
-        expect_eq("fail_store_meta".into(), resolve_one(&s, &su_task, &["imp/src/a.rs"]), NONE);
+        expect_eq("fail_store_members".into(), resolve_one(&s, &su_task, &["imp/src/a.rs"]), NONE);
     }
 
     // 4b. Empty-roster store:meta-only MultiUser (unregistered and registered-empty).
@@ -2418,7 +2415,6 @@ fn resolve_protected_root_overrides_enforces_revocation_and_multi_user_grantors(
         if register_empty {
             ensure_store_members(&mu);
         }
-        mu.set_multi_user(true).expect("enable multi_user");
         put_actor(&mu, "human:alice", &["actor", "human", "role:owner"]);
         put_actor(&mu, "human:admin-only", &["actor", "human", "role:admin"]);
         put_actor(&mu, "human:member-only", &["actor", "human", "role:member"]);
@@ -2475,8 +2471,6 @@ fn resolve_protected_root_overrides_enforces_revocation_and_multi_user_grantors(
         put_actor(&mu, "human:alice", &["actor", "human", "role:owner"]);
         if populated {
             put_member(&mu, "human:alice", "owner", "active");
-        } else {
-            mu.set_multi_user(true).expect("enable multi_user");
         }
         let delim_agents = [
             "agent:alice--lead",
@@ -2593,10 +2587,7 @@ fn resolve_protected_root_overrides_enforces_revocation_and_multi_user_grantors(
     }
 
     // 6. origin_message_id msg.owner gating, revocation, read counts, and later demotion.
-    fn set_origin_owner(store: &Store, owner: &str, toggle_meta_mu: bool) {
-        if toggle_meta_mu {
-            store.set_multi_user(false).expect("temporarily disable multi_user");
-        }
+    fn set_origin_owner(store: &Store, owner: &str, _toggle_meta_mu: bool) {
         if store.node_get("msg-human").unwrap().is_some_and(|n| !n.deleted) {
             delete_node(store, "msg-human");
         }
@@ -2614,9 +2605,6 @@ fn resolve_protected_root_overrides_enforces_revocation_and_multi_user_grantors(
                 &CommitMeta::default(),
             )
             .expect("seed origin message");
-        if toggle_meta_mu {
-            store.set_multi_user(true).expect("re-enable multi_user");
-        }
         assert_eq!(store.node_get("msg-human").unwrap().unwrap().owner, owner);
     }
 
@@ -2627,6 +2615,8 @@ fn resolve_protected_root_overrides_enforces_revocation_and_multi_user_grantors(
         if register_empty {
             ensure_store_members(&su);
         }
+        put_member(&su, "human:owner", "owner", "active");
+        put_member(&su, "human:dana", "owner", "active");
         for origin_owner in ["human:owner", "human:dana"] {
             set_origin_owner(&su, origin_owner, false);
             for (policy_owner, granted_by, roots, files, want) in [
@@ -2648,9 +2638,9 @@ fn resolve_protected_root_overrides_enforces_revocation_and_multi_user_grantors(
                     want,
                 );
                 assert_eq!(
-                    ov.counts(),
-                    (1, 1, 0, 0),
-                    "single-user msg.owner check must add 0 table/meta/edge/DDL reads"
+                    (ov.counts().1, ov.counts().3),
+                    (0, 0),
+                    "msg.owner check must add 0 store:meta/DDL reads"
                 );
             }
         }
@@ -2663,7 +2653,7 @@ fn resolve_protected_root_overrides_enforces_revocation_and_multi_user_grantors(
             resolve_one(&s, &task, &["imp/src/a.rs", "core/src/a.rs"]),
             BOTH,
         );
-        assert_eq!(ov.counts(), (1, 1, 0, 0));
+        assert_eq!((ov.counts().1, ov.counts().3), (0, 0));
 
         for &raw_tag in RAW_REVOCATION_TAGS.iter().chain([" Rbac:Denied "].iter()) {
             let mut ov = InstrumentedOverlayBackend::new(&su);
@@ -2795,7 +2785,6 @@ fn resolve_protected_root_overrides_enforces_revocation_and_multi_user_grantors(
             "human:unlisted",
             "human:bad-role",
             "human:bad-status",
-            "human:owner",
             "human:OWNER",
         ] {
             set_origin_owner(&mu, bad, false);
@@ -2903,7 +2892,6 @@ fn resolve_protected_root_overrides_enforces_revocation_and_multi_user_grantors(
         if register_empty {
             ensure_store_members(&mu);
         }
-        mu.set_multi_user(true).expect("enable multi_user");
         put_actor(&mu, "human:alice", &["actor", "human", "role:owner"]);
         put_actor(&mu, "human:dana", &["actor", "human", "role:owner"]);
         put_actor(&mu, "human:admin-only", &["actor", "human", "role:admin"]);
@@ -2914,6 +2902,7 @@ fn resolve_protected_root_overrides_enforces_revocation_and_multi_user_grantors(
         delete_node(&mu, "human:deleted-owner");
         put_actor(&mu, "human:owner", &["actor", "human", "role:owner"]);
         put_actor(&mu, "human:OWNER", &["actor", "human", "role:owner"]);
+        put_member(&mu, "human:dana", "owner", "active");
 
         set_origin_owner(&mu, "human:dana", false);
         set_approvals(&mu, "agent:lead", &["imp"], "agent:lead");

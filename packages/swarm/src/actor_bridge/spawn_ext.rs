@@ -32,7 +32,7 @@ use crate::store_host::{
 };
 use impromptu_core::state::{
     actor_has_fork_marker, caller_for_store_ctx, effective_controller_backend,
-    is_effective_multi_user_backend, is_memory_target, is_remote_backend_origin,
+    is_memory_target, is_remote_backend_origin, store_members_is_populated,
     is_remote_store_target, redact_store_uri, resolve_client_only, trusted_store_is_read_only,
     turn_store_scope_from_trusted, AttachedBackend, Caller, StoreAccessKind,     StoreBackend, StoreBackendExt, StoreProfile, TurnStoreResolver, TurnStoreScope,
     DEFAULT_STORE_ALIAS, STORE_AUTH_TOKEN_ENV, STORE_BACKEND_ENV_TARGET, STORE_SOCKET_ENV,
@@ -78,7 +78,7 @@ impl SpawnExtension for ActorBridge {
             return Ok(None);
         }
         let human_ids: Vec<String> =
-            if is_effective_multi_user_backend(self.cfg.store.as_ref())? {
+            if store_members_is_populated(self.cfg.store.as_ref())? {
                 crate::actors::human_list(self.cfg.store.as_ref(), None)?
                     .into_iter()
                     .map(|h| h.short_id().to_string())

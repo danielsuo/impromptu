@@ -39,14 +39,14 @@ use crate::tokio_driver::TokioPostgresDriver;
 use impromptu_core::lock_or_recover;
 use impromptu_core::state::{
     apply_json_merge_patch, cas_conflict, compute_commit_request_hash, decode_commit_outcome,
-    edge_event_payload, effective_fallback_caller, encode_bounded_commit_outcome, epoch_now_ms,
-    has_create_if_absent_node_pre, is_multi_user_backend, is_multi_user_meta_node,
+    edge_event_payload, encode_bounded_commit_outcome, epoch_now_ms,
+    has_create_if_absent_node_pre,
     mutated_tables_from_result, next_node_id, node_deleted_payload, node_put_event_payload,
     node_tags_delta_payload, normalize_filter_tags, normalize_tags, opt_trimmed, opt_trimmed_str,
     resolve_op_status, resolve_put_node_owner, table_event_payload, table_event_target,
-    validate_boot_id, validate_caller_principal, validate_client_op_id, validate_commit_inputs,
-    validate_edge_kind,
-    validate_id, validate_lease_fence_args, validate_multi_user_commit, validate_request_hash,
+    validate_boot_id, validate_caller_principal, validate_client_op_id, validate_commit_actors,
+    validate_commit_inputs, validate_edge_kind,
+    validate_id, validate_lease_fence_args, validate_request_hash,
     validate_snapshot_reads, validate_store_relative_path, validate_table_revs_request, ClockFn,
     CommitError, CommitMeta, CommitOp, CommitResult, Edge, Handle, IncomingTreeQuery,
     IncomingTreeResult, Node, NodeTagEntry, OpCompletion, OpDedupeLimits, OpReserveResult,
@@ -54,8 +54,8 @@ use impromptu_core::state::{
     StoreBackend, StoreEvent, StoreEventKind, StoreExportRequest, StoreExportResult,
     simulate_scratch_with_registered, StoreFileAction, StoreFileResult, StoreRead,
     StoreReadResult, StoreSnapshot, StoreSubscription, StoreSyncMeta, TableRowResult, TableSchema,
-    TableSpec, TagCount, TaggedPageQuery, TaggedPageResult, WatchFilter, DEFAULT_HUMAN_PRINCIPAL,
-    MAX_STORE_FILE_ACTION_BYTES, OMITTED_ACTOR, OP_DEDUPE_PRUNE_BATCH, STORE_META_NODE_ID,
+    TableSpec, TagCount, TaggedPageQuery, TaggedPageResult, WatchFilter,
+    MAX_STORE_FILE_ACTION_BYTES, OMITTED_ACTOR, OP_DEDUPE_PRUNE_BATCH,
     STORE_PRINCIPAL,
 };
 use serde_json::{json, Value};
@@ -550,45 +550,25 @@ impl PostgresBackend {
         meta: &CommitMeta,
         coordinator: Option<&crate::mirror::CoordinatorFenceToken>,
     ) -> Result<CommitResult, CommitError> {
-        let strict_err = validate_multi_user_commit(Some(caller), ops).err();
         if let Err(err @ CommitError::PermissionDenied(_)) =
             validate_caller_principal("caller", caller)
         {
-            if let Some(mu_err) = strict_err {
-                if is_multi_user_backend(self)? {
-                    return Err(mu_err);
-                }
-            }
             return Err(err);
         }
-        let prep = (|| {
-            let dk = match meta.client_op_id.as_deref() {
-                Some(raw_id) => {
-                    let c_id = validate_id("caller", caller).map_err(CommitError::Validation)?;
-                    let op_id = validate_client_op_id(raw_id).map_err(CommitError::Validation)?;
-                    let req_hash = match meta.request_hash.as_deref() {
-                        Some(h) => validate_request_hash(h).map_err(CommitError::Validation)?,
-                        None => compute_commit_request_hash(preconditions, ops, None),
-                    };
-                    Some((c_id.to_owned(), op_id, req_hash))
-                }
-                None => None,
-            };
-            validate_commit_inputs(preconditions, ops)?;
-            validate_pg_commit_strings(ops)?;
-            Ok(dk)
-        })();
-        let dedupe_key = match prep {
-            Ok(dk) => dk,
-            Err(val_err) => {
-                if let Some(err) = strict_err {
-                    if is_multi_user_backend(self)? {
-                        return Err(err);
-                    }
-                }
-                return Err(val_err);
+        let dedupe_key = match meta.client_op_id.as_deref() {
+            Some(raw_id) => {
+                let c_id = validate_id("caller", caller).map_err(CommitError::Validation)?;
+                let op_id = validate_client_op_id(raw_id).map_err(CommitError::Validation)?;
+                let req_hash = match meta.request_hash.as_deref() {
+                    Some(h) => validate_request_hash(h).map_err(CommitError::Validation)?,
+                    None => compute_commit_request_hash(preconditions, ops, None),
+                };
+                Some((c_id.to_owned(), op_id, req_hash))
             }
+            None => None,
         };
+        validate_commit_inputs(preconditions, ops)?;
+        validate_pg_commit_strings(ops)?;
 
         let drv = Arc::clone(&self.inner.driver);
         let listen = Arc::clone(&self.inner.listen);
@@ -601,7 +581,7 @@ impl PostgresBackend {
         let notify_on_commit = !channel.is_empty();
         let pre = preconditions.to_vec();
         let ops_owned = ops.to_vec();
-        let fallback_caller = effective_fallback_caller(caller).to_string();
+        let fallback_caller = caller.trim().to_string();
         let now = self.inner.now_ms();
         let limits = self.inner.dedupe_limits();
         let coord_owned = coordinator.cloned();
@@ -614,7 +594,6 @@ impl PostgresBackend {
                 pre: &pre,
                 ops: &ops_owned,
                 fallback_caller: &fallback_caller,
-                strict_err: strict_err.as_ref(),
                 dedupe_key,
                 limits,
                 now_ms: now,
@@ -848,16 +827,8 @@ impl StoreBackend for PostgresBackend {
         preconditions: &[Precondition],
         ops: &[CommitOp],
     ) -> Result<CommitResult, CommitError> {
-        let meta = CommitMeta::default();
-        match validate_multi_user_commit(None, ops) {
-            Ok(()) => self.commit_with_meta(STORE_PRINCIPAL, preconditions, ops, &meta),
-            Err(err) => self
-                .commit_with_meta(DEFAULT_HUMAN_PRINCIPAL, preconditions, ops, &meta)
-                .map_err(|e| match e {
-                    CommitError::PermissionDenied(_) => err,
-                    other => other,
-                }),
-        }
+        validate_commit_actors(None, ops)?;
+        self.commit_with_meta(STORE_PRINCIPAL, preconditions, ops, &CommitMeta::default())
     }
 
     fn commit_with_meta(
@@ -1371,7 +1342,6 @@ struct CommitTxReq<'a> {
     pre: &'a [Precondition],
     ops: &'a [CommitOp],
     fallback_caller: &'a str,
-    strict_err: Option<&'a CommitError>,
     dedupe_key: Option<(String, String, String)>,
     limits: OpDedupeLimits,
     now_ms: i64,
@@ -1439,25 +1409,6 @@ async fn commit_tx_once(
     let pg_schema = req.pg_schema;
     let scope = req.scope;
     crate::mirror::enforce_write_fence_tx(tx.as_mut(), pg_schema, scope, req.coordinator).await?;
-    if let Some(err) = req.strict_err {
-        let meta_read = StoreRead::Node {
-            id: STORE_META_NODE_ID.to_string(),
-        };
-        let is_mu = match read_single_tx(tx.as_mut(), pg_schema, scope, meta_read).await {
-            Ok(StoreReadResult::Node(n)) => n.is_some_and(|n| is_multi_user_meta_node(&n)),
-            Ok(other) => {
-                return Err(CommitError::Backend(format!(
-                    "unexpected store:meta read result: {other:?}"
-                ))
-                .into());
-            }
-            Err(ReadTxFailure::Retryable(e)) => return Err(CommitTxFailure::Retryable(e)),
-            Err(ReadTxFailure::Fatal(e)) => return Err(CommitError::Backend(e).into()),
-        };
-        if is_mu {
-            return Err(err.clone().into());
-        }
-    }
     let dedupe_tbl = qualify_table(pg_schema, "op_dedupe").map_err(CommitError::Validation)?;
 
     if let Some((ref c_id, ref op_id, ref req_hash)) = req.dedupe_key {

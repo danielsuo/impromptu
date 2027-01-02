@@ -51,8 +51,8 @@ live symbol inventory, `METHOD_STORE_*` surface map, and backend roster.
 6.  **Single-hook remote RPC & delete visibility**: Backends returning
     `is_remote_rpc() == true` stay unhooked on server opens and sibling opens
     (skipping local hooks, initializers, auth resolvers, OOP plugins, replay,
-    and cron, and read-verifying `is_multi_user()` fail-closed instead of
-    committing as `store`). Authoritative servers advertise
+    and cron, and read-verifying `store_members` roster state fail-closed
+    instead of committing as `store`). Authoritative servers advertise
     `StoreOpenResult.mutable_tag_prefixes` (empty/omitted defaults to
     `["status:"]`). Every backend emitting `node.deleted` must call
     `node_deleted_payload` with pre-delete `tags`, `owner`, and `body` so

@@ -673,6 +673,10 @@ async fn default_imp_ui_serves_colocated_static_host_and_enforces_proxy_guards()
     .shutdown()
     .await
     .expect("shutdown archive init");
+    {
+        let arch = impromptu::supervise::open_sqlite_store_at(&archive_db, false).await.expect("open archive");
+        arch.seed_owner("human:owner").expect("seed archive owner");
+    }
 
     let cfg = tmp.path().join("colocated.toml");
     fs::write(
@@ -691,7 +695,6 @@ async fn default_imp_ui_serves_colocated_static_host_and_enforces_proxy_guards()
         .args(["ui", "--bind", "127.0.0.1", "--port", "0"])
         .env_remove("IMP_UI_TOKEN")
         .env_remove("IMP_UI_AUTH_TOKEN")
-        .env_remove("IMP_MULTI_USER")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().expect("spawn default colocated imp ui");
@@ -890,22 +893,7 @@ async fn default_imp_ui_serves_colocated_static_host_and_enforces_proxy_guards()
     }
     assert!(!disc_path.exists(), "UiDiscoveryGuard must remove descriptor on graceful exit");
 
-    // 5. Multi-user without auth fails closed; `device_auth` + `--no-auth` fails closed.
-    let mu_out = isolated_imp_cmd(&home, &state)
-        .env("IMP_MULTI_USER", "1")
-        .env_remove("IMP_UI_TOKEN")
-        .env_remove("IMP_UI_AUTH_TOKEN")
-        .args(["--config"])
-        .arg(&cfg)
-        .args(["ui", "--port", "0"])
-        .output()
-        .unwrap();
-    assert!(!mu_out.status.success());
-    assert!(
-        String::from_utf8_lossy(&mu_out.stderr).contains("multi-user"),
-        "stderr={}",
-        String::from_utf8_lossy(&mu_out.stderr)
-    );
+    // 5. `device_auth` + `--no-auth` fails closed (IMP_MULTI_USER removed in ADR 0001 Phase 1b).
 
     let auth_dir = tmp.path().join("auth_state");
     let dev_cfg = tmp.path().join("device_auth.toml");

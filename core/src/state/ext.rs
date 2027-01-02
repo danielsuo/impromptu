@@ -7,7 +7,7 @@ use super::orm::{
     Filter, RowData, SqlVal, StoreRecord, TableQuery, TypedEdge, TypedEdgeRecord, TypedNode,
     VersionedNode, VersionedRow,
 };
-use super::seam::{is_multi_user_meta_node, is_unregistered_table_err, STORE_META_NODE_ID};
+use super::seam::is_unregistered_table_err;
 use super::watch::event_matches_handles_isolated;
 use super::wire::{
     canonical_caller_principal, is_store_principal, next_node_id, normalize_tag, normalize_tags,
@@ -15,7 +15,7 @@ use super::wire::{
     CommitOp, CommitResult, Edge, EventQuery, EventsPageQuery, EventsPageResult, Handle, Node,
     NodePutReq, NodeQuery, NodeTagEntry, Precondition, StoreEvent, StoreFileAction,
     StoreFileResult, StoreRead, StoreReadResult, StoreSnapshot, StoreSyncMeta, TagCount,
-    DEFAULT_HUMAN_PRINCIPAL, MAX_STORE_FILE_ACTION_BYTES, OMITTED_ACTOR, STORE_PRINCIPAL,
+    MAX_STORE_FILE_ACTION_BYTES, OMITTED_ACTOR, STORE_PRINCIPAL,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -117,10 +117,6 @@ pub trait StoreBackendExt: StoreBackend {
             StoreReadResult::SyncMeta(meta) => Ok(meta),
             _ => Err("unexpected result".into()),
         }
-    }
-
-    fn is_multi_user(&self) -> Result<bool, String> {
-        Ok(self.node_get(STORE_META_NODE_ID)?.is_some_and(|n| is_multi_user_meta_node(&n)))
     }
 
     fn events_since(&self, since_seq: u64, limit: Option<usize>) -> Result<Vec<StoreEvent>, String> {
@@ -694,7 +690,6 @@ pub trait StoreBackendExt: StoreBackend {
         };
         let mut by_owner: BTreeMap<String, Vec<CommitOp>> = BTreeMap::new();
         let mut seen = BTreeSet::new();
-        let mut multi_user: Option<bool> = None;
         for n in self
             .node_query(NodeQuery {
                 tags: vec![norm_tag.clone()],
@@ -707,15 +702,7 @@ pub trait StoreBackendExt: StoreBackend {
         {
             if seen.insert(n.id.clone()) {
                 let actor = if n.owner.trim().is_empty() || is_store_principal(&n.owner) {
-                    let is_mu = match multi_user {
-                        Some(v) => v,
-                        None => *multi_user.insert(self.is_multi_user()?),
-                    };
-                    if is_mu {
-                        STORE_PRINCIPAL.to_string()
-                    } else {
-                        DEFAULT_HUMAN_PRINCIPAL.to_string()
-                    }
+                    STORE_PRINCIPAL.to_string()
                 } else {
                     Caller::new(&n.owner).principal
                 };

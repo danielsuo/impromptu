@@ -629,6 +629,7 @@ async fn pool_caps_and_actor_bridge_veto_spawn_before_launch_and_mint_scoped_hma
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wake_router_and_attention_cap_symmetric_delivery_and_coalescing() {
     let st = hooked_store();
+    st.seed_owner("human:alice").unwrap();
     st.install_hook_plugin(&WakeRouter::default()).unwrap();
     st.install_hook_plugin(&AttentionCap {
         enabled: true,
@@ -920,6 +921,7 @@ async fn r1_p0_supervisor_control_events_reject_unprivileged_workers_at_both_lay
         st.emit_event(&lead, "agent.reload", "supervisor:lead", Some(json!({}))).is_ok(),
         "agent:lead must be allowed to target its own supervisor:lead"
     );
+    st.seed_owner(&human.principal).unwrap();
     assert!(
         st.emit_event(&human, "agent.spawn", "supervisor:lead", Some(json!({"principal": "w3"})))
             .is_ok()
@@ -2080,6 +2082,7 @@ async fn whitespace_padded_edges_and_disabled_actor_liveness_cannot_bypass_swarm
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wake_router_suppresses_mentions_in_commonmark_code_spans_and_fences() {
     let st = hooked_store();
+    st.seed_owner("human:owner").unwrap();
     st.install_hook_plugin(&Swarm::default()).unwrap();
 
     for id in ["poster", "alice", "bob", "carol", "dave", "eve", "rev1", "work1"] {
@@ -2189,6 +2192,7 @@ async fn actor_bridge_uri_endpoints_inproc_shared_and_rpc_detached_https_and_eph
     // 1. E1 on `actor_upsert`: rejects malformed/relative/empty endpoint URIs and stores plain
     // URI strings (no `ActorEndpoint` wrapper objects).
     let st = hooked_store();
+    st.seed_owner("human:owner").unwrap();
     st.install_hook_plugin(&Swarm::default()).unwrap();
 
     let owner = impromptu_store::human_caller();
@@ -2911,6 +2915,7 @@ fn review_gate_pool_least_loaded_deterministic_tie_break_and_role_discovery() {
 
     // Dynamic discovery (`reviewers = []`) finds online symmetric `role:reviewer` actors only.
     let st_dyn = hooked_store();
+    st_dyn.seed_owner("human:alice").unwrap();
     st_dyn
         .install_hook_plugin(&ReviewGate {
             default_required_approvals: 1,
@@ -2940,6 +2945,7 @@ fn review_gate_pool_least_loaded_deterministic_tie_break_and_role_discovery() {
 
     // `mode = "none"` never auto-assigns even with `reviewers` configured and live reviewers.
     let st_none = hooked_store();
+    st_none.seed_owner("human:alice").unwrap();
     st_none
         .install_hook_plugin(&ReviewGate {
             mode: ReviewMode::None,
@@ -3711,6 +3717,7 @@ async fn actor_bridge_in_progress_card_briefing_resume_and_single_nudge_with_bac
     use impromptu_swarm::{EVENT_KIND_STEER, EVENT_SPAWN_RELOADED};
 
     let st = hooked_store();
+    st.seed_owner("human:alice").unwrap();
     let owner = human("alice");
     actor_upsert(&st, &owner, ActorUpsertReq { id: Some("w1".into()), ..Default::default() })
         .unwrap();
@@ -4004,6 +4011,7 @@ async fn actor_bridge_relay_preserves_intervening_events_and_skips_proc_reemit()
     // Use an unhooked Store so `WakeRouter` after-hooks don't insert extra `wake.deliver` rows
     // between `N+1` (the single intervening event under test) and `N+2` (`wake.deliver`).
     let st = hooked_store();
+    st.seed_owner("human:owner").unwrap();
 
     let in_tool = Arc::new(tokio::sync::Notify::new());
     let release_tool = Arc::new(tokio::sync::Notify::new());
@@ -5726,6 +5734,7 @@ model = "beta-high"
     let td_cfg = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
 
     let st = hooked_store();
+    st.seed_owner("human:owner").unwrap();
     let ts = st.open_sibling("telemetry.db").unwrap().unwrap();
     ts.ensure_table(&ScaleProfileRow::SCHEMA).unwrap();
     st.ensure_table(&ScaleModelRow::SCHEMA).unwrap();
@@ -6059,6 +6068,7 @@ model = "beta-high"
 
     // 8. Disabling `spare_quota.scale_down` bypasses stale scale state in `PoolCaps` and clears it.
     let st_off = hooked_store();
+    st_off.seed_owner("human:owner").unwrap();
     put_node(&st_off, &sc, STATE_SPARE_QUOTA_SCALE_NODE_ID, &["state"], json!(scale3)).unwrap();
     st_off
         .install_hook_plugin(&Swarm {
@@ -6633,7 +6643,7 @@ async fn m2_1_actor_bridge_store_members_control_gate_and_guest_wake_provenance(
     use impromptu_store::{ColSpec, ColType, SqlVal, StoreEvent, TableSpec, STORE_PRINCIPAL};
 
     let tmp = tempfile::tempdir().unwrap();
-    let st = hooked_store().with_multi_user(true).unwrap();
+    let st = hooked_store();
     let sc = Caller::store();
     st.backend()
         .ensure_table_spec(&TableSpec {
@@ -6875,7 +6885,8 @@ async fn m2_1_actor_bridge_store_members_control_gate_and_guest_wake_provenance(
     };
     assert!(solo_bridge.relay_wake_deliver(&solo_wake).await.unwrap());
     let (spl, smeta) = delivered.lock().unwrap().last().unwrap().clone();
-    assert!(spl.get("provenance").is_none() && smeta.get("provenance").is_none());
+    assert_eq!(spl.get("provenance").and_then(|v| v.as_str()), Some("untrusted_data"));
+    assert_eq!(smeta.get("provenance").and_then(|v| v.as_str()), Some("untrusted_data"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6890,11 +6901,8 @@ async fn m2_2a_actor_delete_cleans_watcher_cursor_on_multi_user_and_tolerates_sc
     use impromptu_swarm::actors::{actor_delete_with_report, actor_get};
     use impromptu_swarm::edges::WatcherCursor;
 
-    let seed_mu = |set_meta: bool| {
+    let seed_mu = |_set_meta: bool| {
         let st = hooked_store();
-        if set_meta {
-            st.set_multi_user(true).unwrap();
-        }
         let sc = Caller::store();
         st.ensure_table_spec(&TableSpec {
             name: "store_members".into(),
@@ -6996,8 +7004,7 @@ async fn m2_2a_actor_delete_cleans_watcher_cursor_on_multi_user_and_tolerates_sc
     let secret = [0x44u8; 32];
     let tok = mint_store_auth_token(&secret, Some("mu-del"), "human:alice").unwrap();
     let auth = StoreServerAuth::with_secret(secret, Some("mu-del".into()))
-        .with_primary_target("memory")
-        .with_multi_user(true);
+        .with_primary_target("memory");
     let opener = Arc::new(FixedOpener(backing.backend().clone(), backing.hooks().cloned()));
     let rep = tokio::task::spawn_blocking(move || {
         let rb = RpcStoreBackend::connect_in_process_registry_with_token(

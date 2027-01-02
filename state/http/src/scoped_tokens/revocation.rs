@@ -2,9 +2,9 @@
 //! paginated member revocation with surviving-owner and owned-agent CAS, and
 //! strict `table.*` post-commit revocation synchronization.
 
-use super::{parse_member_role, require_multi_user_principal, RevokeMemberOutput};
+use super::{parse_member_role, require_non_default_principal, RevokeMemberOutput};
 use crate::auth::{
-    is_multi_user_store_meta, lookup_store_member_row, AuthContext, AuthenticatedIdentity,
+    lookup_store_member_row, validate_non_default_principal, AuthContext, AuthenticatedIdentity,
     Principal, NOT_ACTIVE_MEMBER_REASON,
 };
 use crate::config::ApiError;
@@ -16,7 +16,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use impromptu_core::lock_or_recover;
 use impromptu_core::state::{
-    epoch_now_ms, is_agent_principal, is_human_principal, validate_multi_user_principal, Caller,
+    epoch_now_ms, is_agent_principal, is_human_principal, Caller,
     ColSpec, ColType, CommitError, CommitOp, Filter, Node, OrderBy, Precondition, RowData, SqlVal,
     StoreBackend, StoreEvent, StoreRead, StoreReadResult, TableQuery, TableSpec,
     DEFAULT_HUMAN_PRINCIPAL, MAX_SNAPSHOT_READS,
@@ -88,7 +88,6 @@ pub(crate) fn read_live_node(
 /// SSO callers), returning `(role, has_members)`.
 pub(crate) fn require_active_owner_or_admin(
     backend: &dyn StoreBackend,
-    server_multi_user: bool,
     identity: &AuthenticatedIdentity,
     role_denied_reason: &'static str,
     scope_denied_reason: Option<&'static str>,
@@ -102,15 +101,14 @@ pub(crate) fn require_active_owner_or_admin(
         ));
     }
     let has_members = store_members_is_populated(backend).map_err(|_| ApiError::internal())?;
-    let effective_mu = server_multi_user || has_members || is_multi_user_store_meta(backend)?;
     let rostered_default_row = if has_members && caller_id == DEFAULT_HUMAN_PRINCIPAL {
         lookup_store_member_row(backend, DEFAULT_HUMAN_PRINCIPAL)
             .map_err(|_| ApiError::internal())?
     } else {
         None
     };
-    if effective_mu && rostered_default_row.is_none() {
-        require_multi_user_principal("caller", caller_id)?;
+    if rostered_default_row.is_none() {
+        require_non_default_principal("caller", caller_id)?;
     }
     let role = if has_members {
         let member_row = match rostered_default_row {
@@ -131,7 +129,7 @@ pub(crate) fn require_active_owner_or_admin(
             ));
         }
         r
-    } else if effective_mu && identity.is_external_sso {
+    } else if identity.is_external_sso {
         return Err(ApiError::forbidden_reason(NOT_ACTIVE_MEMBER_REASON));
     } else if identity.scope.is_owner() {
         "owner".to_string()
@@ -551,12 +549,12 @@ pub(crate) async fn handle_revoke_member(
             "only a human Owner or Admin can revoke members",
         ));
     };
-    // Keep revocation on `validate_multi_user_principal` (plus exact `human:owner`
+    // Keep revocation on `validate_non_default_principal` (plus exact `human:owner`
     // for migrated solo rows) so legacy reserved and rostered rows stay revocable.
     let target = if raw_principal.trim() == DEFAULT_HUMAN_PRINCIPAL {
         DEFAULT_HUMAN_PRINCIPAL.to_string()
     } else {
-        validate_multi_user_principal("target principal", &raw_principal)
+        validate_non_default_principal("target principal", &raw_principal)
             .map_err(|e| ApiError::bad_request(e.to_string()))?
     };
     if !is_human_principal(&target) {
@@ -568,7 +566,6 @@ pub(crate) async fn handle_revoke_member(
     let store = state.store.clone();
     let caller_id = caller_human.clone();
     let caller_identity = auth.identity.clone();
-    let server_multi_user = state.server_auth.is_multi_user();
     let target_id = target.clone();
     let authorizer = state.server_auth.read_authorizer().cloned();
     let live_uid = run_blocking(move || {
@@ -576,7 +573,6 @@ pub(crate) async fn handle_revoke_member(
         let meta = store.sync_meta().map_err(|_| ApiError::internal())?;
         let (caller_role, has_members) = require_active_owner_or_admin(
             backend,
-            server_multi_user,
             &caller_identity,
             "member revocation requires active Owner or Admin role",
             None,
@@ -1300,13 +1296,13 @@ mod tests {
         let be = NodeOverlayBackend::new();
         let check = |caller: &str| {
             let id = human_identity(caller, AuthScope::Owner);
-            require_active_owner_or_admin(&be, false, &id, "role denied", None)
+            require_active_owner_or_admin(&be, &id, "role denied", None)
         };
 
         // SingleUser (absent table, empty table, and deleted store:meta tombstone).
-        assert_eq!(check("human:owner").unwrap(), ("owner".to_string(), false));
+        assert_eq!(check("human:owner").unwrap_err().status, StatusCode::FORBIDDEN);
         be.ensure_table_spec(&full_store_members_table_spec()).unwrap();
-        assert_eq!(check("human:owner").unwrap(), ("owner".to_string(), false));
+        assert_eq!(check("human:owner").unwrap_err().status, StatusCode::FORBIDDEN);
         be.set_node(
             "store:meta",
             Ok(StoreReadResult::Node(Some(mk_node(
@@ -1316,13 +1312,11 @@ mod tests {
                 true,
             )))),
         );
-        assert_eq!(check("human:owner").unwrap(), ("owner".to_string(), false));
+        assert_eq!(check("human:owner").unwrap_err().status, StatusCode::FORBIDDEN);
 
-        // `store:meta` read error fails closed with sanitized 500 when `!has_members`.
+        // `store:meta` is never read; unrostered `human:owner` remains 403.
         be.set_node("store:meta", Err("secret-meta-err".into()));
-        let meta_err = check("human:owner").unwrap_err();
-        assert_eq!(meta_err.status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(meta_err.message, "internal server error");
+        assert_eq!(check("human:owner").unwrap_err().status, StatusCode::FORBIDDEN);
 
         // `store:meta`-only MultiUser rejects `human:owner`, `human:OWNER`, and bare `human`.
         for (tags, body) in [
@@ -1339,7 +1333,7 @@ mod tests {
                 let err = check(bad).unwrap_err();
                 assert_eq!(err.status, StatusCode::FORBIDDEN, "meta {bad}");
                 assert_eq!(
-                    err.message, "principal is not permitted in MultiUser mode",
+                    err.message, "principal is not permitted",
                     "meta {bad}"
                 );
             }
@@ -1355,7 +1349,7 @@ mod tests {
             let err = check(bad).unwrap_err();
             assert_eq!(err.status, StatusCode::FORBIDDEN, "unlisted {bad}");
             assert_eq!(
-                err.message, "principal is not permitted in MultiUser mode",
+                err.message, "principal is not permitted",
                 "unlisted {bad}"
             );
             seed_member(&be, bad, "owner", "active");
@@ -1365,7 +1359,7 @@ mod tests {
                 let err = check(bad).unwrap_err();
                 assert_eq!(err.status, StatusCode::FORBIDDEN, "seeded {bad}");
                 assert_eq!(
-                    err.message, "principal is not permitted in MultiUser mode",
+                    err.message, "principal is not permitted",
                     "seeded {bad}"
                 );
             }
@@ -1379,10 +1373,9 @@ mod tests {
         let store =
             ScopedTokenStore::in_memory("inst_test", uid, ScopedTokenConfig::default()).unwrap();
         let be = NodeOverlayBackend::new();
-        let ctx = |server_multi_user: bool| TokenStoreCtx {
+        let ctx = |_server_multi_user: bool| TokenStoreCtx {
             backend: &be,
             live_store_uid: uid,
-            server_multi_user,
         };
         let is_consumed = |did: &str| {
             let g = lock_or_recover(&store.inner.state);
@@ -1408,7 +1401,7 @@ mod tests {
         let minted = store
             .mint_directive_token(
                 ctx(false),
-                &human_identity("human:owner", AuthScope::Owner),
+                &human_identity("human:founder", AuthScope::Owner),
                 "agent:team",
                 None,
                 None,
@@ -1435,7 +1428,7 @@ mod tests {
             assert_eq!(err.status, StatusCode::FORBIDDEN, "mu rec_init={raw_init:?}");
             if expect_mu_msg {
                 assert_eq!(
-                    err.message, "principal is not permitted in MultiUser mode",
+                    err.message, "principal is not permitted",
                     "mu rec_init={raw_init:?}"
                 );
             }
@@ -1472,7 +1465,8 @@ mod tests {
         assert_eq!(err.status, StatusCode::FORBIDDEN);
         assert!(!is_consumed(did));
 
-        for fault_id in ["store:meta", "human:owner", "agent:team"] {
+        impromptu_store::seed_store_owner(&be.inner, "human:owner").unwrap();
+        for fault_id in ["human:owner", "agent:team"] {
             be.clear_nodes();
             be.set_node(fault_id, Err("secret-backend-err".into()));
             let err = store
@@ -1517,6 +1511,7 @@ mod tests {
         let bdid = bob_dir.directive_id.as_str();
         let btok = bob_dir.directive_token.as_str();
 
+        be.inner.commit(&[], &[CommitOp::TableDelete { table: "store_members".into(), pk: SqlVal::Text("human:owner".into()), actor: "store".into(), silent: false }]).unwrap();
         set_rec(bdid, "human:founder", "agent:owner--bot");
         let owner_ctrl_err = store
             .verify_and_consume_directive_token(ctx(false), "agent:owner--bot", btok)
@@ -1524,7 +1519,7 @@ mod tests {
         assert_eq!(owner_ctrl_err.status, StatusCode::FORBIDDEN);
         assert_eq!(
             owner_ctrl_err.message,
-            "principal is not permitted in MultiUser mode"
+            "principal is not permitted"
         );
         assert!(!is_consumed(bdid));
 
@@ -1598,10 +1593,9 @@ mod tests {
         let store =
             ScopedTokenStore::in_memory("inst_test", uid, ScopedTokenConfig::default()).unwrap();
         let be = NodeOverlayBackend::new();
-        let ctx = |server_multi_user: bool| TokenStoreCtx {
+        let ctx = |_server_multi_user: bool| TokenStoreCtx {
             backend: &be,
             live_store_uid: uid,
-            server_multi_user,
         };
         let assert_empty = || {
             let g = lock_or_recover(&store.inner.state);
@@ -1630,12 +1624,12 @@ mod tests {
                     .mint_directive_token(ctx(server_mu), &id, "agent:team", None, None)
                     .unwrap_err();
                 assert_eq!(derr.status, StatusCode::FORBIDDEN, "{label} dir {bad}");
-                assert_eq!(derr.message, "principal is not permitted in MultiUser mode");
+                assert_eq!(derr.message, "principal is not permitted");
                 let cerr = store
                     .mint_child_agent_token(ctx(server_mu), &id, "agent:owner--bot", None, None)
                     .unwrap_err();
                 assert_eq!(cerr.status, StatusCode::FORBIDDEN, "{label} child {bad}");
-                assert_eq!(cerr.message, "principal is not permitted in MultiUser mode");
+                assert_eq!(cerr.message, "principal is not permitted");
                 assert_empty();
             }
         }
@@ -1724,12 +1718,12 @@ mod tests {
                 .mint_directive_token(ctx(false), &id, "agent:team", None, None)
                 .unwrap_err();
             assert_eq!(derr.status, StatusCode::FORBIDDEN, "populated dir {bad}");
-            assert_eq!(derr.message, "principal is not permitted in MultiUser mode");
+            assert_eq!(derr.message, "principal is not permitted");
             let cerr = store
                 .mint_child_agent_token(ctx(false), &id, "agent:owner--bot", None, None)
                 .unwrap_err();
             assert_eq!(cerr.status, StatusCode::FORBIDDEN, "populated child {bad}");
-            assert_eq!(cerr.message, "principal is not permitted in MultiUser mode");
+            assert_eq!(cerr.message, "principal is not permitted");
         }
         let ctrl_err = store
             .mint_directive_token(
@@ -1741,7 +1735,7 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(ctrl_err.status, StatusCode::FORBIDDEN);
-        assert_eq!(ctrl_err.message, "principal is not permitted in MultiUser mode");
+        assert_eq!(ctrl_err.message, "principal is not permitted");
         assert_empty();
         seed_member(&be, "human:owner", "owner", "active");
         let owner_id = human_identity("human:owner", AuthScope::Owner);
@@ -1845,9 +1839,7 @@ mod tests {
         for (label, id) in pre_read_denied.drain(..) {
             for server_mu in [false, true] {
                 be.reset_reads();
-                let err = require_active_owner_or_admin(
-                    &be,
-                    server_mu,
+                let err = require_active_owner_or_admin(&be,
                     &id,
                     "role denied",
                     Some("scope denied"),
@@ -1859,23 +1851,18 @@ mod tests {
         }
         be.clear_nodes();
 
-        // SingleUser (`!has_members && !effective_mu`): `human:owner` (including SSO) passes,
+        // S = 0 (`!has_members`): unrostered `human:owner` (including SSO) fails closed,
         // and non-owner scope preserves `scope_denied_reason` fallback.
         for sso in [false, true] {
             let id = mk_human("human:owner", AuthScope::Owner, Some(DeviceScope::Owner), None, sso);
-            assert_eq!(
-                require_active_owner_or_admin(&be, false, &id, "role denied", None).unwrap(),
-                ("owner".to_string(), false),
-                "SingleUser sso={sso}"
-            );
+            let err = require_active_owner_or_admin(&be, &id, "role denied", None).unwrap_err();
+            assert_eq!(err.status, StatusCode::FORBIDDEN, "S=0 sso={sso}");
         }
         let su_peer = mk_human("human:alice", AuthScope::Peer, None, None, false);
         let e_none =
-            require_active_owner_or_admin(&be, false, &su_peer, "role denied", None).unwrap_err();
+            require_active_owner_or_admin(&be, &su_peer, "role denied", None).unwrap_err();
         assert_eq!((e_none.status, e_none.message.as_str()), (StatusCode::FORBIDDEN, "permission denied"));
-        let e_some = require_active_owner_or_admin(
-            &be,
-            false,
+        let e_some = require_active_owner_or_admin(&be,
             &su_peer,
             "role denied",
             Some("custom scope denied"),
@@ -1892,25 +1879,13 @@ mod tests {
         for bad in ["human:owner", "human:OWNER", "human"] {
             let id = human_identity(bad, AuthScope::Owner);
             let err =
-                require_active_owner_or_admin(&be, true, &id, "role denied", None).unwrap_err();
+                require_active_owner_or_admin(&be, &id, "role denied", None).unwrap_err();
             assert_eq!(err.status, StatusCode::FORBIDDEN, "server_mu {bad}");
-            assert_eq!(err.message, "principal is not permitted in MultiUser mode");
+            assert_eq!(err.message, "principal is not permitted");
         }
         be.set_node("store:meta", Err("secret-meta-fault".into()));
-        let fault_err = require_active_owner_or_admin(
-            &be,
-            false,
-            &human_identity("human:founder", AuthScope::Owner),
-            "role denied",
-            None,
-        )
-        .unwrap_err();
-        assert_eq!(fault_err.status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(fault_err.message, "internal server error");
         assert_eq!(
-            require_active_owner_or_admin(
-                &be,
-                true,
+            require_active_owner_or_admin(&be,
                 &human_identity("human:founder", AuthScope::Owner),
                 "role denied",
                 None,
@@ -1922,7 +1897,7 @@ mod tests {
         // Unseeded `MultiUser` rejects external SSO (both Owner and Peer scope) with
         // `NOT_ACTIVE_MEMBER_REASON` before checking `scope.is_owner()`, while keeping
         // non-SSO `human:founder` Owner bootstrap and non-SSO Peer `scope_denied_reason`.
-        for (label, server_mu, meta_mu) in [("server_mu", true, false), ("meta_mu", false, true)] {
+        for (label, _server_mu, meta_mu) in [("server_mu", true, false), ("meta_mu", false, true)] {
             be.clear_nodes();
             if meta_mu {
                 be.set_node(
@@ -1937,9 +1912,7 @@ mod tests {
             }
             for scope in [AuthScope::Owner, AuthScope::Peer] {
                 let sso_id = mk_human("human:founder", scope, Some(DeviceScope::Full), None, true);
-                let err = require_active_owner_or_admin(
-                    &be,
-                    server_mu,
+                let err = require_active_owner_or_admin(&be,
                     &sso_id,
                     "role denied",
                     Some("custom scope denied"),
@@ -1950,14 +1923,12 @@ mod tests {
             }
             let founder = mk_human("human:founder", AuthScope::Owner, None, None, false);
             assert_eq!(
-                require_active_owner_or_admin(&be, server_mu, &founder, "role denied", None)
+                require_active_owner_or_admin(&be, &founder, "role denied", None)
                     .unwrap(),
                 ("owner".to_string(), false),
                 "{label} founder"
             );
-            let peer_err = require_active_owner_or_admin(
-                &be,
-                server_mu,
+            let peer_err = require_active_owner_or_admin(&be,
                 &su_peer,
                 "role denied",
                 Some("custom scope denied"),
@@ -1980,21 +1951,21 @@ mod tests {
                 let owner_ok = mk_human("human:alice", AuthScope::Owner, ds, mode, true);
                 assert!(!owner_ok.has_peer_or_ro_ceiling());
                 assert_eq!(
-                    require_active_owner_or_admin(&be, true, &owner_ok, "role denied", None)
+                    require_active_owner_or_admin(&be, &owner_ok, "role denied", None)
                         .unwrap(),
                     ("owner".to_string(), true),
                     "owner ok ds={ds:?} mode={mode:?}"
                 );
                 let owner_peer = mk_human("human:alice", AuthScope::Peer, ds, mode, false);
                 let err =
-                    require_active_owner_or_admin(&be, true, &owner_peer, "role denied", None)
+                    require_active_owner_or_admin(&be, &owner_peer, "role denied", None)
                         .unwrap_err();
                 assert_eq!(err.status, StatusCode::FORBIDDEN, "owner peer ds={ds:?} mode={mode:?}");
                 assert_eq!(err.message, "owner-scoped credential required");
 
                 let adm_ok = mk_human("human:adm", AuthScope::Peer, ds, mode, true);
                 assert_eq!(
-                    require_active_owner_or_admin(&be, true, &adm_ok, "role denied", None).unwrap(),
+                    require_active_owner_or_admin(&be, &adm_ok, "role denied", None).unwrap(),
                     ("admin".to_string(), true),
                     "admin ok ds={ds:?} mode={mode:?}"
                 );
@@ -2010,10 +1981,9 @@ mod tests {
         let store =
             ScopedTokenStore::in_memory("inst_test", uid, ScopedTokenConfig::default()).unwrap();
         let be = NodeOverlayBackend::new();
-        let ctx = |server_multi_user: bool| TokenStoreCtx {
+        let ctx = |_server_multi_user: bool| TokenStoreCtx {
             backend: &be,
             live_store_uid: uid,
-            server_multi_user,
         };
 
         // `mint_directive_token` rejects `has_peer_or_ro_ceiling()` even with `AuthScope::Owner`.
@@ -2083,18 +2053,18 @@ mod tests {
                 .is_ok());
         }
 
-        // SingleUser external SSO stays allowed, and populated `Peer` / `Ro` child minting stays intact.
+        // ADR 0001: empty-roster (S = 0) external SSO fails closed; populated `Peer` / `Ro` child minting stays intact.
         be.clear_nodes();
         let mut su_sso = human_identity("human:owner", AuthScope::Owner);
         su_sso.is_external_sso = true;
         assert!(store
             .mint_directive_token(ctx(false), &su_sso, "agent:team", None, None)
-            .is_ok());
+            .is_err());
         let mut su_sso_alice = human_identity("human:alice", AuthScope::Peer);
         su_sso_alice.is_external_sso = true;
         assert!(store
             .mint_child_agent_token(ctx(false), &su_sso_alice, "agent:alice--w1", None, None)
-            .is_ok());
+            .is_err());
 
         seed_member(&be, "human:alice", "owner", "active");
         let mut peer_parent = human_identity("human:alice", AuthScope::Peer);
@@ -2136,7 +2106,7 @@ mod tests {
         let config = StoreHttpConfig::default();
         AppState {
             store,
-            server_auth: StoreServerAuth::default().with_multi_user(true),
+            server_auth: StoreServerAuth::default(),
             auth_backend: Arc::new(crate::auth::DigestTokenAuthBackend::new("inst_unscoped")),
             device_auth: None,
             scoped_tokens,
@@ -2345,10 +2315,9 @@ mod tests {
             let (st, cred) = (st.clone(), AuthCredential::Bearer(tok.to_string().into()));
             async move { st.authenticate(&cred).await }
         };
-        let ctx = |mu: bool| TokenStoreCtx {
+        let ctx = |_mu: bool| TokenStoreCtx {
             backend: be.as_ref(),
             live_store_uid: &uid,
-            server_multi_user: mu,
         };
 
         // HumanAccess (incl. mixed-case stored role) and ChildAgentAccess device_scope mapping.

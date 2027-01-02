@@ -226,6 +226,9 @@ fn open_cases(tag: &str, strict_author_resolve: bool) -> Vec<BackendCase> {
 
     let tmp = TempDir::new().expect("tempdir");
     let db_path = tmp.path().join("diff.db");
+    if strict_author_resolve {
+        impromptu_store::seed_store_owner_path(&db_path, "human:owner_alice").expect("seed sqlite owner");
+    }
     let rpc = RpcStoreBackend::connect_stdio(
         &store_bin_path(),
         &[],
@@ -320,6 +323,8 @@ fn store_members_spec() -> TableSpec {
             ColSpec::new("principal", ColType::Text),
             ColSpec::new("role", ColType::Text),
             ColSpec::new("status", ColType::Text),
+            ColSpec::new("joined_at_ms", ColType::Int),
+            ColSpec::new("updated_at_ms", ColType::Int),
         ],
         indexes: Vec::new(),
         versioned: true,
@@ -335,6 +340,8 @@ fn member_put(actor: &str, principal: &str, role: &str, status: &str) -> CommitO
             ("principal".into(), SqlVal::Text(principal.into())),
             ("role".into(), SqlVal::Text(role.into())),
             ("status".into(), SqlVal::Text(status.into())),
+            ("joined_at_ms".into(), SqlVal::Int(1)),
+            ("updated_at_ms".into(), SqlVal::Int(1)),
         ]),
         silent: false,
     }
@@ -723,15 +730,17 @@ fn diff_policy_strict_author_or_admin_multi_user_parity() {
             .backend()
             .ensure_table_spec(&store_members_spec())
             .expect(name);
+        let seed_caller = if case.inproc_pw { Caller::store() } else { owner.clone() };
+        let sa = seed_caller.principal.as_str();
         store
             .commit_as(
-                &owner,
+                &seed_caller,
                 &[],
                 &[
-                    member_put(&owner.principal, "human:owner_alice", "owner", "active"),
-                    member_put(&owner.principal, "human:carol", "admin", "active"),
-                    member_put(&owner.principal, "human:bob", "member", "active"),
-                    member_put(&owner.principal, "human:dave", "member", "active"),
+                    member_put(sa, "human:owner_alice", "owner", "active"),
+                    member_put(sa, "human:carol", "admin", "active"),
+                    member_put(sa, "human:bob", "member", "active"),
+                    member_put(sa, "human:dave", "member", "active"),
                 ],
             )
             .expect(name);
@@ -779,7 +788,7 @@ fn diff_policy_empty_roster_request_fallback_rejects_owner_tag() {
     use impromptu_store::hooks::store_read_state_fn;
     use impromptu_store::CommitValidator;
 
-    let make_store = |multi_user: bool| {
+    let make_store = |_multi_user: bool| {
         let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
         backend.ensure_table_spec(&store_members_spec()).unwrap();
         let pw = ProtectedWrites::default().with_rules(ProtectedWritesRules {
@@ -797,9 +806,6 @@ fn diff_policy_empty_roster_request_fallback_rejects_owner_tag() {
                 DiffPolicy::default().with_require_author_or_reviewer_resolve(true),
             ))
             .unwrap();
-        if multi_user {
-            store.set_multi_user(true).unwrap();
-        }
         store
             .commit_as(
                 &Caller::store(),
@@ -859,7 +865,6 @@ fn diff_policy_empty_roster_request_fallback_rejects_owner_tag() {
             let vctx = CommitValidateContext {
                 caller: Caller::new(who),
                 auth: CommitCallerAuth {
-                    multi_user,
                     privilege: CommitPrivilege::None,
                     provenance: auth_prov,
                     initiating_principal: None,
@@ -932,7 +937,7 @@ fn diff_policy_empty_roster_request_fallback_rejects_owner_tag() {
             }
         }
 
-        // SingleUser human:owner stays unchanged (resolves via ctx.auth.privilege).
+        // ADR 0001: unrostered human:owner fails closed at S = 0.
         if !multi_user {
             for (tag, prov, cap) in [
                 ("req-none", req, None),
@@ -942,14 +947,15 @@ fn diff_policy_empty_roster_request_fallback_rejects_owner_tag() {
             ] {
                 let cid = format!("dc-su-owner-{tag}");
                 seed_comment(&store, &cid);
-                store
+                let err = store
                     .commit_with_meta(
                         &Caller::human_owner(),
                         &[],
                         &resolve_ops(&cid, "human:owner"),
                         CommitMeta { provenance: prov, caller_privilege: cap, ..Default::default() },
                     )
-                    .unwrap_or_else(|e| panic!("su human:owner {tag}: {e:?}"));
+                    .expect_err("unrostered human:owner must fail closed at S = 0");
+                assert!(matches!(err, CommitError::PermissionDenied(_)), "S=0 human:owner {tag}: {err:?}");
             }
         }
     }

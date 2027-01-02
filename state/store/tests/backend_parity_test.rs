@@ -179,7 +179,7 @@ async fn event_handle_matching_covers_human_agent_role_node_and_wildcard() {
             CommitOp::PutNode {
                 id: Some("custom-parity".into()),
                 tags: vec!["task".into()],
-                owner: "human".into(),
+                owner: "human:owner".into(),
                 body: json!({"v": 1}),
             },
         );
@@ -586,6 +586,7 @@ fn assert_protected_write_gate_parity(store: &Store) {
     // Cannot overwrite existing tool:* node as agent even with kind=None.
     assert!(store.node_put(&agent, node_req(Some("tool:bash"), json!({"x": 1}), None)).is_err());
 
+    impromptu_store::seed_store_owner(store.backend().as_ref(), "human:owner").unwrap();
     store.node_add_tags(&human, "tool:bash", vec!["risk:one-way".into()], None).unwrap();
     // Agent cannot add or remove tags on protected `tool:*` nodes or remove `store`-provenance tags.
     assert!(store.node_add_tags(&agent, "tool:bash", vec!["benign".into()], None).is_err());

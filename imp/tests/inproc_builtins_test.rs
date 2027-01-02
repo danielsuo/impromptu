@@ -282,6 +282,10 @@ grant_manifest = true
     }
     assert!(sock.exists(), "`imp store --listen` did not bind {}", sock.display());
 
+    {
+        let st = impromptu::supervise::open_sqlite_store_at(&db, false).await.unwrap();
+        st.seed_owner("human:alice").unwrap();
+    }
     let cfg_c = cfg_path.clone();
     let sock_c = sock.clone();
     let db_c = db.clone();
@@ -292,7 +296,7 @@ grant_manifest = true
             .open(&StoreTarget::Sqlite(db_c))
             .expect("connect to `imp store --listen`");
 
-        let bootstrap = Caller::new("human:owner");
+        let bootstrap = Caller::new("human:alice");
         store
             .node_put(
                 &bootstrap,
@@ -1386,6 +1390,7 @@ async fn strict_schema_covers_hooked_swarm_inproc_store_migration_archive_and_al
     // 4. Standalone `feedback_record` transitions through Triaged -> Resolved -> Archived under
     //    strict mode, and legacy feedback nodes carrying sibling kind tags update cleanly.
     let strict_store = in_memory_store();
+    strict_store.seed_owner("human:owner").unwrap();
     // Seed a legacy feedback row carrying colliding sibling tags before enabling strict mode.
     strict_store
         .node_put(
@@ -2716,6 +2721,7 @@ fn s2a_production_store_wires_inbox_response_validator_and_accepts_all_producers
     use std::sync::Arc;
 
     let store = in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     impromptu::configure_host_swarm_store(&store);
     configure_builtin_store_schemas(&store, None).unwrap();
     // Idempotent second registration must succeed.
@@ -3130,7 +3136,7 @@ fn s2a_production_store_wires_inbox_response_validator_and_accepts_all_producers
     let su_cfg = tmp.path().join("single_user.toml");
     std::fs::write(
         &su_cfg,
-        "[plugins.rbac]\nenabled = true\n\n[plugins.rbac.tenancy]\nmode = \"single_user\"\nowner = \"human:alice\"\n",
+        "[plugins.rbac]\nenabled = true\n\n[plugins.rbac.roster]\nowners = [\"human:alice\"]\n",
     )
     .unwrap();
     let su_store = in_memory_store();
@@ -3151,7 +3157,7 @@ fn s2a_production_store_wires_inbox_response_validator_and_accepts_all_producers
     else {
         panic!("expected su_dec_id");
     };
-    let su_tenancy = impromptu_services::TenancyMode::single_user("human:alice");
+    let su_tenancy = impromptu_services::StoreRoster::solo("human:alice");
     let su_deny = apply_decision_mutation(
         &su_store,
         &owner,
@@ -3187,10 +3193,11 @@ fn s2a_production_store_wires_inbox_response_validator_and_accepts_all_producers
     let mu_cfg = tmp.path().join("multi_user.toml");
     std::fs::write(
         &mu_cfg,
-        "[plugins.rbac]\nenabled = true\n\n[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = [\"human:alice\"]\n\n[plugins.rbac.tenancy.members]\n\"human:admin\" = \"admin\"\n",
+        "[plugins.rbac]\nenabled = true\n\n[plugins.rbac.roster]\nowners = [\"human:alice\"]\n\n[plugins.rbac.roster.members]\n\"human:admin\" = \"admin\"\n",
     )
     .unwrap();
     let mu_store = in_memory_store();
+    mu_store.seed_owner("human:alice").unwrap();
     configure_builtin_store_schemas(&mu_store, Some(&mu_cfg)).unwrap();
     let mu_hb = mk_binding("health:arch", "h-mu", SourceItemKind::Custom("health_finding".into()));
     commit_binding_cas(&mu_store, &fw, &mu_hb, None, None).unwrap();

@@ -27,14 +27,14 @@ use impromptu_core::pkg::runtime::{is_loopback_host, strip_brackets};
 use impromptu_core::lock_or_recover;
 use impromptu_core::state::{
     canonical_caller_principal, epoch_now_ms, inspect_sovereign_roster, is_agent_principal,
-    is_human_principal, is_store_principal, validate_multi_user_principal, ColSpec, ColType,
+    is_human_principal, is_store_principal, validate_caller_principal, ColSpec, ColType,
     SqlVal, StoreBackend, StoreRead, StoreReadResult, TableSpec, DEFAULT_HUMAN_PRINCIPAL,
     OMITTED_ACTOR, STORE_PRINCIPAL,
 };
 use impromptu_store::backend::store_members_is_populated;
 pub(crate) use impromptu_store::pipeline::compose_read_authorizers;
 use impromptu_store::policy::{
-    is_multi_user_meta_node, owned_agent_namespace_owner, STORE_META_NODE_ID,
+    owned_agent_namespace_owner,
 };
 use impromptu_store::{
     generate_store_secret, verify_store_auth_token, ClockFn, ReadAuthorizer, Store,
@@ -300,6 +300,10 @@ pub struct AuthenticatedIdentity {
     pub(crate) device_scope: Option<DeviceScope>,
     /// True when identity was minted by an external SSO transport (OIDC, trusted proxy, Tailscale).
     pub(crate) is_external_sso: bool,
+    /// True for ephemeral colocated `allow_unauthenticated` grants that must
+    /// fail closed live (`401`) whenever the Store is no longer solo (`S = 1`)
+    /// owned by this exact principal.
+    pub(crate) solo_only: bool,
     /// Provenance tag set exclusively by [`crate::device_auth::DeviceAuthStore`]
     /// so primary `AuthBackend` grants carrying `device_id` cannot collide.
     pub(crate) from_device_auth: bool,
@@ -334,6 +338,7 @@ impl AuthenticatedIdentity {
             read_authorizer: None,
             device_scope: None,
             is_external_sso: false,
+            solo_only: false,
             from_device_auth: false,
             from_chain_secondary: false,
             pinned_store_uid: None,
@@ -594,6 +599,7 @@ pub struct TokenGrant {
     pub read_authorizer: Option<Arc<dyn ReadAuthorizer>>,
     pub(crate) device_scope: Option<DeviceScope>,
     pub(crate) is_external_sso: bool,
+    pub(crate) solo_only: bool,
 }
 
 impl TokenGrant {
@@ -608,7 +614,15 @@ impl TokenGrant {
             read_authorizer: None,
             device_scope: None,
             is_external_sso: false,
+            solo_only: false,
         }
+    }
+
+    /// Restricts this grant to remain valid only while the Store has a single
+    /// active non-revoked owner matching `self.principal` (live `S: 1 -> 2` shutoff).
+    pub fn solo_only(mut self) -> Self {
+        self.solo_only = true;
+        self
     }
 
     pub fn session_cookie(principal: Principal, scope: AuthScope) -> Self {
@@ -869,6 +883,7 @@ impl AuthBackend for DigestTokenAuthBackend {
             read_authorizer: entry.grant.read_authorizer.clone(),
             device_scope: entry.grant.device_scope,
             is_external_sso: entry.grant.is_external_sso,
+            solo_only: entry.grant.solo_only,
             from_device_auth: false,
             from_chain_secondary: false,
             pinned_store_uid: None,
@@ -1965,12 +1980,11 @@ pub(crate) fn check_ambient_csrf(
 
 /// Maps an external login / handle / email (`"alice@example.com"`, `"alice"`,
 /// or `"human:alice"`) into a validated `Principal::Human("human:<id>")`,
-/// enforcing `allowed_domains` when non-empty and multi-user principal rules
-/// when `multi_user` is true.
+/// enforcing `allowed_domains` when non-empty and rejecting the reserved
+/// default `human:owner` principal.
 pub(crate) fn map_external_login_to_human_principal(
     raw: &str,
     allowed_domains: &[String],
-    multi_user: bool,
 ) -> Result<Principal, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
@@ -2018,9 +2032,7 @@ pub(crate) fn map_external_login_to_human_principal(
         return Err(format!("invalid human login handle '{normalized}'"));
     }
     let candidate = format!("human:{normalized}");
-    if multi_user {
-        validate_multi_user_principal("external login", &candidate).map_err(|e| e.to_string())?;
-    }
+    validate_non_default_principal("external login", &candidate).map_err(|e| e.to_string())?;
     Principal::parse(&candidate).map_err(|_| format!("invalid human principal '{candidate}'"))
 }
 
@@ -2051,11 +2063,22 @@ fn store_members_table_spec() -> TableSpec {
     }
 }
 
-// Phase 1b deletion: delegates to the single case-insensitive 5-encoding check
-// in `core::state::is_multi_user_meta_node`.
-pub(crate) fn is_multi_user_store_meta(backend: &dyn StoreBackend) -> Result<bool, ApiError> {
-    Ok(read_live_node(backend, STORE_META_NODE_ID)?
-        .is_some_and(|n| is_multi_user_meta_node(&n)))
+pub(crate) const PRINCIPAL_NOT_PERMITTED_REASON: &str = "principal is not permitted";
+
+/// Validates a canonical principal via [`validate_caller_principal`] and also
+/// rejects [`DEFAULT_HUMAN_PRINCIPAL`] (case-insensitively) for external logins,
+/// new member/pin inputs, and unrostered callers.
+pub(crate) fn validate_non_default_principal(
+    field: &str,
+    raw: &str,
+) -> Result<String, impromptu_store::CommitError> {
+    let canon = validate_caller_principal(field, raw)?;
+    if canon.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+        return Err(impromptu_store::CommitError::PermissionDenied(format!(
+            "permission denied: default principal '{DEFAULT_HUMAN_PRINCIPAL}' is not permitted for {field}"
+        )));
+    }
+    Ok(canon)
 }
 
 /// Returns `true` when `headers` carries any forwarding or reverse-proxy header.
@@ -2072,7 +2095,7 @@ pub(crate) fn has_any_forwarded_header(headers: &HeaderMap) -> bool {
 }
 
 /// Request-edge context evaluated before binding a solo (`S = 1`) loopback
-/// `auto_bearer` session (ADR 0001 §4.1).
+/// `auto_bearer` session (ADR 0001).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoopbackAutoBearerRequest<'a> {
     /// Immediate TCP peer IP (`None` fails closed).
@@ -2101,7 +2124,7 @@ impl LoopbackAutoBearerRequest<'_> {
 }
 
 /// Resolves the sole `Active` `Owner` principal eligible for a direct,
-/// unforwarded loopback `auto_bearer` session (ADR 0001 §4.1).
+/// unforwarded loopback `auto_bearer` session (ADR 0001).
 ///
 /// Returns `Ok(None)` (with zero Store reads when edge guards fail) for
 /// non-loopback peers or hosts, forwarded or Funnel requests, `allow_remote`,
@@ -2113,11 +2136,6 @@ pub fn resolve_loopback_auto_bearer_owner(
     req: LoopbackAutoBearerRequest<'_>,
 ) -> Result<Option<Principal>, String> {
     if !req.edge_allows() {
-        return Ok(None);
-    }
-    // Fail closed on unmigrated in-memory/read-only Stores carrying a legacy
-    // shared `store:meta` marker during Phase 1a.
-    if is_multi_user_store_meta(backend).map_err(|e| e.message)? {
         return Ok(None);
     }
     let summary = inspect_sovereign_roster(backend)?;
@@ -2139,9 +2157,9 @@ pub fn resolve_loopback_auto_bearer_owner(
     Ok(Some(principal))
 }
 
-/// Validates `raw` under [`validate_multi_user_principal`], except allowing
+/// Validates `raw` under [`validate_non_default_principal`], except allowing
 /// exact [`DEFAULT_HUMAN_PRINCIPAL`] iff `has_members` is `true` and an explicit
-/// `store_members` row exists for it (ADR 0001 §4.1). Returns `403` on rejected
+/// `store_members` row exists for it (ADR 0001). Returns `403` on rejected
 /// principals (including unrostered `human:owner` and `human:OWNER`) and `500`
 /// on Store lookup errors.
 pub(crate) fn require_principal_or_rostered_default(
@@ -2158,8 +2176,8 @@ pub(crate) fn require_principal_or_rostered_default(
     {
         return Ok(DEFAULT_HUMAN_PRINCIPAL.to_string());
     }
-    validate_multi_user_principal(field, raw)
-        .map_err(|_| ApiError::forbidden_reason("principal is not permitted in MultiUser mode"))
+    validate_non_default_principal(field, raw)
+        .map_err(|_| ApiError::forbidden_reason(PRINCIPAL_NOT_PERMITTED_REASON))
 }
 
 /// Same as [`require_principal_or_rostered_default`], mapping principal
@@ -2177,7 +2195,7 @@ pub(crate) fn validate_principal_or_rostered_default_bad_request(
     {
         return Ok(DEFAULT_HUMAN_PRINCIPAL.to_string());
     }
-    validate_multi_user_principal(field, raw).map_err(ApiError::bad_request)
+    validate_non_default_principal(field, raw).map_err(ApiError::bad_request)
 }
 
 /// Checks canonical revocation tags on `principal` (and its `human:<owner>`
@@ -2258,45 +2276,28 @@ fn role_to_auth_scope_ceiling(role: &str, is_human: bool) -> Result<AuthScope, A
 
 pub(crate) const NOT_ACTIVE_MEMBER_REASON: &str = "principal is not an active store member";
 
-/// Evaluates `MultiUser` principal constraints, principal-node revocation, and
-/// `store_members` role clamping for `identity`. Rejects unlisted external SSO
-/// callers with `403` on both empty and populated `MultiUser` rosters. Mutates
-/// `identity.scope` to `min(identity.scope, device_ceiling, role_ceiling)`
-/// (clamped to `ReadOnly` for `TokenAccessMode::Ro`) and folds
-/// `mu:<role>:<status>:<scope>` (or `mu:unseeded:<scope>` when `store_members`
-/// is empty, `mu:team-agent:<scope>` for unprefixed team agents) into
-/// `identity.viewer_acl_tag` so weak ETags invalidate on tenancy and membership
-/// changes.
-///
-/// Returns `Ok(effective_multi_user)`.
+/// Evaluates canonical principal constraints, principal-node revocation, and
+/// `store_members` role clamping for `identity` uniformly for all `N` (ADR 0001).
+/// Rejects unlisted external SSO callers with `403` on both empty and populated
+/// rosters. Mutates `identity.scope` to
+/// `min(identity.scope, device_ceiling, role_ceiling)` (clamped to `ReadOnly`
+/// for `TokenAccessMode::Ro`) and folds `mu:<role>:<status>:<scope>` (or
+/// `mu:unseeded:<scope>` when `store_members` is empty, `mu:team-agent:<scope>`
+/// for unprefixed team agents) into `identity.viewer_acl_tag` so weak ETags
+/// invalidate on membership changes.
 pub(crate) fn evaluate_store_member_access(
     backend: &dyn StoreBackend,
-    server_multi_user: bool,
     identity: &mut AuthenticatedIdentity,
-) -> Result<bool, ApiError> {
+) -> Result<(), ApiError> {
     let has_members = store_members_is_populated(backend).map_err(|_| ApiError::internal())?;
-    let meta_mu = is_multi_user_store_meta(backend)?;
-    let effective_mu = server_multi_user || has_members || meta_mu;
 
     // Enforce device_scope / token_mode clamping and principal-node revocation
-    // uniformly for all N (ADR 0001 §8 Phase 1).
+    // uniformly for all N (ADR 0001 Phase 1).
     let mut base_ceiling = identity.device_scope.map_or(identity.scope, |ds| {
         min_auth_scope(identity.scope, ds.into_auth_scope(&identity.principal))
     });
     if identity.token_mode == Some(TokenAccessMode::Ro) {
         base_ceiling = AuthScope::ReadOnly;
-    }
-
-    if !effective_mu {
-        if let Some(reason) = principal_node_revoked_reason(backend, &identity.principal)? {
-            return Err(ApiError::forbidden_reason(reason));
-        }
-        identity.scope = if identity.principal.is_human() {
-            base_ceiling
-        } else {
-            min_auth_scope(base_ceiling, AuthScope::Peer)
-        };
-        return Ok(false);
     }
 
     let p_str = identity.principal.as_str();
@@ -2307,14 +2308,18 @@ pub(crate) fn evaluate_store_member_access(
         None
     };
     if rostered_default_row.is_none()
-        && validate_multi_user_principal("session principal", p_str).is_err()
+        && validate_non_default_principal("session principal", p_str).is_err()
     {
-        return Err(ApiError::forbidden_reason(
-            "principal is not permitted in MultiUser mode",
-        ));
+        return Err(ApiError::forbidden_reason(PRINCIPAL_NOT_PERMITTED_REASON));
     }
     if let Some(reason) = principal_node_revoked_reason(backend, &identity.principal)? {
         return Err(ApiError::forbidden_reason(reason));
+    }
+    if identity.solo_only {
+        let summary = inspect_sovereign_roster(backend).map_err(|_| ApiError::internal())?;
+        if summary.sole_active_owner() != Some(p_str) {
+            return Err(ApiError::unauthorized("authentication required"));
+        }
     }
 
     if !has_members {
@@ -2328,7 +2333,7 @@ pub(crate) fn evaluate_store_member_access(
         };
         identity.scope = clamped;
         append_viewer_acl_tag(identity, format!("mu:unseeded:{clamped:?}"));
-        return Ok(true);
+        return Ok(());
     }
 
     let (lookup_human, is_human) = match &identity.principal {
@@ -2343,7 +2348,7 @@ pub(crate) fn evaluate_store_member_access(
                 let clamped = min_auth_scope(base_ceiling, AuthScope::Peer);
                 identity.scope = clamped;
                 append_viewer_acl_tag(identity, format!("mu:team-agent:{clamped:?}"));
-                return Ok(true);
+                return Ok(());
             }
         },
     };
@@ -2360,7 +2365,7 @@ pub(crate) fn evaluate_store_member_access(
         let clamped = min_auth_scope(base_ceiling, AuthScope::ReadOnly);
         identity.scope = clamped;
         append_viewer_acl_tag(identity, format!("mu:guest:unlisted:{clamped:?}"));
-        return Ok(true);
+        return Ok(());
     };
     if status != "active" {
         return Err(ApiError::forbidden_reason(
@@ -2372,14 +2377,13 @@ pub(crate) fn evaluate_store_member_access(
     let clamped = min_auth_scope(base_ceiling, role_ceiling);
     identity.scope = clamped;
     append_viewer_acl_tag(identity, format!("mu:{role}:{status}:{clamped:?}"));
-    Ok(true)
+    Ok(())
 }
 
 /// Checks whether a previously authenticated `identity` is still active and has
 /// not been revoked or downgraded in `store_members` (used by live SSE streams).
 pub(crate) fn is_store_member_active_for_identity(
     backend: &dyn StoreBackend,
-    server_multi_user: bool,
     identity: &AuthenticatedIdentity,
 ) -> Result<bool, AuthError> {
     if identity.from_ambient_auth && !identity.is_external_sso {
@@ -2391,7 +2395,7 @@ pub(crate) fn is_store_member_active_for_identity(
         }
     }
     let mut probe = identity.clone();
-    match evaluate_store_member_access(backend, server_multi_user, &mut probe) {
+    match evaluate_store_member_access(backend, &mut probe) {
         Ok(_) => Ok(min_auth_scope(probe.scope, identity.scope) == identity.scope),
         Err(e) if e.status == StatusCode::FORBIDDEN || e.status == StatusCode::UNAUTHORIZED => {
             Ok(false)
@@ -2405,7 +2409,6 @@ pub(crate) fn is_store_member_active_for_identity(
 /// closed (`false`) on inactive status or any backend/join error.
 pub(crate) async fn is_store_member_active_async(
     backend: &Arc<dyn StoreBackend>,
-    server_multi_user: bool,
     identity: &AuthenticatedIdentity,
     check_node_rev: bool,
 ) -> bool {
@@ -2417,7 +2420,7 @@ pub(crate) async fn is_store_member_active_async(
         {
             return Ok(false);
         }
-        is_store_member_active_for_identity(backend.as_ref(), server_multi_user, &id_check)
+        is_store_member_active_for_identity(backend.as_ref(), &id_check)
             .map_err(|_| ApiError::internal())
     })
     .await;
@@ -2427,7 +2430,6 @@ pub(crate) async fn is_store_member_active_async(
 fn authenticate_proxy_header(
     headers: &HeaderMap,
     proxy_cfg: &ProxyAuthConfig,
-    multi_user: bool,
 ) -> Result<AuthenticatedIdentity, ApiError> {
     let hdr_name = proxy_cfg.header.trim();
     if hdr_name.is_empty() {
@@ -2444,7 +2446,7 @@ fn authenticate_proxy_header(
         .to_str()
         .map_err(|_| ApiError::unauthorized("malformed proxy identity header"))?;
     let principal =
-        map_external_login_to_human_principal(raw, &proxy_cfg.allowed_domains, multi_user)
+        map_external_login_to_human_principal(raw, &proxy_cfg.allowed_domains)
             .map_err(|_| ApiError::forbidden_reason("invalid proxy identity principal"))?;
     let mut identity = AuthenticatedIdentity::new(
         principal.clone(),
@@ -2630,11 +2632,7 @@ async fn auth_middleware_inner(
     } else if trusted_proxy && !is_funnel && state.config.auth.proxy.enabled {
         let proxy_hdr = state.config.auth.proxy.header.trim();
         is_ambient = !proxy_hdr.is_empty() && req.headers().contains_key(proxy_hdr);
-        let id = match authenticate_proxy_header(
-            req.headers(),
-            &state.config.auth.proxy,
-            state.server_auth.is_multi_user(),
-        ) {
+        let id = match authenticate_proxy_header(req.headers(), &state.config.auth.proxy) {
             Ok(id) => id,
             Err(e) => return (e.into_response(), is_ambient),
         };
@@ -2768,7 +2766,6 @@ async fn auth_middleware_inner(
 
     let store_clone = state.store.clone();
     let scope_secret = Arc::clone(&state.scope_token_secret);
-    let server_mu = state.server_auth.is_multi_user();
     let mut id_for_mu = identity.clone();
     let mut bound_for_mu = scoped_store;
     let pending_scope_hdr = if bound_for_mu.is_none() {
@@ -2777,7 +2774,7 @@ async fn auth_middleware_inner(
         None
     };
     let headers_for_uid = req.headers().clone();
-    let effective_mu = match run_blocking(move || {
+    match run_blocking(move || {
         if let Some(hdr_tok) = pending_scope_hdr {
             let bound = store_clone
                 .clone()
@@ -2812,11 +2809,7 @@ async fn auth_middleware_inner(
                 return Err(ApiError::forbidden_reason("store_uid mismatch"));
             }
         }
-        let mu = evaluate_store_member_access(
-            store_clone.backend().as_ref(),
-            server_mu,
-            &mut id_for_mu,
-        )?;
+        evaluate_store_member_access(store_clone.backend().as_ref(), &mut id_for_mu)?;
         if let Some(ref bound) = bound_for_mu {
             let tok = bound.scope_token().ok_or_else(ApiError::internal)?;
             id_for_mu.scope = min_auth_scope(id_for_mu.scope, scope_token_auth_ceiling(tok));
@@ -2826,17 +2819,16 @@ async fn auth_middleware_inner(
                 return Err(ApiError::forbidden_reason(reason));
             }
         }
-        Ok((mu, id_for_mu, bound_for_mu))
+        Ok((id_for_mu, bound_for_mu))
     })
     .await
     {
-        Ok((mu, updated, bound)) => {
+        Ok((updated, bound)) => {
             identity = updated;
             scoped_store = bound;
-            mu
         }
         Err(e) => return (e.into_response(), is_ambient),
-    };
+    }
 
     let is_scope_bound = scoped_store.is_some();
     if is_scope_bound && !is_scope_bound_route_allowed(req.method(), req.uri().path()) {
@@ -2858,23 +2850,21 @@ async fn auth_middleware_inner(
         }
     }
 
-    let mut server_auth = state.server_auth.clone().with_multi_user(effective_mu);
+    let mut server_auth = state.server_auth.clone();
     if let Some(id_authz) = identity.read_authorizer.clone() {
         let combined = compose_read_authorizers(server_auth.read_authorizer().cloned(), id_authz);
         server_auth = server_auth.with_read_authorizer(combined);
     }
-    let session_res =
-        if effective_mu && identity.principal.as_str() == DEFAULT_HUMAN_PRINCIPAL {
-            StoreSessionAuth::for_rostered_principal(server_auth, identity.principal.as_str())
-        } else {
-            StoreSessionAuth::for_principal(server_auth, identity.principal.as_str())
-        };
-    let session = match session_res {
+    let session = match StoreSessionAuth::for_principal(server_auth, identity.principal.as_str()) {
         Ok(s) => s,
         Err(_) => return (ApiError::forbidden().into_response(), is_ambient),
     };
 
-    let invite_cookie_ctx = if from_loopback_auto_bearer
+    // Mint and validate loopback owner web cookies before running `POST /api/v1/invites`
+    // so a cookie failure never leaves an orphaned committed invite row behind; revoke
+    // the pre-minted device if the invite handler itself returns a non-success status.
+    let preminted_invite_cookies = if from_loopback_auto_bearer
+        && claimed_ts_cookies.is_none()
         && !is_scope_bound
         && *req.method() == Method::POST
         && (req.uri().path() == "/api/v1/invites"
@@ -2882,15 +2872,53 @@ async fn auth_middleware_inner(
                 && req.uri().path().strip_prefix(&state.config.base_path)
                     == Some("/api/v1/invites")))
     {
-        let peer_ip = req
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|ci| ci.0.ip());
-        let secure = should_set_device_cookie_secure(req.headers(), false, peer_ip);
-        state
-            .device_auth
-            .clone()
-            .map(|dev| (dev, identity.principal.as_str().to_string(), secure))
+        if let Some(dev_store) = state.device_auth.clone() {
+            let peer_ip = req
+                .extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ci| ci.0.ip());
+            let secure = should_set_device_cookie_secure(req.headers(), false, peer_ip);
+            let owner_principal = identity.principal.as_str().to_string();
+            let dev_for_mint = dev_store.clone();
+            let bundle = match run_blocking(move || {
+                dev_for_mint
+                    .issue_loopback_web_cookies(&owner_principal, DeviceScope::Full)
+                    .map_err(|_| ApiError::internal())
+            })
+            .await
+            {
+                Ok(bundle) => bundle,
+                Err(e) => return (e.into_response(), is_ambient),
+            };
+            let dev_cookie = device_cookie_header(
+                &bundle.device_token,
+                bundle.device_expires_in,
+                secure,
+                false,
+                &state.config.base_path,
+            );
+            let sess_cookie = session_cookie_header(
+                &bundle.session_token,
+                bundle.session_expires_in,
+                secure,
+                false,
+                &state.config.base_path,
+            );
+            let (Ok(dev_hv), Ok(sess_hv)) =
+                (HeaderValue::from_str(&dev_cookie), HeaderValue::from_str(&sess_cookie))
+            else {
+                let device_id = bundle.device_id;
+                let _ = run_blocking(move || {
+                    let _ = dev_store.revoke_device(&device_id);
+                    Ok(())
+                })
+                .await;
+                return (ApiError::internal().into_response(), is_ambient);
+            };
+            Some((dev_store, bundle.device_id, dev_hv, sess_hv))
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -2909,48 +2937,25 @@ async fn auth_middleware_inner(
             HeaderValue::from_static("no-referrer"),
         );
         append_strict_web_cookies(resp.headers_mut(), &bundle, &state.config.base_path);
-    } else if let Some((dev_store, owner_principal, secure)) =
-        invite_cookie_ctx.filter(|_| resp.status().is_success())
-    {
-        let bundle = match run_blocking(move || {
-            dev_store
-                .issue_loopback_web_cookies(&owner_principal, DeviceScope::Full)
-                .map_err(|_| ApiError::internal())
-        })
-        .await
-        {
-            Ok(bundle) => bundle,
-            Err(e) => return (e.into_response(), is_ambient),
-        };
-        let dev_cookie = device_cookie_header(
-            &bundle.device_token,
-            bundle.device_expires_in,
-            secure,
-            false,
-            &state.config.base_path,
-        );
-        let sess_cookie = session_cookie_header(
-            &bundle.session_token,
-            bundle.session_expires_in,
-            secure,
-            false,
-            &state.config.base_path,
-        );
-        let (Ok(dev_hv), Ok(sess_hv)) =
-            (HeaderValue::from_str(&dev_cookie), HeaderValue::from_str(&sess_cookie))
-        else {
-            return (ApiError::internal().into_response(), is_ambient);
-        };
-        resp.headers_mut().insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store"),
-        );
-        resp.headers_mut().insert(
-            header::REFERRER_POLICY,
-            HeaderValue::from_static("no-referrer"),
-        );
-        resp.headers_mut().append(header::SET_COOKIE, dev_hv);
-        resp.headers_mut().append(header::SET_COOKIE, sess_hv);
+    } else if let Some((dev_store, device_id, dev_hv, sess_hv)) = preminted_invite_cookies {
+        if resp.status().is_success() {
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            );
+            resp.headers_mut().insert(
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            );
+            resp.headers_mut().append(header::SET_COOKIE, dev_hv);
+            resp.headers_mut().append(header::SET_COOKIE, sess_hv);
+        } else {
+            let _ = run_blocking(move || {
+                let _ = dev_store.revoke_device(&device_id);
+                Ok(())
+            })
+            .await;
+        }
     }
     (resp, is_ambient)
 }
@@ -3093,6 +3098,7 @@ pub(crate) async fn cors_middleware(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use impromptu_core::state::STORE_META_NODE_ID;
     use impromptu_core::state::{
         CommitError, CommitOp, CommitResult, Handle, Node, Precondition, StoreSubscription,
         TableSchema,
@@ -3105,7 +3111,6 @@ mod tests {
     enum NodeOverride {
         Err(&'static str),
         Unexpected,
-        Live(Vec<&'static str>),
         Tombstone(Vec<&'static str>),
     }
 
@@ -3133,11 +3138,6 @@ mod tests {
                         return match ov {
                             NodeOverride::Err(msg) => Err(msg.to_string()),
                             NodeOverride::Unexpected => Ok(StoreReadResult::Nodes(Vec::new())),
-                            NodeOverride::Live(tags) => Ok(StoreReadResult::Node(Some(Node {
-                                id: id.clone(), owner: id.clone(), body: json!({}),
-                                tags: tags.into_iter().map(str::to_string).collect(),
-                                version: 1, updated_at: 1, deleted: false,
-                            }))),
                             NodeOverride::Tombstone(tags) => Ok(StoreReadResult::Node(Some(Node {
                                 id: id.clone(), owner: id.clone(), body: json!({}),
                                 tags: tags.into_iter().map(str::to_string).collect(),
@@ -3192,7 +3192,7 @@ mod tests {
             ("agent:alice--w1", A::Peer, None, ro, A::ReadOnly),
         ] {
             let mut id = mk_id(p, scope, ds, mode);
-            assert!(evaluate_store_member_access(&empty, true, &mut id).unwrap());
+            evaluate_store_member_access(&empty, &mut id).unwrap();
             assert_eq!(id.scope, want, "empty {p} {scope:?} {ds:?} {mode:?}");
         }
         let pop = AuthFaultBackend::new();
@@ -3209,7 +3209,7 @@ mod tests {
             ("human:eve", A::Owner, Some(D::Full), ro, A::ReadOnly),
         ] {
             let mut id = mk_id(p, scope, ds, mode);
-            assert!(evaluate_store_member_access(&pop, false, &mut id).unwrap());
+            evaluate_store_member_access(&pop, &mut id).unwrap();
             assert_eq!(id.scope, want, "populated {p} {scope:?} {ds:?} {mode:?}");
         }
     }
@@ -3219,7 +3219,7 @@ mod tests {
         let fb = AuthFaultBackend::new();
         seed_owner(&fb.inner, "human:alice");
         let internal = Err(AuthError::Internal("internal server error".into()));
-        let active = |p, s| is_store_member_active_for_identity(&fb, true, &mk_id(p, s, None, None));
+        let active = |p, s| is_store_member_active_for_identity(&fb, &mk_id(p, s, None, None));
         for (p, scope, target) in [
             ("human:alice", AuthScope::Owner, "human:alice"),
             ("agent:team", AuthScope::Peer, "agent:team"),
@@ -3699,7 +3699,7 @@ mod tests {
         let pop = MemoryBackend::new();
         seed_owner(&pop, "human:carol");
         let mut pop_unlisted = mk_sso_id("human:alice", A::Owner, Some(D::Full), None);
-        let pop_err = evaluate_store_member_access(&pop, true, &mut pop_unlisted).unwrap_err();
+        let pop_err = evaluate_store_member_access(&pop, &mut pop_unlisted).unwrap_err();
         assert_eq!(pop_err.status, StatusCode::FORBIDDEN);
         assert_eq!(pop_err.code, ErrorCode::PermissionDenied);
         assert_eq!(pop_err.message, "principal is not an active store member");
@@ -3726,7 +3726,7 @@ mod tests {
                     ("agent:alice--w1", A::Peer, Some(D::Full), None),
                 ] {
                     let mut id = mk_sso_id(p, scope, ds, mode);
-                    let err = evaluate_store_member_access(&backend, server_mu, &mut id)
+                    let err = evaluate_store_member_access(&backend, &mut id)
                         .expect_err(&format!("{ctx} {p} {scope:?} {ds:?} {mode:?}"));
                     assert_eq!(
                         (err.status, err.code, err.message.as_str()),
@@ -3735,7 +3735,7 @@ mod tests {
                     );
                     assert_eq!(id.viewer_acl_tag, None, "{ctx} {p}");
                     assert_eq!(
-                        is_store_member_active_for_identity(&backend, server_mu, &id),
+                        is_store_member_active_for_identity(&backend, &id),
                         Ok(false),
                         "{ctx} {p} active"
                     );
@@ -3744,22 +3744,22 @@ mod tests {
                 // Legacy human:owner and revoked principal nodes still fail closed first.
                 let mut owner_sso = mk_sso_id("human:owner", A::Owner, Some(D::Full), None);
                 let owner_err =
-                    evaluate_store_member_access(&backend, server_mu, &mut owner_sso).unwrap_err();
+                    evaluate_store_member_access(&backend, &mut owner_sso).unwrap_err();
                 assert_eq!(
                     (owner_err.status, owner_err.code, owner_err.message.as_str()),
                     (
                         StatusCode::FORBIDDEN,
                         ErrorCode::PermissionDenied,
-                        "principal is not permitted in MultiUser mode",
+                        "principal is not permitted",
                     ),
                     "{ctx} human:owner"
                 );
                 let mut owner_local = mk_id("human:owner", A::Owner, None, None);
                 assert_eq!(
-                    evaluate_store_member_access(&backend, server_mu, &mut owner_local)
+                    evaluate_store_member_access(&backend, &mut owner_local)
                         .unwrap_err()
                         .message,
-                    "principal is not permitted in MultiUser mode",
+                    "principal is not permitted",
                     "{ctx} local human:owner"
                 );
 
@@ -3776,7 +3776,7 @@ mod tests {
                     .unwrap();
                 let mut rev_sso = mk_sso_id("human:revoked", A::Owner, Some(D::Full), None);
                 let rev_err =
-                    evaluate_store_member_access(&backend, server_mu, &mut rev_sso).unwrap_err();
+                    evaluate_store_member_access(&backend, &mut rev_sso).unwrap_err();
                 assert_eq!(
                     (rev_err.status, rev_err.code, rev_err.message.as_str()),
                     (
@@ -3797,22 +3797,22 @@ mod tests {
             }
             seed_owner(&backend, "human:alice");
             let mut active_id = mk_sso_id("human:alice", A::Owner, Some(D::Full), None);
-            assert!(evaluate_store_member_access(&backend, server_mu, &mut active_id).unwrap());
+            evaluate_store_member_access(&backend, &mut active_id).unwrap();
             assert_eq!(active_id.scope, A::Owner);
             assert_eq!(
-                is_store_member_active_for_identity(&backend, server_mu, &active_id),
+                is_store_member_active_for_identity(&backend, &active_id),
                 Ok(true)
             );
 
             delete_member(&backend, "human:alice");
             assert_eq!(store_members_is_populated(&backend), Ok(false));
             assert_eq!(
-                is_store_member_active_for_identity(&backend, server_mu, &active_id),
+                is_store_member_active_for_identity(&backend, &active_id),
                 Ok(false),
                 "sole-member delete server_mu={server_mu} meta_mu={meta_mu}"
             );
             let mut fresh = mk_sso_id("human:alice", A::Owner, Some(D::Full), None);
-            let err = evaluate_store_member_access(&backend, server_mu, &mut fresh).unwrap_err();
+            let err = evaluate_store_member_access(&backend, &mut fresh).unwrap_err();
             assert_eq!(
                 (err.status, err.code, err.message.as_str()),
                 (pop_err.status, pop_err.code, pop_err.message.as_str())
@@ -3826,14 +3826,11 @@ mod tests {
                 backend.ensure_table_spec(&store_members_table_spec()).unwrap();
             }
             let mut su_sso = mk_sso_id("human:alice", A::Owner, Some(D::Full), None);
-            assert!(!evaluate_store_member_access(&backend, false, &mut su_sso).unwrap());
-            assert_eq!(su_sso.scope, A::Owner);
-            assert_eq!(su_sso.viewer_acl_tag, None);
-            assert_eq!(is_store_member_active_for_identity(&backend, false, &su_sso), Ok(true));
-
+            // ADR 0001 Phase 1b: S = 0 rejects unlisted external SSO unconditionally.
+            assert_eq!(is_store_member_active_for_identity(&backend, &su_sso), Ok(false));
             set_multi_user_meta(&backend);
-            assert_eq!(is_store_member_active_for_identity(&backend, false, &su_sso), Ok(false));
-            let err = evaluate_store_member_access(&backend, false, &mut su_sso).unwrap_err();
+            assert_eq!(is_store_member_active_for_identity(&backend, &su_sso), Ok(false));
+            let err = evaluate_store_member_access(&backend, &mut su_sso).unwrap_err();
             assert_eq!(
                 (err.status, err.code, err.message.as_str()),
                 (pop_err.status, pop_err.code, pop_err.message.as_str())
@@ -3926,14 +3923,11 @@ mod tests {
 
                         let mut su_id = mk_id(p, scope, ds, mode);
                         su_id.viewer_acl_tag = prev.map(str::to_string);
-                        assert!(!evaluate_store_member_access(&su, false, &mut su_id).unwrap());
-                        assert_eq!(su_id.viewer_acl_tag.as_deref(), prev, "{ctx} su {p}");
+                        evaluate_store_member_access(&su, &mut su_id).unwrap();
 
                         let mut empty_id = mk_id(p, scope, ds, mode);
                         empty_id.viewer_acl_tag = prev.map(str::to_string);
-                        assert!(
-                            evaluate_store_member_access(&empty, server_mu, &mut empty_id).unwrap()
-                        );
+                        evaluate_store_member_access(&empty, &mut empty_id).unwrap();
                         assert_eq!(empty_id.scope, want_empty_scope, "{ctx} empty {p}");
                         assert_eq!(
                             empty_id.viewer_acl_tag.as_deref(),
@@ -3943,7 +3937,7 @@ mod tests {
 
                         let mut pop_id = mk_id(p, scope, ds, mode);
                         pop_id.viewer_acl_tag = prev.map(str::to_string);
-                        assert!(evaluate_store_member_access(&pop, server_mu, &mut pop_id).unwrap());
+                        evaluate_store_member_access(&pop, &mut pop_id).unwrap();
                         assert_eq!(
                             pop_id.viewer_acl_tag.as_deref(),
                             Some(expected(want_pop_tag).as_str()),
@@ -3955,7 +3949,8 @@ mod tests {
                             compute_viewer_tag(&empty_id),
                             compute_viewer_tag(&pop_id),
                         ]);
-                        assert_eq!(digests.len(), 3, "{ctx} distinct digests {p} prev={prev:?}");
+                        assert_eq!(compute_viewer_tag(&su_id), compute_viewer_tag(&empty_id));
+                        assert_eq!(digests.len(), 2, "{ctx} distinct digests {p} prev={prev:?}");
                     }
                 }
             }
@@ -3984,7 +3979,7 @@ mod tests {
             ] {
                 let ctx = format!("server_mu={server_mu} {scope:?} {ds:?} {mode:?}");
                 let mut sso = mk_sso_id("agent:team", scope, ds, mode);
-                let err = evaluate_store_member_access(&pop, server_mu, &mut sso)
+                let err = evaluate_store_member_access(&pop, &mut sso)
                     .expect_err(&format!("{ctx} sso"));
                 assert_eq!(
                     (err.status, err.code, err.message.as_str()),
@@ -3997,20 +3992,17 @@ mod tests {
                 );
                 assert_eq!(sso.viewer_acl_tag, None, "{ctx} sso tag");
                 assert_eq!(
-                    is_store_member_active_for_identity(&pop, server_mu, &sso),
+                    is_store_member_active_for_identity(&pop, &sso),
                     Ok(false),
                     "{ctx} sso active"
                 );
 
                 let mut non_sso = mk_id("agent:team", scope, ds, mode);
-                assert!(
-                    evaluate_store_member_access(&pop, server_mu, &mut non_sso).unwrap(),
-                    "{ctx} non-sso"
-                );
+                evaluate_store_member_access(&pop, &mut non_sso).unwrap();
                 assert_eq!(non_sso.scope, want_scope, "{ctx} non-sso scope");
                 assert_eq!(non_sso.viewer_acl_tag.as_deref(), Some(want_tag), "{ctx} non-sso tag");
                 assert_eq!(
-                    is_store_member_active_for_identity(&pop, server_mu, &non_sso),
+                    is_store_member_active_for_identity(&pop, &non_sso),
                     Ok(true),
                     "{ctx} non-sso active"
                 );
@@ -4041,7 +4033,7 @@ mod tests {
             allowed_domains: vec!["example.com".into()],
             default_scope: DeviceScope::Owner,
         };
-        let mut proxy_id = authenticate_proxy_header(&headers, &proxy_cfg, true).unwrap();
+        let mut proxy_id = authenticate_proxy_header(&headers, &proxy_cfg).unwrap();
         assert!(proxy_id.from_ambient_auth);
         assert!(proxy_id.is_external_sso);
         assert!(!proxy_id.from_scope_token_only);
@@ -4215,13 +4207,13 @@ mod tests {
             )
             .unwrap();
         // Revocation runs uniformly for all N regardless of `check_node_rev` or `multi_user`.
-        assert!(!is_store_member_active_async(&fb_dyn, false, &peer, false).await);
-        assert!(!is_store_member_active_async(&fb_dyn, false, &peer, true).await);
-        assert!(!is_store_member_active_async(&fb_dyn, true, &peer, false).await);
+        assert!(!is_store_member_active_async(&fb_dyn, &peer, false).await);
+        assert!(!is_store_member_active_async(&fb_dyn, &peer, true).await);
+        assert!(!is_store_member_active_async(&fb_dyn, &peer, false).await);
         fb.set(Some(("human:peer", NodeOverride::Err("boom"))));
-        assert!(!is_store_member_active_async(&fb_dyn, false, &peer, false).await);
-        assert!(!is_store_member_active_async(&fb_dyn, false, &peer, true).await);
-        assert!(!is_store_member_active_async(&fb_dyn, true, &peer, false).await);
+        assert!(!is_store_member_active_async(&fb_dyn, &peer, false).await);
+        assert!(!is_store_member_active_async(&fb_dyn, &peer, true).await);
+        assert!(!is_store_member_active_async(&fb_dyn, &peer, false).await);
     }
 
     #[tokio::test]
@@ -4248,7 +4240,7 @@ mod tests {
         );
         let state = AppState {
             store: store.clone(),
-            server_auth: StoreServerAuth::default().with_multi_user(true),
+            server_auth: StoreServerAuth::default(),
             auth_backend: stub.clone(),
             device_auth: None,
             scoped_tokens: ScopedTokenStore::in_memory("inst_ae", &uid, ScopedTokenConfig::default())
@@ -4284,7 +4276,7 @@ mod tests {
             allowed_domains: vec!["example.com".into()],
             default_scope: DeviceScope::Owner,
         };
-        let mut id = authenticate_proxy_header(&headers, &proxy_cfg, true).unwrap();
+        let mut id = authenticate_proxy_header(&headers, &proxy_cfg).unwrap();
         let session =
             StoreSessionAuth::for_principal(state.server_auth.clone(), "human:alice").unwrap();
 
@@ -4385,9 +4377,13 @@ mod tests {
                 );
                 id.device_scope = ds;
                 id.token_mode = mode;
-                let eff_mu = evaluate_store_member_access(&be, false, &mut id).unwrap();
-                assert_eq!(eff_mu, seed_n1);
-                assert_eq!(id.scope, want, "seed_n1={seed_n1} ds={ds:?} mode={mode:?}");
+                if seed_n1 {
+                    evaluate_store_member_access(&be, &mut id).unwrap();
+                    assert_eq!(id.scope, want, "seed_n1={seed_n1} ds={ds:?} mode={mode:?}");
+                } else {
+                    let err = evaluate_store_member_access(&be, &mut id).unwrap_err();
+                    assert_eq!(err.status, StatusCode::FORBIDDEN, "unrostered human:owner at S=0");
+                }
             }
             be.commit(
                 &[],
@@ -4404,14 +4400,15 @@ mod tests {
                 AuthScope::Owner,
                 AuthTransport::Bearer,
             );
-            let err = evaluate_store_member_access(&be, false, &mut revoked).unwrap_err();
+            let err = evaluate_store_member_access(&be, &mut revoked).unwrap_err();
             assert_eq!(err.status, StatusCode::FORBIDDEN, "seed_n1={seed_n1}");
         }
 
-        // 2. Case-insensitive / trimmed `mode:multi-user` tag detection (auth.rs:2055 fix).
-        let fb = AuthFaultBackend::new();
-        fb.set(Some((STORE_META_NODE_ID, NodeOverride::Live(vec![" Mode:Multi-User "]))));
-        assert!(is_multi_user_store_meta(&fb).unwrap());
+        // 2. Case-insensitive / trimmed legacy `mode:multi-user` tag detection for migration.
+        assert!(impromptu_core::state::has_legacy_shared_store_meta(
+            &serde_json::json!({}),
+            &[" Mode:Multi-User ".to_string()],
+        ));
 
         // 3. resolve_loopback_auto_bearer_owner edge and roster guards.
         let be = MemoryBackend::new();
@@ -4461,5 +4458,78 @@ mod tests {
         }
         upsert_member(&be, "human:bob", "member", "active");
         assert_eq!(resolve_loopback_auto_bearer_owner(&be, good_req).unwrap(), None); // S = 2
+    }
+
+    #[test]
+    fn s0_empty_roster_fails_closed_and_solo_only_revokes_on_s1_to_s2() {
+        for create_empty_table in [false, true] {
+            let be = MemoryBackend::new();
+            if create_empty_table {
+                be.ensure_table_spec(&impromptu_core::state::canonical_store_members_table_spec())
+                    .unwrap();
+            }
+
+            // Unrostered human:owner is denied 403 at S = 0 (no ambient fallback).
+            let mut def_owner = AuthenticatedIdentity::new(
+                Principal::parse(DEFAULT_HUMAN_PRINCIPAL).unwrap(),
+                AuthScope::Owner,
+                AuthTransport::Bearer,
+            );
+            let err = evaluate_store_member_access(&be, &mut def_owner).unwrap_err();
+            assert_eq!(err.status, StatusCode::FORBIDDEN, "empty={create_empty_table}");
+            assert_eq!(err.message, PRINCIPAL_NOT_PERMITTED_REASON);
+
+            // External SSO human is denied 403 at S = 0.
+            let mut sso = AuthenticatedIdentity::new(
+                Principal::parse("human:alice").unwrap(),
+                AuthScope::Owner,
+                AuthTransport::Bearer,
+            );
+            sso.is_external_sso = true;
+            let err = evaluate_store_member_access(&be, &mut sso).unwrap_err();
+            assert_eq!(err.status, StatusCode::FORBIDDEN, "empty={create_empty_table}");
+            assert_eq!(err.message, NOT_ACTIVE_MEMBER_REASON);
+
+            // solo_only ephemeral grant is denied 401 at S = 0.
+            let mut solo_alice = AuthenticatedIdentity::new(
+                Principal::parse("human:alice").unwrap(),
+                AuthScope::Owner,
+                AuthTransport::Bearer,
+            );
+            solo_alice.solo_only = true;
+            let err = evaluate_store_member_access(&be, &mut solo_alice).unwrap_err();
+            assert_eq!(err.status, StatusCode::UNAUTHORIZED, "empty={create_empty_table}");
+
+            // Agent token at S = 0 is clamped to <= Peer.
+            let mut agent = AuthenticatedIdentity::new(
+                Principal::parse("agent:lead").unwrap(),
+                AuthScope::Owner,
+                AuthTransport::Bearer,
+            );
+            evaluate_store_member_access(&be, &mut agent).unwrap();
+            assert_eq!(agent.scope, AuthScope::Peer, "empty={create_empty_table}");
+        }
+
+        // Live S = 1 -> 2 revocation for solo_only grants (allow_unauthenticated auto-bearer).
+        let be = MemoryBackend::new();
+        impromptu_store::seed_store_owner(&be, DEFAULT_HUMAN_PRINCIPAL).unwrap();
+        let mut solo_s1 = AuthenticatedIdentity::new(
+            Principal::parse(DEFAULT_HUMAN_PRINCIPAL).unwrap(),
+            AuthScope::Owner,
+            AuthTransport::Bearer,
+        );
+        solo_s1.solo_only = true;
+        evaluate_store_member_access(&be, &mut solo_s1).unwrap();
+        assert_eq!(solo_s1.scope, AuthScope::Owner);
+
+        impromptu_store::seed_store_owner(&be, "human:bob").unwrap();
+        let mut solo_s2 = AuthenticatedIdentity::new(
+            Principal::parse(DEFAULT_HUMAN_PRINCIPAL).unwrap(),
+            AuthScope::Owner,
+            AuthTransport::Bearer,
+        );
+        solo_s2.solo_only = true;
+        let err = evaluate_store_member_access(&be, &mut solo_s2).unwrap_err();
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
     }
 }

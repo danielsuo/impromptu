@@ -255,6 +255,7 @@ async fn computer_read_refresh_a11y_and_peer_isolation_lifecycle() {
     let exec = make_executor(&store, runtime);
     let stop = CancellationToken::new();
 
+    store.seed_owner(ALICE).unwrap();
     // 1. Human owner lists all sessions and pending computer approvals.
     commit_cmd(
         &store,
@@ -1377,6 +1378,7 @@ async fn computer_provenance_delta_pinning_and_pagination_fail_closed() {
             &CommitMeta::default(),
         )
         .unwrap();
+    h.store.seed_owner(ALICE).unwrap();
     let ctx_ok = h.direct_ctx(cid_ok, list_op, DoorClass::Read);
     list_handler
         .execute(&ctx_ok, json!({}))
@@ -2335,6 +2337,7 @@ async fn computer_revocation_pre_claim_actor_and_secret_redaction() {
         .await;
     }
     h.overlay.clear_events(cid_attach);
+    h.store.seed_owner(ALICE).unwrap();
     h.reg
         .resolve(act_op)
         .unwrap()
@@ -2666,7 +2669,10 @@ async fn computer_approval_decide_e2e_host_verifier_and_strict_inbox_schema() {
     for mode in ["single_user", "multi_user_members", "multi_user_meta_only"] {
         let store = setup_strict_inbox_store();
         let is_multi_user = match mode {
-            "single_user" => false,
+            "single_user" => {
+                store.seed_owner(ALICE).unwrap();
+                false
+            }
             "multi_user_members" => {
                 enable_multi_user_owner(&store, ALICE);
                 true
@@ -2730,11 +2736,7 @@ async fn computer_approval_decide_e2e_host_verifier_and_strict_inbox_schema() {
             .expect_err("initial call issues challenge");
         let detail = parse_challenge_detail(&challenge_err);
         let approval_id = format!("inbox:cu-e2e-{mode}");
-        let role_handle = if is_multi_user {
-            "role:owner"
-        } else {
-            "role:human"
-        };
+        let role_handle = "role:owner";
         seed_canonical_decision_request(&store, &approval_id, WORKER_A, role_handle, &detail);
 
         let cmd_id = format!("cmd:cu-e2e-{mode}");
@@ -2789,15 +2791,9 @@ async fn computer_approval_decide_e2e_host_verifier_and_strict_inbox_schema() {
             .iter()
             .find(|ev| ev.kind == "decision.resolved")
             .expect("decision.resolved event");
+        assert_eq!(resolved_ev.payload["provenance"], "directive", "{mode}");
         if is_multi_user {
-            assert_eq!(resolved_ev.payload["provenance"], "directive", "{mode}");
             assert_eq!(resolved_ev.payload["initiating_principal"], ALICE, "{mode}");
-        } else {
-            assert!(
-                resolved_ev.payload.get("provenance").is_none(),
-                "{mode}: unexpected provenance on SingleUser: {:?}",
-                resolved_ev.payload
-            );
         }
 
         host_verifier
@@ -3074,6 +3070,7 @@ async fn computer_approval_decide_attention_status_expiry_and_handles_parity() {
     let now = h.store.now_ms();
     let exp = now + 120_000;
 
+    h.store.seed_owner(ALICE).unwrap();
     // 1a. Valid attention_reason preservation and defaulting.
     let valid_attention: [(&str, Option<Value>, &[&str], &str); 6] = [
         ("absent-tag-dec", None, &["inbox", "status:pending", "attention:decision"], "decision"),

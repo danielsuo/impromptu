@@ -992,13 +992,14 @@ fn system_time_ms(t: SystemTime) -> i64 {
         .unwrap_or(0)
 }
 
-fn ui_lane_state_node_id(principal: &str) -> String {
-    format_state_node_id(principal, STATE_UI_LANE_KEY)
-        .unwrap_or_else(|_| format!("state:{principal}:{STATE_UI_LANE_KEY}"))
+fn ui_lane_state_node_id() -> String {
+    let owner = impromptu_core::state::STORE_PRINCIPAL;
+    format_state_node_id(owner, STATE_UI_LANE_KEY)
+        .unwrap_or_else(|_| format!("state:{owner}:{STATE_UI_LANE_KEY}"))
 }
 
 pub(crate) fn load_ui_lane_state(train: &PromoteTrain) -> Result<(UiLaneState, u64), String> {
-    let id = ui_lane_state_node_id(&train.caller_ref().principal);
+    let id = ui_lane_state_node_id();
     match train.store_ref().node_get(&id)? {
         Some(node) if !node.deleted => {
             let parsed: UiLaneState = serde_json::from_value(node.body)
@@ -1009,12 +1010,12 @@ pub(crate) fn load_ui_lane_state(train: &PromoteTrain) -> Result<(UiLaneState, u
     }
 }
 
-fn save_ui_lane_state(
+pub(crate) fn save_ui_lane_state(
     train: &PromoteTrain,
     state: &UiLaneState,
     expected_version: u64,
 ) -> Result<u64, String> {
-    let id = ui_lane_state_node_id(&train.caller_ref().principal);
+    let id = ui_lane_state_node_id();
     let tags = normalize_tags(["state", "flywheel"])?;
     let body = serde_json::to_value(state).map_err(|e| e.to_string())?;
     let pre = [Precondition::NodeVersion { id: id.clone(), expected: expected_version }];

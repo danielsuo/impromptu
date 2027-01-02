@@ -1092,13 +1092,6 @@ impl InviteStore {
             return Err(ApiError::from_commit_error(err));
         }
         state.invalidate_and_bump_acl();
-        match state.store.set_multi_user(true) {
-            Ok(true) => {
-                state.invalidate_and_bump_acl();
-            }
-            Ok(false) => {}
-            Err(err) => return Err(ApiError::from_commit_error(err)),
-        }
 
         let mode = requested_mode.unwrap_or(TokenAccessMode::Rw);
         let pair: ScopedTokenPairOutput = state.scoped_tokens.issue_member_tokens(
@@ -1151,7 +1144,6 @@ fn require_invite_admin_role(
     };
     let (role, _) = require_active_owner_or_admin(
         state.store.backend().as_ref(),
-        state.server_auth.is_multi_user(),
         &auth.identity,
         "invite management requires active Owner or Admin role",
         Some("invite management requires Owner or Admin scope"),

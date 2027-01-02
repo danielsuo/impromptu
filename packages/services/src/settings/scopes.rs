@@ -21,7 +21,7 @@ use crate::rbac::{
     load_store_members_checked, member_is_suspended_or_revoked, members::is_store_owner_caller,
     resolve_store_trusted_context, try_list_channel_acls, upsert_channel_acl, ChannelAcl,
     InstructionProvenance, PrincipalRole, Rbac, RbacConfig, StoreMember, StoreMemberStatus,
-    TenancyMode, TrustedContext,
+    StoreRoster, TrustedContext,
 };
 use crate::shortcuts::{
     is_valid_command_id, parse_canonical_chord, parse_shortcut_override, validate_owned_command_id,
@@ -31,9 +31,9 @@ use crate::wait_race::truncate_utf8_bytes;
 use impromptu_core::plugin::is_valid_plugin_ident;
 use impromptu_core::redact::{redact_secrets, REDACTED, REDACTED_PEM};
 use impromptu_core::state::{
-    apply_json_merge_patch, canonical_human_principal, cas_conflict, format_state_node_id,
-    is_human_principal, is_multi_user_meta_body, node_visibility_markers, normalize_tag,
-    redact_uri_passwords_in_text, validate_id, validate_multi_user_principal, Caller, CommitError,
+    apply_json_merge_patch, cas_conflict, format_state_node_id,
+    is_human_principal, node_visibility_markers, normalize_tag,
+    redact_uri_passwords_in_text, validate_caller_principal, validate_id, Caller, CommitError,
     CommitOp, Precondition, StoreBackend, StoreBackendExt, DEFAULT_HUMAN_PRINCIPAL, MAX_TAG_LEN,
     OMITTED_ACTOR, PERMISSION_DENIED_PREFIX, STORE_META_NODE_ID,
 };
@@ -620,8 +620,6 @@ pub struct StoreSettingsView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub multi_user: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -1119,9 +1117,6 @@ fn extract_instance_ui_defaults(
 
 fn store_view_layer_value(view: &StoreSettingsView) -> Result<Value, ScopedSettingsError> {
     let mut obj = Map::new();
-    if let Some(mu) = view.multi_user {
-        obj.insert("multi_user".into(), Value::Bool(mu));
-    }
     for (k, v) in [
         ("display_name", view.display_name.as_ref()),
         ("description", view.description.as_ref()),
@@ -1150,8 +1145,8 @@ fn store_view_layer_value(view: &StoreSettingsView) -> Result<Value, ScopedSetti
 /// Authorizes a direct human caller for `instance`-scope settings (`config.toml` / raw settings)
 /// against `config_path` and the active/primary `store`.
 ///
-/// On `MultiUser` Stores (via `store:meta`, populated `store_members`, or configured
-/// `TenancyMode::MultiUser`), this gate fails closed even when `rbac.config.enabled == false`,
+/// This gate fails closed even when `rbac.config.enabled == false`, requiring a configured
+/// host roster owner when
 /// rejects `RosterAdmin` elevations, non-operator Store `Admin`, `Member`, `Guest`, `agent:*`,
 /// bare `human`, and `human:owner`, and requires a configured host `[plugins.rbac]` owner when
 /// non-empty, otherwise a live primary Store `Owner` directive. On a `SingleUser` primary Store
@@ -1178,9 +1173,7 @@ pub fn require_host_operator(
         ));
     }
     let probe = probe_store_tenancy(store, &paths)?;
-    if probe.meta_multi_user || !probe.member_rows.is_empty() {
-        reject_non_multi_user_human(p, &paths)?;
-    }
+    require_canonical_human_caller(p, &paths)?;
     let host_rbac = load_host_rbac(config_path)?;
     authorize_host_operator_inner(&host_rbac.config, store, &probe, p, &paths)
 }
@@ -1225,8 +1218,7 @@ enum ScopedHumanRole {
     Guest,
 }
 
-struct StoreTenancyProbe {
-    meta_multi_user: bool,
+struct StoreMetaProbe {
     meta_display_name: Option<String>,
     meta_owner_only: bool,
     meta_private_owner: Option<String>,
@@ -1237,9 +1229,8 @@ struct ScopedHumanAuth {
     principal: String,
     caller: Caller,
     role: ScopedHumanRole,
-    is_multi_user: bool,
     tctx: TrustedContext,
-    probe: StoreTenancyProbe,
+    probe: StoreMetaProbe,
 }
 
 fn validate_principal_token<'a>(field: &str, raw: &'a str) -> Result<&'a str, String> {
@@ -1263,14 +1254,11 @@ fn load_host_rbac(config_path: Option<&Path>) -> Result<Rbac, ScopedSettingsErro
 fn probe_store_tenancy(
     store: &dyn StoreBackend,
     paths: &[Option<&Path>],
-) -> Result<StoreTenancyProbe, ScopedSettingsError> {
+) -> Result<StoreMetaProbe, ScopedSettingsError> {
     let meta_node = store
         .node_get(STORE_META_NODE_ID)
         .map_err(|e| store_err(&e, paths))?
         .filter(|n| !n.deleted);
-    let meta_multi_user = meta_node
-        .as_ref()
-        .is_some_and(|n| is_multi_user_meta_body(&n.body));
     let meta_owner_only = meta_node
         .as_ref()
         .is_some_and(|n| has_owner_only_visibility(&n.tags, Some(&n.body)));
@@ -1286,8 +1274,7 @@ fn probe_store_tenancy(
             .map(str::to_string)
     });
     let member_rows = load_store_members_checked(store).map_err(|e| store_err(&e, paths))?;
-    Ok(StoreTenancyProbe {
-        meta_multi_user,
+    Ok(StoreMetaProbe {
         meta_display_name,
         meta_owner_only,
         meta_private_owner,
@@ -1295,13 +1282,16 @@ fn probe_store_tenancy(
     })
 }
 
-fn reject_non_multi_user_human(
+fn require_canonical_human_caller(
     principal: &str,
     paths: &[Option<&Path>],
 ) -> Result<(), ScopedSettingsError> {
-    validate_multi_user_principal("caller", principal)
+    validate_caller_principal("caller", principal)
         .map_err(|e| forbidden_err(&e.to_string(), paths))?;
-    if !is_canonical_human(principal) {
+    if !is_canonical_human(principal)
+        || (principal.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+            && principal != DEFAULT_HUMAN_PRINCIPAL)
+    {
         return Err(ScopedSettingsError::Forbidden(
             "permission denied: explicit canonical 'human:<id>' caller is required".into(),
         ));
@@ -1354,15 +1344,8 @@ fn resolve_scoped_human_auth(
     }
     let p = caller.principal.trim();
     let probe = probe_store_tenancy(store, paths)?;
-    if probe.meta_multi_user || !probe.member_rows.is_empty() {
-        reject_non_multi_user_human(p, paths)?;
-    }
-    let host_rbac = load_host_rbac(config_path)?;
-    let cfg_mu = matches!(host_rbac.config.tenancy, Some(TenancyMode::MultiUser { .. }));
-    let is_multi_user = probe.meta_multi_user || !probe.member_rows.is_empty() || cfg_mu;
-    if is_multi_user {
-        reject_non_multi_user_human(p, paths)?;
-    }
+    require_canonical_human_caller(p, paths)?;
+    let _host_rbac = load_host_rbac(config_path)?;
     reject_if_human_revoked(store, &probe.member_rows, p, paths)?;
 
     let canon_caller = Caller::raw(p.to_string());
@@ -1378,27 +1361,16 @@ fn resolve_scoped_human_auth(
                 }
             },
         )?;
-    let tctx_mu = matches!(tctx.tenancy(), TenancyMode::MultiUser { .. });
-    if is_multi_user && !tctx_mu {
-        return Err(ScopedSettingsError::Forbidden(
-            "permission denied: single-user tenancy cannot authorize a multi-user store".into(),
-        ));
-    }
-    let is_multi_user = is_multi_user || tctx_mu;
-    if is_multi_user {
-        reject_non_multi_user_human(p, paths)?;
-    }
     let role = if is_human_owner_directive(&tctx) {
         ScopedHumanRole::Owner
     } else if is_human_admin_request(&tctx) {
         ScopedHumanRole::Admin
-    } else if is_multi_user
-        && tctx.provenance() == InstructionProvenance::Request
+    } else if tctx.provenance() == InstructionProvenance::Request
         && tctx.effective_role() == PrincipalRole::Member
         && same_human_or_exact_principal(tctx.acting_principal(), tctx.initiating_principal())
     {
         ScopedHumanRole::Member
-    } else if is_multi_user && tctx.is_authenticated_human_guest() {
+    } else if tctx.is_authenticated_human_guest() {
         ScopedHumanRole::Guest
     } else {
         return Err(ScopedSettingsError::Forbidden(
@@ -1410,7 +1382,6 @@ fn resolve_scoped_human_auth(
         principal: p.to_string(),
         caller: canon_caller,
         role,
-        is_multi_user,
         tctx,
         probe,
     })
@@ -1466,79 +1437,42 @@ fn check_state_namespace(id: &str, caller: &str) -> Result<(), CommitError> {
     )))
 }
 
-fn has_configured_host_owners(tenancy: Option<&TenancyMode>) -> bool {
-    match tenancy {
-        None => false,
-        Some(TenancyMode::SingleUser { owner }) => !owner.trim().is_empty(),
-        Some(TenancyMode::MultiUser { owners, .. }) => owners.iter().any(|o| !o.trim().is_empty()),
-    }
+fn has_configured_host_owners(roster: Option<&StoreRoster>) -> bool {
+    roster.is_some_and(|r| r.owners.iter().any(|o| !o.trim().is_empty()))
 }
 
 fn authorize_host_operator_inner(
     host_rbac: &RbacConfig,
     store: &dyn StoreBackend,
-    probe: &StoreTenancyProbe,
+    probe: &StoreMetaProbe,
     principal: &str,
     paths: &[Option<&Path>],
 ) -> Result<(), ScopedSettingsError> {
-    let cfg_mu = matches!(host_rbac.tenancy, Some(TenancyMode::MultiUser { .. }));
-    let is_multi_user = probe.meta_multi_user || !probe.member_rows.is_empty() || cfg_mu;
-
-    if is_multi_user {
-        reject_non_multi_user_human(principal, paths)?;
-        reject_if_human_revoked(store, &probe.member_rows, principal, paths)?;
-        if has_configured_host_owners(host_rbac.tenancy.as_ref()) {
-            let allowed = host_rbac
-                .tenancy
-                .as_ref()
-                .is_some_and(|t| tenancy_has_human_owner(t, principal));
-            return if allowed {
-                Ok(())
-            } else {
-                Err(ScopedSettingsError::Forbidden(
-                    "permission denied: caller is not a configured host operator".into(),
-                ))
-            };
-        }
-        let is_store_owner =
-            is_store_owner_caller(store, principal).map_err(|e| store_err(&e, paths))?;
-        return if is_store_owner {
+    require_canonical_human_caller(principal, paths)?;
+    reject_if_human_revoked(store, &probe.member_rows, principal, paths)?;
+    if has_configured_host_owners(host_rbac.roster.as_ref()) {
+        let allowed = host_rbac
+            .roster
+            .as_ref()
+            .is_some_and(|t| tenancy_has_human_owner(t, principal));
+        return if allowed {
             Ok(())
         } else {
             Err(ScopedSettingsError::Forbidden(
-                "permission denied: instance settings require a primary store Owner directive"
-                    .into(),
+                "permission denied: caller is not a configured host operator".into(),
             ))
         };
     }
-
-    let owner_raw = match host_rbac.tenancy.as_ref() {
-        Some(TenancyMode::SingleUser { owner }) => owner.trim(),
-        None => DEFAULT_HUMAN_PRINCIPAL,
-        Some(TenancyMode::MultiUser { .. }) => unreachable!("handled by is_multi_user branch"),
-    };
-    if is_non_human_principal(owner_raw) {
-        return Err(ScopedSettingsError::Forbidden(
-            "permission denied: configured single-user owner is not a valid human principal".into(),
-        ));
-    }
-    let canon_owner = canonical_human_principal(owner_raw).map_err(|_| {
-        ScopedSettingsError::Forbidden(
-            "permission denied: configured single-user owner is not a valid human principal".into(),
-        )
-    })?;
-    let acting = if principal == "human" {
-        canon_owner.as_str()
+    let is_store_owner =
+        is_store_owner_caller(store, principal).map_err(|e| store_err(&e, paths))?;
+    if is_store_owner {
+        Ok(())
     } else {
-        principal
-    };
-    let eff_tenancy = TenancyMode::single_user(canon_owner.as_str());
-    if !is_canonical_human(acting) || !tenancy_has_human_owner(&eff_tenancy, acting) {
-        return Err(ScopedSettingsError::Forbidden(
-            "permission denied: caller is not the configured host operator".into(),
-        ));
+        Err(ScopedSettingsError::Forbidden(
+            "permission denied: instance settings require a primary store Owner directive"
+                .into(),
+        ))
     }
-    reject_if_human_revoked(store, &probe.member_rows, acting, paths)
 }
 
 // ---------------------------------------------------------------------------
@@ -1633,7 +1567,6 @@ fn build_store_settings_view(
                 access: StoreSettingsAccess::Full,
                 writable: true,
                 version: Some(version),
-                multi_user: Some(auth.is_multi_user),
                 display_name,
                 description: doc.description,
                 accent: doc.accent,
@@ -1650,7 +1583,6 @@ fn build_store_settings_view(
             access: StoreSettingsAccess::Summary,
             writable: false,
             version: Some(version),
-            multi_user: Some(auth.is_multi_user),
             display_name,
             description: doc.description,
             accent: doc.accent,
@@ -1666,7 +1598,6 @@ fn build_store_settings_view(
             access: StoreSettingsAccess::Guest,
             writable: false,
             version: None,
-            multi_user: None,
             display_name,
             description: None,
             accent: doc.accent,
@@ -2419,12 +2350,13 @@ mod m23_scope_tests {
     fn seed_store() -> (TempDir, std::path::PathBuf, Store, String) {
         let tmp = TempDir::new().unwrap();
         let cfg_path = tmp.path().join("config.toml");
-        let cfg_seed = "[ui]\ntheme = \"default\"\ndensity = \"compact\"\nbind = \"127.0.0.1\"\nport = 7700\nauth_token = \"host-secret-tok\"\n\n[plugins.rbac]\nenabled = true\n[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = [\"human:alice\"]\n";
+        let cfg_seed = "[ui]\ntheme = \"default\"\ndensity = \"compact\"\nbind = \"127.0.0.1\"\nport = 7700\nauth_token = \"host-secret-tok\"\n\n[plugins.rbac]\nenabled = true\n[plugins.rbac.roster]\nowners = [\"human:alice\"]\n";
         std::fs::write(&cfg_path, cfg_seed).unwrap();
         let store = in_memory_store();
+        store.seed_owner("human:alice").unwrap();
         ensure_store_members_table(&store).unwrap();
         let now = store.now_ms();
-        let boot = TenancyMode::multi_user(["human:alice"], BTreeMap::new());
+        let boot = StoreRoster::new(["human:alice"], BTreeMap::new());
         let alice_ctx = TrustedContext::for_turn("human:alice", "human:alice", None, false, boot);
         for (p, role) in [
             ("human:alice", StoreMemberRole::Owner),
@@ -2434,7 +2366,7 @@ mod m23_scope_tests {
         ] {
             upsert_store_member(&store, &alice_ctx, StoreMember::new(p, role, StoreMemberStatus::Active, now), None, now).unwrap();
         }
-        let store = store.with_multi_user(true).unwrap();
+        let store = store;
         store.install_hook_plugin(&Rbac::default()).unwrap();
         (tmp, cfg_path, store, cfg_seed.to_string())
     }

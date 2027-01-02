@@ -2140,8 +2140,8 @@ async fn oop_cron_personal_parity_zero_prompt_profile_rpcs_and_invalid_profile_r
     let po_prof_seen = po_prof.lock().unwrap().clone();
     assert_eq!(
         po_prof_seen.len(),
-        4,
-        "missing seed (1 probe = 2 RPCs) + 1 fire (1 probe = 2 RPCs), got {po_prof_seen:?}"
+        2,
+        "missing seed (1 probe = 1 RPC) + 1 fire (1 probe = 1 RPC), got {po_prof_seen:?}"
     );
     let po_leases = po_store
         .node_query(impromptu_store::NodeQuery {
@@ -2702,8 +2702,8 @@ async fn standalone_oop_cron_bridge_e2e_crud_uid_pin_profile_and_fail_closed() {
     };
     use impromptu_core::rpc::{RpcError, RpcErrorCode};
     use impromptu_core::state::{
-        Caller, CommitOp, NodeQuery, BRIDGE_METHOD_STORE_READ, BRIDGE_STORE_METHODS,
-        LEASE_COMPLETED_TAG, LEASE_NODE_KIND, PERMISSION_DENIED_PREFIX, STORE_META_NODE_ID,
+        Caller, NodeQuery, BRIDGE_METHOD_STORE_READ, BRIDGE_STORE_METHODS,
+        LEASE_COMPLETED_TAG, LEASE_NODE_KIND, PERMISSION_DENIED_PREFIX,
         TRUSTED_TURN_STORE,
     };
     use impromptu_store::plugin_bridge::exec_store_bridge_rpc;
@@ -3090,18 +3090,8 @@ async fn standalone_oop_cron_bridge_e2e_crud_uid_pin_profile_and_fail_closed() {
             rc.shutdown().await;
 
             let mu_store = impromptu_store::in_memory_store();
-            mu_store
-                .commit_as(
-                    &Caller::new("human:alice"),
-                    &[],
-                    &[CommitOp::PutNode {
-                        id: Some(STORE_META_NODE_ID.into()),
-                        tags: vec!["meta".into()],
-                        owner: "human:alice".into(),
-                        body: json!({ "multi_user": true }),
-                    }],
-                )
-                .unwrap();
+            mu_store.seed_owner("human:alice").unwrap();
+            mu_store.seed_owner("human:bob").unwrap();
             let marker = base.join("mu_cmd.flag");
             let mu_cfg = base.join("mu.toml");
             std::fs::write(

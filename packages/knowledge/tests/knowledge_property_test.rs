@@ -4,7 +4,7 @@
 //! KV-cache-safe Turn-1 startup memory freezing.
 
 use impromptu_knowledge::{
-    CreateKnowledgeReq, KnowledgeConfig, KnowledgeEngine, MemoryTurnState, ProvenanceMode,
+    CreateKnowledgeReq, KnowledgeConfig, KnowledgeEngine, MemoryTurnState,
     ReadKnowledgeReq, UpdateKnowledgeReq, MAX_REVISIONS, VISIBILITY_OWNER_ONLY_TAG,
 };
 use impromptu_store::{in_memory_store, Caller};
@@ -323,7 +323,6 @@ fn knowledge_prop_hydration_freeze_superseded_and_owner_isolation() {
             let store = Arc::new(in_memory_store());
             let base_cfg = KnowledgeConfig {
                 role: Some("lead".into()),
-                provenance_mode: Some(ProvenanceMode::SingleUser),
                 owners: vec!["human:owner".into()],
                 inject_shared_decisions: true,
                 ..Default::default()

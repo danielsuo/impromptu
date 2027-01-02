@@ -168,6 +168,29 @@ mod services_host {
             db_path: &Path,
             store_plugin_roots: &[PathBuf],
         ) -> Result<(), String> {
+            #[cfg(all(
+                feature = "pkg-store-http",
+                feature = "pkg-postgres-store",
+                feature = "pkg-swarm"
+            ))]
+            if !sock.exists()
+                && !db_path.exists()
+                && !has_ambient_store_auth()
+            {
+                if let Some(owner) =
+                    crate::store_server::fresh_local_solo_bootstrap_owner(cfg_path)?
+                {
+                    let st = crate::builtins::open_sqlite_http_store_blocking(
+                        db_path.to_string_lossy().into_owned(),
+                        false,
+                        impromptu_store::StoreServerAuth::default(),
+                    )?;
+                    if !impromptu_store::backend::store_members_is_populated(st.backend().as_ref())?
+                    {
+                        st.seed_owner(&owner)?;
+                    }
+                }
+            }
             ensure_store_daemon_for_target(None, cfg_path, sock, Some(db_path), store_plugin_roots)
                 .map(|_| ())
         }
@@ -233,10 +256,45 @@ mod services_host {
                         false,
                     )?
                 }
-                _ => StoreOpener::open(
-                    store_op.as_ref(),
-                    &impromptu_store::StoreTarget::from(req.target.clone()),
-                )?,
+                _ => {
+                    #[cfg(all(
+                        feature = "pkg-store-http",
+                        feature = "pkg-postgres-store",
+                        feature = "pkg-swarm"
+                    ))]
+                    if req.primary
+                        && !req.read_only
+                        && req.sqlite_socket.is_none()
+                        && !has_ambient_store_auth()
+                    {
+                        if let StoreTarget::Sqlite(p) = req.target {
+                            if is_local_sqlite_target(req.target) && !p.exists() {
+                                let cfg_p = lock_or_recover(&self.cfg_path).clone();
+                                if let Some(owner) =
+                                    crate::store_server::fresh_local_solo_bootstrap_owner(
+                                        cfg_p.as_deref(),
+                                    )?
+                                {
+                                    let seed_st =
+                                        crate::builtins::open_sqlite_http_store_blocking(
+                                            p.to_string_lossy().into_owned(),
+                                            false,
+                                            impromptu_store::StoreServerAuth::default(),
+                                        )?;
+                                    if !impromptu_store::backend::store_members_is_populated(
+                                        seed_st.backend().as_ref(),
+                                    )? {
+                                        seed_st.seed_owner(&owner)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    StoreOpener::open(
+                        store_op.as_ref(),
+                        &impromptu_store::StoreTarget::from(req.target.clone()),
+                    )?
+                }
             };
             let hooked = st.as_hooked_backend();
             if let Some(uid) = req.pinned_store_uid {

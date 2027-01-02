@@ -15,6 +15,7 @@ enum Mode {
     Serve(Option<PathBuf>),
     Backup { source: PathBuf, dest: PathBuf, json: bool },
     ImportNdjson { dest: PathBuf, include_blobs: bool, json: bool },
+    SeedOwner { dest: PathBuf, owner: String },
 }
 
 fn print_usage() {
@@ -22,7 +23,8 @@ fn print_usage() {
         "Usage:\n  \
          impromptu-store [--listen <SOCKET_PATH>]\n  \
          impromptu-store backup --source <PATH> --dest <PATH> [--json]\n  \
-         impromptu-store import-ndjson --dest <PATH> [--include-blobs] [--json]"
+         impromptu-store import-ndjson --dest <PATH> [--include-blobs] [--json]\n  \
+         impromptu-store seed-owner --dest <PATH> --owner <PRINCIPAL>"
     );
 }
 
@@ -81,6 +83,33 @@ fn parse_mode() -> Result<Mode, String> {
                 dest: dest.ok_or_else(|| "import-ndjson requires --dest <PATH>".to_string())?,
                 include_blobs,
                 json,
+            })
+        }
+        Some("seed-owner") => {
+            args.next();
+            let (mut dest, mut owner) = (None, None);
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => {
+                        print_usage();
+                        std::process::exit(0);
+                    }
+                    "--dest" => dest = Some(take_nonempty("--dest", args.next())?),
+                    "--owner" => {
+                        let v = args.next().ok_or_else(|| "--owner requires a principal".to_string())?;
+                        if v.trim().is_empty() {
+                            return Err("--owner requires a non-empty principal".to_string());
+                        }
+                        owner = Some(v);
+                    }
+                    other => {
+                        return Err(format!("unknown seed-owner argument '{other}' (use --help)"));
+                    }
+                }
+            }
+            Ok(Mode::SeedOwner {
+                dest: dest.ok_or_else(|| "seed-owner requires --dest <PATH>".to_string())?,
+                owner: owner.ok_or_else(|| "seed-owner requires --owner <PRINCIPAL>".to_string())?,
             })
         }
         _ => {
@@ -178,6 +207,15 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+        }
+        Mode::SeedOwner { dest, owner } => {
+            let res = impromptu_store::SqliteBackend::open(&dest)
+                .and_then(|b| impromptu_store::seed_store_owner(&b, &owner));
+            if let Err(e) = res {
+                eprintln!("[store] seed-owner failed: {}", redact_uri_passwords_in_text(&e));
+                std::process::exit(1);
+            }
+            return;
         }
     };
     let rt = match tokio::runtime::Builder::new_current_thread()

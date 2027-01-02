@@ -374,15 +374,7 @@ fn build_static_shell_html(hash: &str, has_shell_boot: bool, base_path: &str) ->
     )
 }
 
-fn is_config_multi_user(
-    root: Option<&serde_json::Map<String, serde_json::Value>>,
-    imp_multi_user_env: Option<&str>,
-) -> bool {
-    if imp_multi_user_env
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-    {
-        return true;
-    }
+fn is_config_shared_roster(root: Option<&serde_json::Map<String, serde_json::Value>>) -> bool {
     let Some(root_obj) = root else {
         return false;
     };
@@ -400,19 +392,21 @@ fn is_config_multi_user(
     if !entry.config.is_null() && !entry.config.is_object() {
         return true;
     }
-    match entry.config.get("tenancy") {
+    if entry.config.get("tenancy").is_some_and(|v| !v.is_null()) {
+        return true;
+    }
+    match entry.config.get("roster") {
         None | Some(serde_json::Value::Null) => false,
-        Some(tenancy) => !tenancy
-            .as_object()
-            .and_then(|obj| obj.get("mode"))
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|m| m.eq_ignore_ascii_case("single_user")),
+        Some(raw) => match serde_json::from_value::<impromptu_core::state::StoreRoster>(raw.clone())
+        {
+            Ok(roster) if roster.validate().is_ok() => roster.is_shared(),
+            _ => true,
+        },
     }
 }
 
 fn extract_static_ui_metadata(
     root: Option<&serde_json::Map<String, serde_json::Value>>,
-    imp_multi_user_env: Option<&str>,
 ) -> Result<(Option<String>, Option<String>), String> {
     let ui_obj = root.and_then(|r| r.get("ui")).and_then(serde_json::Value::as_object);
     let feedback_channel = match ui_obj
@@ -429,7 +423,7 @@ fn extract_static_ui_metadata(
         }
         None => None,
     };
-    let user_name = if is_config_multi_user(root, imp_multi_user_env) {
+    let user_name = if is_config_shared_roster(root) {
         None
     } else {
         ui_obj
@@ -495,9 +489,7 @@ fn build_static_host_builder(
     let loaded_root = impromptu::runtime::resolve_config_path(explicit_config)
         .map(|cp| load_static_ui_config_root(&cp))
         .transpose()?;
-    let imp_mu_env = std::env::var("IMP_MULTI_USER").ok();
-    let (feedback_channel, user_name) =
-        extract_static_ui_metadata(loaded_root.as_ref(), imp_mu_env.as_deref())?;
+    let (feedback_channel, user_name) = extract_static_ui_metadata(loaded_root.as_ref())?;
     let feedback_routing = impromptu_ui::settings::extract_ui_feedback_routing(
         loaded_root.as_ref().and_then(|r| r.get("ui")),
     )?;
@@ -1183,8 +1175,17 @@ mod colocated {
                 .remove::<impromptu_ui::static_host::VerifiedTailscaleUnixPeer>();
         }
 
+        let mut stripped_proxy_hdr = false;
         for name in &action.strip_headers {
-            req.headers_mut().remove(name.as_str());
+            if req.headers_mut().remove(name.as_str()).is_some()
+                && !name.eq_ignore_ascii_case("x-imp-principal")
+            {
+                stripped_proxy_hdr = true;
+            }
+        }
+        if stripped_proxy_hdr && !req.headers().contains_key(header::VIA) {
+            req.headers_mut()
+                .insert(header::VIA, HeaderValue::from_static("1.1 imp-static-host"));
         }
         if let Some(tok) = action.inject_bearer() {
             let Ok(mut val) = HeaderValue::from_str(&format!("Bearer {tok}")) else {

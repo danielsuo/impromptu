@@ -592,6 +592,28 @@ describe('cross-view layout density CDP audit (task-367)', { skip: SKIP }, () =>
       })),
     );
     // Seed Direct-Store Flywheel health snapshots, Brief inbox/decision items, and Quota/Models tables.
+    // `state:store:*` is reserved for the `store` principal (rejected over HTTP for human callers).
+    {
+      const { DatabaseSync } = await import('node:sqlite');
+      const db = new DatabaseSync(join(srvTmp, 'data', 'store.db'));
+      try {
+        db.exec('PRAGMA busy_timeout = 5000;');
+        db.prepare(
+          'INSERT OR REPLACE INTO nodes (id, tags, owner, body, version, updated_at, deleted) VALUES (?, ?, ?, ?, 1, ?, 0)',
+        ).run(
+          'state:store:flywheel.promote_train.state',
+          '["state"]',
+          'store',
+          JSON.stringify({ last_promoted_rev: HEALTH_FIXTURE.current_promoted_rev, paused: false }),
+          NOW,
+        );
+        db.prepare(
+          'INSERT OR IGNORE INTO node_tag_index (tag, node_id, source, created_at) VALUES (?, ?, ?, ?)',
+        ).run('state', 'state:store:flywheel.promote_train.state', 'store', NOW);
+      } finally {
+        db.close();
+      }
+    }
     await dsCommit(baseUrl, [
       ...HEALTH_FIXTURE.suites.map((s) => ({
         PutNode: {
@@ -600,13 +622,6 @@ describe('cross-view layout density CDP audit (task-367)', { skip: SKIP }, () =>
           body: s,
         },
       })),
-      {
-        PutNode: {
-          id: 'state:human:owner:flywheel.promote_train.state',
-          tags: ['state'],
-          body: { last_promoted_rev: HEALTH_FIXTURE.current_promoted_rev, paused: false },
-        },
-      },
       ...Array.from({ length: 6 }, (_, i) => ({
         PutNode: {
           id: `inbox:ld-${i + 1}`,

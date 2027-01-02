@@ -31,7 +31,7 @@ use impromptu_store::command_approval::StoreOneWayApprovalVerifier;
 use impromptu_store::policy::{
     apply_bundle_overlay_strict, commit_policy_bundle_cas, parse_policy_overlay_value,
     register_declarative_policy_pipeline, register_lease_commit_pipeline, PolicyDocBundle,
-    PolicyTenancyMode,
+    StoreRoster,
 };
 use impromptu_store::{
     Caller, ColSpec, ColType, MemoryBackend, ReadAuthorizerHandle, SessionReadPolicy, SqlVal,
@@ -160,15 +160,13 @@ fn make_harness(multi_user: bool) -> Harness {
     );
     bundle.rbac.enabled = true;
     bundle.rbac.members_table = Some("store_members".into());
-    bundle.rbac.tenancy = Some(if multi_user {
-        PolicyTenancyMode::MultiUser {
+    bundle.rbac.roster = Some(if multi_user {
+        StoreRoster {
             owners: BTreeSet::from([OWNER.into()]),
             members: BTreeMap::new(),
         }
     } else {
-        PolicyTenancyMode::SingleUser {
-            owner: OWNER.into(),
-        }
+        StoreRoster::solo(OWNER)
     });
     apply_bundle_overlay_strict(&mut bundle, COS_NAMESPACE, &parsed).expect("apply overlay");
     commit_policy_bundle_cas(&store, &Caller::new(OWNER), &bundle, true)
@@ -1163,7 +1161,6 @@ fn ec6_pause_for_human_draft_rbac_tamper_refusal_and_control_routes() {
             bound: principal.into(),
             is_human,
             restricted_tables: Default::default(),
-            multi_user: true,
             authorizer: Some(ReadAuthorizerHandle::new(authz.clone())),
         }
         .execute_read(h.mem.as_ref(), StoreRead::Node { id: draft_id.into() })

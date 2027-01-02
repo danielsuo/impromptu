@@ -8,8 +8,7 @@ use crate::scope_binding::{
 };
 use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use impromptu_core::state::{
-    is_agent_principal, is_effective_multi_user_backend, is_human_principal,
-    is_multi_user_backend, resolve_store_members_caller_auth, AttachedBackend,
+    is_agent_principal, is_human_principal, resolve_store_members_caller_auth, AttachedBackend,
     AttachedBackendWatch, Caller, CommitAuthResolver, CommitCallerAuth, CommitNormalizer,
     CommitPrivilege, CommitProvenance, CommitValidator, EventsPageQuery, EventsPageResult,
     GraphSchemaRegistry, Node, ReadAuthContext, ReadAuthorizer, ReadAuthorizerHandle,
@@ -368,12 +367,9 @@ struct RawPinnedSessionAuthorizer {
 
 impl RawPinnedSessionAuthorizer {
     fn raw_ctx(&self, ctx: &ReadAuthContext) -> Result<ReadAuthContext, String> {
-        let multi_user =
-            ctx.multi_user || is_effective_multi_user_backend(self.raw_backend.as_ref())?;
         Ok(ReadAuthContext {
             principal: ctx.principal.clone(),
             is_human: ctx.is_human,
-            multi_user,
         })
     }
 
@@ -382,7 +378,6 @@ impl RawPinnedSessionAuthorizer {
             bound: rctx.principal.clone(),
             is_human: rctx.is_human,
             restricted_tables: BTreeSet::new(),
-            multi_user: rctx.multi_user,
             authorizer: self.base.clone(),
         }
     }
@@ -425,21 +420,19 @@ impl ReadAuthorizer for RawPinnedSessionAuthorizer {
         let active_rbac = match &self.base {
             Some(b) => {
                 let active = b.enforces_rbac(Some(&rf))?;
-                if (rctx.multi_user && !active) || !b.allows_owner_only(&rctx, Some(&rf))? {
+                if !active || !b.allows_owner_only(&rctx, Some(&rf))? {
                     return Ok(false);
                 }
-                active
+                true
             }
-            None if rctx.multi_user => return Ok(false),
-            None => false,
+            None => return Ok(false),
         };
         let who = ctx.principal.trim();
         match resolve_store_members_caller_auth(raw, who)? {
-            Some(a) => Ok(!who.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
-                && a.privilege == CommitPrivilege::Owner
+            Some(a) => Ok(a.privilege == CommitPrivilege::Owner
                 && a.provenance == Some(CommitProvenance::Directive)
                 && !raw_node_is_revoked(raw, who)?),
-            None => Ok(active_rbac || !is_multi_user_backend(raw)?),
+            None => Ok(active_rbac),
         }
     }
 
@@ -525,7 +518,6 @@ impl ReadAuthorizer for RawPinnedSessionAuthorizer {
                 bound: rctx.principal.clone(),
                 is_human: rctx.is_human,
                 restricted_tables: BTreeSet::new(),
-                multi_user: rctx.multi_user,
                 authorizer: None,
             };
             for id in inbox_ids {
@@ -582,7 +574,6 @@ fn raw_pinned_auth_resolver(
             Some(a) => Some(a),
             None => resolve_store_members_caller_auth(raw, p)?,
         };
-        let is_mu = is_effective_multi_user_backend(raw)?;
         let revoked = if is_human_principal(p) {
             raw_node_is_revoked(raw, p)?
         } else if let Some(ctrl) = owned_agent_namespace_owner(p) {
@@ -593,17 +584,11 @@ fn raw_pinned_auth_resolver(
             false
         };
         if let Some(mut a) = auth {
-            if is_mu {
-                a.multi_user = true;
-            }
             if revoked {
                 a.privilege = CommitPrivilege::None;
                 a.provenance = Some(CommitProvenance::UntrustedData);
             }
             return Ok(Some(a));
-        }
-        if !is_mu {
-            return Ok(None);
         }
         if is_human_principal(p) {
             let (privilege, prov) = if revoked || p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
@@ -612,7 +597,6 @@ fn raw_pinned_auth_resolver(
                 human_node_tier(read_raw_active_node(raw, p)?.as_ref())
             };
             return Ok(Some(CommitCallerAuth {
-                multi_user: true,
                 privilege,
                 provenance: Some(prov),
                 initiating_principal: Some(p.to_string()),
@@ -627,14 +611,12 @@ fn raw_pinned_auth_resolver(
                     .min(CommitProvenance::Request)
             };
             return Ok(Some(CommitCallerAuth {
-                multi_user: true,
                 privilege: CommitPrivilege::None,
                 provenance: Some(prov),
                 initiating_principal: Some(ctrl),
             }));
         }
         Ok(Some(CommitCallerAuth {
-            multi_user: true,
             privilege: CommitPrivilege::None,
             provenance: revoked.then_some(CommitProvenance::UntrustedData),
             initiating_principal: None,
@@ -776,9 +758,7 @@ fn open_inproc_child_store_inner(
         StoreServerAuth::with_secret(req.secret, Some(req.scope.to_string()))
             .with_primary_target(":inproc:");
     if let Some(tok) = target_store.scope_token() {
-        // Pin tenancy/RBAC/revocation reads to the raw backend without setting
-        // `with_multi_user(true)` (which would trigger `ensure_store_multi_user`
-        // writing `store:meta` through the scoped backend on `!read_only`).
+        // Pin roster/RBAC/revocation reads to the raw backend.
         let raw_backend = Arc::clone(target_store.backend());
         let pinned_authz = Arc::new(RawPinnedSessionAuthorizer {
             raw_backend: Arc::clone(&raw_backend),
@@ -1207,12 +1187,10 @@ impl SwarmStoreHost for DefaultSwarmStoreHost {
                 }
                 let raw_backend = st.backend().as_ref();
                 verify_scope_token_live(raw_backend, tok).map_err(|e| e.to_string())?;
-                let multi_user = is_effective_multi_user_backend(raw_backend)?;
                 let policy = SessionReadPolicy::Principal {
                     bound: caller.to_string(),
                     is_human: is_human_principal(caller),
                     restricted_tables: BTreeSet::new(),
-                    multi_user,
                     authorizer: auth,
                 };
                 let page = execute_scoped_events_page(st, raw_backend, &policy, query)?;
@@ -1224,12 +1202,10 @@ impl SwarmStoreHost for DefaultSwarmStoreHost {
             Some(st) => st.backend().as_ref(),
             None => store,
         };
-        let multi_user = is_effective_multi_user_backend(target)?;
         let policy = SessionReadPolicy::Principal {
             bound: caller.to_string(),
             is_human: is_human_principal(caller),
             restricted_tables: BTreeSet::new(),
-            multi_user,
             authorizer: auth,
         };
         policy.execute_events_page(target, query).map_err(|e| e.to_string())
@@ -1241,7 +1217,6 @@ impl SwarmStoreHost for DefaultSwarmStoreHost {
             let rctx = ReadAuthContext {
                 principal: req.caller.to_string(),
                 is_human: req.is_human,
-                multi_user: req.multi_user,
             };
             let Some(st) = raw_be.as_ref() else {
                 return Ok(false);
@@ -1269,7 +1244,6 @@ impl SwarmStoreHost for DefaultSwarmStoreHost {
             bound: req.caller.to_string(),
             is_human: req.is_human,
             restricted_tables: BTreeSet::new(),
-            multi_user: req.multi_user,
             authorizer,
         };
         let target: &dyn StoreBackend = match raw_be.as_ref() {

@@ -165,6 +165,7 @@ fn ring_eviction_and_gap_boundaries() {
 #[tokio::test]
 async fn sse_resume_overflow_resync_malformed_filter_and_heartbeat() {
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let auth = Arc::new(DigestTokenAuthBackend::new("inst_sse"));
     auth.insert(
         "owner",
@@ -337,6 +338,7 @@ async fn shutdown_closes_active_sse_streams_and_bounds_stalled_connections() {
 
     let make_server = |rev_dir: Option<&std::path::Path>| {
         let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
         let auth = Arc::new(DigestTokenAuthBackend::new("inst_sse_shutdown"));
         auth.insert(
             "owner",

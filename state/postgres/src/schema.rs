@@ -849,6 +849,13 @@ pub async fn apply_additive_migrations(
         let _ = tx.rollback().await;
         return Err(err);
     }
+    if let Err(err) =
+        migrate_store_wide_state_v1_tx(tx.as_mut(), pg_schema, &scope, had_existing_uid, now_ms)
+            .await
+    {
+        let _ = tx.rollback().await;
+        return Err(err);
+    }
 
     tx.commit()
         .await
@@ -892,6 +899,89 @@ async fn upsert_migrated_node_tx(
     Ok(())
 }
 
+async fn strip_legacy_tenancy_nodes_tx(
+    tx: &mut dyn PgTx,
+    pg_schema: &str,
+    scope: &str,
+    now_ms: i64,
+) -> Result<(bool, Option<String>), String> {
+    use crate::backend::queries::read_single_tx;
+    use crate::driver::ReadTxFailure;
+    use impromptu_core::state::{
+        has_legacy_shared_store_meta, normalize_policy_rbac_body,
+        resolve_solo_seed_owner_from_rbac, strip_legacy_store_meta_tenancy, StoreRead,
+        StoreReadResult, POLICY_RBAC, STORE_META_NODE_ID,
+    };
+    let fmt_read = |e: ReadTxFailure| match e {
+        ReadTxFailure::Retryable(pe) => pe.to_string(),
+        ReadTxFailure::Fatal(s) => s,
+    };
+    let mut was_shared = false;
+    let meta_node = match read_single_tx(
+        tx,
+        pg_schema,
+        scope,
+        StoreRead::Node { id: STORE_META_NODE_ID.to_string() },
+    )
+    .await
+    .map_err(fmt_read)?
+    {
+        StoreReadResult::Node(n) => n.filter(|n| !n.deleted),
+        other => return Err(format!("unexpected {STORE_META_NODE_ID} read result: {other:?}")),
+    };
+    if let Some(mut node) = meta_node {
+        was_shared = has_legacy_shared_store_meta(&node.body, &node.tags);
+        if strip_legacy_store_meta_tenancy(&mut node.body, &mut node.tags) {
+            upsert_migrated_node_tx(tx, pg_schema, scope, &node, now_ms).await?;
+        }
+        // Always prune stray `node_tag_index` entries on `store:meta` (matching SQLite).
+        let idx_tbl = qualify_table(pg_schema, "node_tag_index")?;
+        if node.tags.is_empty() {
+            let del = format!("DELETE FROM {idx_tbl} WHERE scope = $1 AND node_id = $2");
+            tx.execute(&del, &[PgValue::text(scope), PgValue::text(&node.id)])
+                .await
+                .map_err(|e| format!("postgres tenancy migration purge tags: {e}"))?;
+        } else {
+            let del = format!(
+                "DELETE FROM {idx_tbl} WHERE scope = $1 AND node_id = $2 AND NOT (tag = ANY($3))"
+            );
+            tx.execute(
+                &del,
+                &[
+                    PgValue::text(scope),
+                    PgValue::text(&node.id),
+                    PgValue::text_array(node.tags.clone()),
+                ],
+            )
+            .await
+            .map_err(|e| format!("postgres tenancy migration prune tags: {e}"))?;
+        }
+    }
+
+    let rbac_node = match read_single_tx(
+        tx,
+        pg_schema,
+        scope,
+        StoreRead::Node { id: POLICY_RBAC.to_string() },
+    )
+    .await
+    .map_err(fmt_read)?
+    {
+        StoreReadResult::Node(n) => n.filter(|n| !n.deleted),
+        other => return Err(format!("unexpected {POLICY_RBAC} read result: {other:?}")),
+    };
+    let seed_owner = if let Some(mut node) = rbac_node {
+        let owner = resolve_solo_seed_owner_from_rbac(Some(&node.body));
+        if normalize_policy_rbac_body(&mut node.body)? {
+            upsert_migrated_node_tx(tx, pg_schema, scope, &node, now_ms).await?;
+        }
+        owner
+    } else {
+        resolve_solo_seed_owner_from_rbac(None)
+    };
+    Ok((was_shared, seed_owner))
+}
+
 /// One-shot, idempotent ADR 0001 Phase 1 tenancy migration executed inside the
 /// advisory-locked `apply_additive_migrations` transaction (mirroring SQLite's
 /// `migrate_tenancy_v1_tx`).
@@ -908,10 +998,8 @@ async fn migrate_tenancy_v1_tx(
     };
     use crate::backend::queries::read_single_tx;
     use impromptu_core::state::{
-        canonical_store_members_table_spec, is_multi_user_meta_node, normalize_policy_rbac_body,
-        resolve_solo_seed_owner_from_rbac, strip_legacy_store_meta_tenancy, SqlVal, StoreRead,
-        StoreReadResult, TableQuery, POLICY_RBAC, STORE_MEMBERS_TABLE, STORE_META_NODE_ID,
-        TENANCY_MIGRATION_VERSION_KEY, TENANCY_MIGRATION_VERSION_V1,
+        canonical_store_members_table_spec, SqlVal, StoreRead, StoreReadResult, TableQuery,
+        STORE_MEMBERS_TABLE, TENANCY_MIGRATION_VERSION_KEY, TENANCY_MIGRATION_VERSION_V1,
     };
 
     let fmt_read = |e: ReadTxFailure| match e {
@@ -978,69 +1066,8 @@ async fn migrate_tenancy_v1_tx(
     }
 
     if is_existing {
-        let mut was_shared = false;
-        let meta_node = match read_single_tx(
-            tx,
-            pg_schema,
-            scope,
-            StoreRead::Node { id: STORE_META_NODE_ID.to_string() },
-        )
-        .await
-        .map_err(fmt_read)?
-        {
-            StoreReadResult::Node(n) => n.filter(|n| !n.deleted),
-            other => return Err(format!("unexpected {STORE_META_NODE_ID} read result: {other:?}")),
-        };
-        if let Some(mut node) = meta_node {
-            was_shared = is_multi_user_meta_node(&node);
-            if strip_legacy_store_meta_tenancy(&mut node.body, &mut node.tags) {
-                upsert_migrated_node_tx(tx, pg_schema, scope, &node, now_ms).await?;
-            }
-            // Always prune stray `node_tag_index` entries on `store:meta` (matching SQLite).
-            let idx_tbl = qualify_table(pg_schema, "node_tag_index")?;
-            if node.tags.is_empty() {
-                let del = format!("DELETE FROM {idx_tbl} WHERE scope = $1 AND node_id = $2");
-                tx.execute(&del, &[PgValue::text(scope), PgValue::text(&node.id)])
-                    .await
-                    .map_err(|e| format!("postgres tenancy migration purge tags: {e}"))?;
-            } else {
-                let del = format!(
-                    "DELETE FROM {idx_tbl} WHERE scope = $1 AND node_id = $2 AND NOT (tag = ANY($3))"
-                );
-                tx.execute(
-                    &del,
-                    &[
-                        PgValue::text(scope),
-                        PgValue::text(&node.id),
-                        PgValue::text_array(node.tags.clone()),
-                    ],
-                )
-                .await
-                .map_err(|e| format!("postgres tenancy migration prune tags: {e}"))?;
-            }
-        }
-
-        let rbac_node = match read_single_tx(
-            tx,
-            pg_schema,
-            scope,
-            StoreRead::Node { id: POLICY_RBAC.to_string() },
-        )
-        .await
-        .map_err(fmt_read)?
-        {
-            StoreReadResult::Node(n) => n.filter(|n| !n.deleted),
-            other => return Err(format!("unexpected {POLICY_RBAC} read result: {other:?}")),
-        };
-        let seed_owner = if let Some(mut node) = rbac_node {
-            let owner = resolve_solo_seed_owner_from_rbac(Some(&node.body));
-            if normalize_policy_rbac_body(&mut node.body)? {
-                upsert_migrated_node_tx(tx, pg_schema, scope, &node, now_ms).await?;
-            }
-            owner
-        } else {
-            resolve_solo_seed_owner_from_rbac(None)
-        };
+        let (was_shared, seed_owner) =
+            strip_legacy_tenancy_nodes_tx(tx, pg_schema, scope, now_ms).await?;
 
         let members_populated = if has_store_members {
             match read_single_tx(
@@ -1120,6 +1147,196 @@ async fn migrate_tenancy_v1_tx(
     .map_err(|e| {
         format!(
             "postgres record store_meta.{TENANCY_MIGRATION_VERSION_KEY} for scope '{scope}': {e}"
+        )
+    })?;
+    Ok(())
+}
+
+/// One-shot, idempotent ADR 0001 §5.4 migration moving the six store-wide
+/// `state:human:owner:*` operational keys (plus a final `store:meta`/`policy:rbac`
+/// strip for Phase 1a stores), mirroring SQLite's `migrate_store_wide_state_v1_tx`.
+async fn migrate_store_wide_state_v1_tx(
+    tx: &mut dyn PgTx,
+    pg_schema: &str,
+    scope: &str,
+    had_existing_uid: bool,
+    now_ms: i64,
+) -> Result<(), String> {
+    use crate::backend::queries::read_single_tx;
+    use crate::driver::ReadTxFailure;
+    use impromptu_core::state::{
+        merge_legacy_store_wide_state, LegacyStateKeyMerge, Node, StoreRead, StoreReadResult,
+        LEGACY_STORE_WIDE_STATE_KEYS, STORE_PRINCIPAL, STORE_WIDE_STATE_MIGRATION_VERSION_KEY,
+        STORE_WIDE_STATE_MIGRATION_VERSION_V1,
+    };
+
+    let fmt_read = |e: ReadTxFailure| match e {
+        ReadTxFailure::Retryable(pe) => pe.to_string(),
+        ReadTxFailure::Fatal(s) => s,
+    };
+    let meta_tbl = qualify_table(pg_schema, "store_meta")?;
+    let sel_sql = format!("SELECT value FROM {meta_tbl} WHERE scope = $1 AND key = $2");
+    let marker_rows = tx
+        .query(
+            &sel_sql,
+            &[
+                PgValue::text(scope),
+                PgValue::text(STORE_WIDE_STATE_MIGRATION_VERSION_KEY),
+            ],
+        )
+        .await
+        .map_err(|e| {
+            format!(
+                "postgres read store_meta.{STORE_WIDE_STATE_MIGRATION_VERSION_KEY} for scope '{scope}': {e}"
+            )
+        })?;
+    if let Some(row) = marker_rows.first() {
+        let ver = row.get_text(0).map_err(|e| {
+            format!("corrupt store_meta.{STORE_WIDE_STATE_MIGRATION_VERSION_KEY}: {e}")
+        })?;
+        if ver.trim() == STORE_WIDE_STATE_MIGRATION_VERSION_V1 {
+            return Ok(());
+        }
+        return Err(format!(
+            "unsupported store_meta.{STORE_WIDE_STATE_MIGRATION_VERSION_KEY} '{ver}'"
+        ));
+    }
+
+    let nodes_tbl = qualify_table(pg_schema, "nodes")?;
+    let has_nodes = if had_existing_uid {
+        true
+    } else {
+        let sql = format!("SELECT COUNT(*) FROM {nodes_tbl} WHERE scope = $1");
+        let rows = tx
+            .query(&sql, &[PgValue::text(scope)])
+            .await
+            .map_err(|e| format!("postgres state migration probe scope '{scope}': {e}"))?;
+        rows.first().map(|r| r.get_i64(0)).transpose()?.unwrap_or(0) > 0
+    };
+    if has_nodes {
+        let _ = strip_legacy_tenancy_nodes_tx(tx, pg_schema, scope, now_ms).await?;
+        let idx_tbl = qualify_table(pg_schema, "node_tag_index")?;
+        let purge_tags_sql = format!("DELETE FROM {idx_tbl} WHERE scope = $1 AND node_id = $2");
+        let ins_tag_sql = format!(
+            "INSERT INTO {idx_tbl} (scope, tag, node_id, source, created_at) \
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (scope, tag, node_id) DO NOTHING"
+        );
+        let del_node_sql = format!(
+            "UPDATE {nodes_tbl} SET deleted = TRUE, version = version + 1, updated_at = $3 \
+             WHERE scope = $1 AND id = $2 AND NOT deleted \
+             RETURNING version, tags, owner, body"
+        );
+        for entry in LEGACY_STORE_WIDE_STATE_KEYS {
+            let legacy = match read_single_tx(
+                tx,
+                pg_schema,
+                scope,
+                StoreRead::Node { id: entry.legacy_id.to_string() },
+            )
+            .await
+            .map_err(fmt_read)?
+            {
+                StoreReadResult::Node(n) => n.filter(|n| !n.deleted),
+                other => return Err(format!("unexpected {} read result: {other:?}", entry.legacy_id)),
+            };
+            let Some(legacy) = legacy else { continue };
+            let target = match read_single_tx(
+                tx,
+                pg_schema,
+                scope,
+                StoreRead::Node { id: entry.target_id.to_string() },
+            )
+            .await
+            .map_err(fmt_read)?
+            {
+                StoreReadResult::Node(n) => n.filter(|n| !n.deleted),
+                other => return Err(format!("unexpected {} read result: {other:?}", entry.target_id)),
+            };
+            if let Some(new_body) = merge_legacy_store_wide_state(
+                entry.merge,
+                &legacy.body,
+                legacy.updated_at,
+                target.as_ref().map(|t| (&t.body, t.updated_at)),
+            )? {
+                let target_ts = now_ms.max(legacy.updated_at);
+                if let Some(mut existing) = target {
+                    existing.body = new_body;
+                    upsert_migrated_node_tx(tx, pg_schema, scope, &existing, target_ts).await?;
+                } else {
+                    let tags = if entry.merge == LegacyStateKeyMerge::NewerNonEmpty
+                        && !legacy.tags.is_empty()
+                    {
+                        legacy.tags.clone()
+                    } else {
+                        vec![entry.target_tag.to_string()]
+                    };
+                    let node = Node {
+                        id: entry.target_id.to_string(),
+                        tags: tags.clone(),
+                        owner: STORE_PRINCIPAL.to_string(),
+                        body: new_body,
+                        version: 1,
+                        updated_at: target_ts,
+                        deleted: false,
+                    };
+                    upsert_migrated_node_tx(tx, pg_schema, scope, &node, target_ts).await?;
+                    tx.execute(
+                        &purge_tags_sql,
+                        &[PgValue::text(scope), PgValue::text(entry.target_id)],
+                    )
+                    .await
+                    .map_err(|e| format!("postgres state migration purge target tags: {e}"))?;
+                    for tag in &tags {
+                        tx.execute(
+                            &ins_tag_sql,
+                            &[
+                                PgValue::text(scope),
+                                PgValue::text(tag),
+                                PgValue::text(entry.target_id),
+                                PgValue::text(STORE_PRINCIPAL),
+                                PgValue::int64(target_ts),
+                            ],
+                        )
+                        .await
+                        .map_err(|e| format!("postgres state migration insert tag: {e}"))?;
+                    }
+                }
+            }
+            tx.query(
+                &del_node_sql,
+                &[
+                    PgValue::text(scope),
+                    PgValue::text(entry.legacy_id),
+                    PgValue::int64(now_ms),
+                ],
+            )
+            .await
+            .map_err(|e| format!("postgres state migration delete '{}': {e}", entry.legacy_id))?;
+            tx.execute(
+                &purge_tags_sql,
+                &[PgValue::text(scope), PgValue::text(entry.legacy_id)],
+            )
+            .await
+            .map_err(|e| format!("postgres state migration purge legacy tags: {e}"))?;
+        }
+    }
+
+    let upsert_sql = format!(
+        "INSERT INTO {meta_tbl} (scope, key, value) VALUES ($1, $2, $3) \
+         ON CONFLICT (scope, key) DO UPDATE SET value = EXCLUDED.value"
+    );
+    tx.execute(
+        &upsert_sql,
+        &[
+            PgValue::text(scope),
+            PgValue::text(STORE_WIDE_STATE_MIGRATION_VERSION_KEY),
+            PgValue::text(STORE_WIDE_STATE_MIGRATION_VERSION_V1),
+        ],
+    )
+    .await
+    .map_err(|e| {
+        format!(
+            "postgres record store_meta.{STORE_WIDE_STATE_MIGRATION_VERSION_KEY} for scope '{scope}': {e}"
         )
     })?;
     Ok(())

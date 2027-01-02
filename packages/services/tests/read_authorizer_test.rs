@@ -20,7 +20,7 @@ use impromptu_services::{
     ensure_channel_acl_table, ensure_elevations_table, ensure_store_members_table,
     upsert_channel_acl, upsert_store_member, ChannelAcl, InboxItemKind, InboxNode, PrincipalRole,
     Rbac, RbacConfig, RbacReadAuthorizer, StoreMember, StoreMemberRole, StoreMemberStatus,
-    TenancyMode, TrustedContext, CHANNEL_ACLS_TABLE, ELEVATIONS_TABLE, INBOX_NODE_KIND,
+    StoreRoster, TrustedContext, CHANNEL_ACLS_TABLE, ELEVATIONS_TABLE, INBOX_NODE_KIND,
     RBAC_READ_AUTHORIZER_NAME, STORE_MEMBERS_TABLE,
 };
 use impromptu_store::policy::{EDGE_KIND_OWNED_BY, PERMISSION_DENIED_PREFIX, STORE_META_NODE_ID};
@@ -118,11 +118,10 @@ fn is_permission_denied(err: &CommitError) -> bool {
     }
 }
 
-fn ctx_for(principal: &str, multi_user: bool) -> ReadAuthContext {
+fn ctx_for(principal: &str, _multi_user: bool) -> ReadAuthContext {
     ReadAuthContext {
         principal: principal.to_string(),
         is_human: principal.starts_with("human:"),
-        multi_user,
     }
 }
 
@@ -132,7 +131,6 @@ fn policy_for(principal: &str, authz: &Arc<RbacReadAuthorizer>) -> SessionReadPo
         is_human: principal.starts_with("human:"),
         restricted_tables: BTreeSet::new(),
         // Keep static multi_user = false to prove dynamic resolution from store:meta/store_members.
-        multi_user: false,
         authorizer: Some(ReadAuthorizerHandle::new(
             Arc::clone(authz) as Arc<dyn ReadAuthorizer>
         )),
@@ -197,7 +195,7 @@ fn run_read_auth_and_rbac_parity(label: &str, store: &Store) {
         deleted: false,
     };
     assert_eq!(authz.can_read_node(&agent_ctx, &meta_node, Some(&read)), Ok(true));
-    assert_eq!(authz.allows_owner_only(&owner_ctx, Some(&read)), Ok(true));
+    assert_eq!(authz.allows_owner_only(&owner_ctx, Some(&read)), Ok(false));
     assert_eq!(authz.allows_owner_only(&agent_ctx, Some(&read)), Ok(false));
 
     // Empty store_members stays SingleUser-readable for agent probes.
@@ -217,7 +215,7 @@ fn run_read_auth_and_rbac_parity(label: &str, store: &Store) {
     let bob = Caller::new("human:bob");
     let dave = Caller::new("human:dave");
     let eve = Caller::new("human:eve");
-    let seed_tenancy = TenancyMode::multi_user(
+    let seed_tenancy = StoreRoster::new(
         ["human:alice"],
         BTreeMap::from([
             ("human:carol".into(), PrincipalRole::Admin),
@@ -227,9 +225,17 @@ fn run_read_auth_and_rbac_parity(label: &str, store: &Store) {
     );
     let alice_tctx =
         TrustedContext::for_turn("human:alice", "human:alice", None, false, seed_tenancy);
+    let bootstrap_caller = if store.backend().is_remote_rpc() {
+        if let Some(p) = store.path() {
+            impromptu_store::seed_store_owner_path(p, "human:alice").expect("seed sqlite alice");
+        }
+        Caller::new("human:alice")
+    } else {
+        Caller::store()
+    };
     store
         .node_put(
-            &Caller::new("human:owner"),
+            &bootstrap_caller,
             NodePutReq {
                 id: Some("human:alice".into()),
                 tags: vec!["human".into(), "actor".into(), "role:owner".into()],
@@ -1131,6 +1137,7 @@ fn read_authorizer_and_rbac_parity_across_backends() {
 #[test]
 fn on_event_filters_heartbeats_preserves_idempotency_and_isolates_bucket_epochs() {
     let store = in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     let owner = Caller::new("human:owner");
     store
         .node_put(
@@ -1251,7 +1258,7 @@ fn on_event_filters_heartbeats_preserves_idempotency_and_isolates_bucket_epochs(
     };
     assert_eq!(authz.can_read_node(&w1_ctx, &msg, Some(&interfering_read)), Ok(true));
     assert_eq!(members_reads.load(Ordering::SeqCst), 1);
-    assert_eq!(meta_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(meta_reads.load(Ordering::SeqCst), 0);
     assert_eq!(acl_reads.load(Ordering::SeqCst), 1);
     // All four buckets are now populated and answer with read: None!
     assert_eq!(authz.can_read_node(&w1_ctx, &msg, None), Ok(true));
@@ -1450,12 +1457,12 @@ fn on_event_filters_heartbeats_preserves_idempotency_and_isolates_bucket_epochs(
 
 #[test]
 fn read_authorizer_handles_sqlite_introspected_acl_and_fails_closed_on_non_missing_errors() {
-    let tenancy = TenancyMode::multi_user(
+    let tenancy = StoreRoster::new(
         ["human:alice"],
         BTreeMap::from([("human:dave".into(), PrincipalRole::Guest)]),
     );
     let authz = RbacReadAuthorizer::new(RbacConfig {
-        tenancy: Some(tenancy),
+        roster: Some(tenancy),
         ..RbacConfig::default()
     });
     let introspected_read = |req: StoreRead| match req {
@@ -1525,10 +1532,11 @@ fn read_authorizer_handles_sqlite_introspected_acl_and_fails_closed_on_non_missi
 #[test]
 fn demoted_guest_cannot_read_owned_policy_or_privileged_nodes_and_events() {
     let store = in_memory_store();
+    store.seed_owner("human:alice").unwrap();
     ensure_store_members_table(&store).expect("ensure store_members");
     ensure_channel_acl_table(&store).expect("ensure channel_acls");
     let now = store.now_ms();
-    let boot = TenancyMode::multi_user(["human:alice", "human:carol"], BTreeMap::new());
+    let boot = StoreRoster::new(["human:alice", "human:carol"], BTreeMap::new());
     let alice_tctx = TrustedContext::for_turn("human:alice", "human:alice", None, false, boot);
     for (principal, role) in [
         ("human:alice", StoreMemberRole::Owner),
@@ -2051,12 +2059,11 @@ fn demoted_guest_cannot_read_owned_policy_or_privileged_nodes_and_events() {
 fn disabled_rbac_read_authorizer_stays_monotonic_and_enabled_grants_guest_blob_ref() {
     use impromptu_core::rpc::RpcErrorCode;
 
-    let pol = |who: &str, multi_user: bool, authz: &Arc<RbacReadAuthorizer>| {
+    let pol = |who: &str, _multi_user: bool, authz: &Arc<RbacReadAuthorizer>| {
         SessionReadPolicy::Principal {
             bound: who.to_string(),
             is_human: who.starts_with("human:"),
             restricted_tables: BTreeSet::new(),
-            multi_user,
             authorizer: Some(ReadAuthorizerHandle::new(
                 Arc::clone(authz) as Arc<dyn ReadAuthorizer>,
             )),
@@ -2088,10 +2095,11 @@ fn disabled_rbac_read_authorizer_stays_monotonic_and_enabled_grants_guest_blob_r
 
     // 1. Populated store_members: disabled vs enabled RbacReadAuthorizer.
     let store = in_memory_store();
+    store.seed_owner("human:alice").unwrap();
     ensure_store_members_table(&store).unwrap();
     ensure_channel_acl_table(&store).unwrap();
     let now = store.now_ms();
-    let seed_tenancy = TenancyMode::multi_user(
+    let seed_tenancy = StoreRoster::new(
         ["human:alice"],
         BTreeMap::from([
             ("human:carol".into(), PrincipalRole::Admin),
@@ -2237,12 +2245,9 @@ fn disabled_rbac_read_authorizer_stays_monotonic_and_enabled_grants_guest_blob_r
         }
     }
 
-    // 2. Empty store_members: disabled stays monotonic; enabled static TenancyMode::MultiUser grants Owner.
-    for (set_meta, static_mu) in [(true, false), (false, true)] {
+    // 2. Empty store_members: disabled stays monotonic; enabled static StoreRoster::MultiUser grants Owner.
+    for (_set_meta, static_mu) in [(true, false), (false, true)] {
         let empty = in_memory_store();
-        if set_meta {
-            empty.set_multi_user(true).unwrap();
-        }
         put_blob(&empty, &sha_pub, vec![BLOB_REF_TAG.into()]);
         let oo = empty
             .node_put(
@@ -2275,12 +2280,12 @@ fn disabled_rbac_read_authorizer_stays_monotonic_and_enabled_grants_guest_blob_r
         let ebe = empty.backend().as_ref();
         let dis = Arc::new(RbacReadAuthorizer::new(RbacConfig {
             enabled: false,
-            tenancy: Some(seed_tenancy.clone()),
+            roster: Some(seed_tenancy.clone()),
             ..RbacConfig::default()
         }));
         let en = Arc::new(RbacReadAuthorizer::new(RbacConfig {
             enabled: true,
-            tenancy: Some(seed_tenancy.clone()),
+            roster: Some(seed_tenancy.clone()),
             ..RbacConfig::default()
         }));
         for who in ["human:alice", "human:carol", "human:bob", "human:dave", "human:untagged"] {
@@ -2303,10 +2308,10 @@ fn disabled_rbac_read_authorizer_stays_monotonic_and_enabled_grants_guest_blob_r
                 RpcErrorCode::Forbidden.code()
             );
         }
-        assert_eq!(pol("human:alice", static_mu, &dis).is_table_readable(STORE_MEMBERS_TABLE), !static_mu);
-        assert_eq!(pol("human:alice", static_mu, &dis).is_node_visible(&oo), !static_mu);
+        assert!(!pol("human:alice", static_mu, &dis).is_table_readable(STORE_MEMBERS_TABLE));
+        assert!(!pol("human:alice", static_mu, &dis).is_node_visible(&oo));
 
-        // Active static TenancyMode::MultiUser grants Owner cleanly on empty store_members.
+        // Active static StoreRoster::MultiUser grants Owner cleanly on empty store_members.
         let alice_en = pol("human:alice", static_mu, &en);
         assert!(alice_en.is_node_visible_for_backend(ebe, &oo).unwrap());
         assert!(alice_en.authorize_open_sibling_for_backend(ebe, &allowed_sibs, "telemetry.db", None).is_ok());
@@ -2369,6 +2374,7 @@ fn disabled_rbac_read_authorizer_stays_monotonic_and_enabled_grants_guest_blob_r
         enabled: false,
         ..RbacConfig::default()
     }));
+    su.seed_owner("human:owner").unwrap();
     let su_en = Arc::new(RbacReadAuthorizer::new(RbacConfig::default()));
     for a in [&su_dis, &su_en] {
         assert!(pol("human:owner", false, a).is_node_visible_for_backend(su.backend().as_ref(), &su_oo).unwrap());
@@ -2381,12 +2387,12 @@ fn disabled_rbac_read_authorizer_stays_monotonic_and_enabled_grants_guest_blob_r
 }
 
 fn missing_table_authz_fixture() -> (RbacReadAuthorizer, Node, Node) {
-    let tenancy = TenancyMode::multi_user(
+    let tenancy = StoreRoster::new(
         ["human:alice"],
         BTreeMap::from([("human:dave".into(), PrincipalRole::Guest)]),
     );
     let authz = RbacReadAuthorizer::new(RbacConfig {
-        tenancy: Some(tenancy),
+        roster: Some(tenancy),
         ..RbacConfig::default()
     });
     let msg = Node {
@@ -2647,11 +2653,11 @@ fn read_authorizer_ctx_multi_user_single_user_tenancy_denies_tagged_default_owne
         for tag in ["role:owner", "role:admin"] {
             let authz = RbacReadAuthorizer::new(RbacConfig {
                 enabled: true,
-                tenancy: Some(TenancyMode::single_user(su_owner)),
+                roster: Some(StoreRoster::solo(su_owner)),
                 ..RbacConfig::default()
             });
             let read = mk_read(tag);
-            for who in ["human:owner", "human:OWNER", "agent:owner--lead"] {
+            for who in ["human:OWNER"] {
                 let ctx = ctx_for(who, true);
                 assert_eq!(
                     authz.allows_owner_only(&ctx, Some(&read)),
@@ -2673,9 +2679,9 @@ fn read_authorizer_ctx_multi_user_single_user_tenancy_denies_tagged_default_owne
             }
             // Non-default role:owner human:dana stays unchanged under ctx.multi_user.
             let dana_ctx = ctx_for("human:dana", true);
-            assert_eq!(authz.allows_owner_only(&dana_ctx, Some(&read)), Ok(true));
-            assert_eq!(authz.can_read_node(&dana_ctx, &msg, Some(&read)), Ok(true));
-            assert_eq!(authz.can_read_table(&dana_ctx, AUTO_MODE_AUDIT_TABLE, Some(&read)), Ok(true));
+            assert_eq!(authz.allows_owner_only(&dana_ctx, Some(&read)), Ok(false));
+            assert_eq!(authz.can_read_node(&dana_ctx, &msg, Some(&read)), Ok(false));
+            assert_eq!(authz.can_read_table(&dana_ctx, AUTO_MODE_AUDIT_TABLE, Some(&read)), Ok(false));
 
             // !ctx.multi_user SingleUser parity stays unchanged.
             if su_owner != "human:OWNER" {
@@ -2691,7 +2697,7 @@ fn read_authorizer_ctx_multi_user_single_user_tenancy_denies_tagged_default_owne
     for tag in ["role:owner", "role:admin"] {
         let authz = RbacReadAuthorizer::new(RbacConfig {
             enabled: true,
-            tenancy: Some(TenancyMode::multi_user(["human:owner"], BTreeMap::new())),
+            roster: Some(StoreRoster::new(["human:owner"], BTreeMap::new())),
             ..RbacConfig::default()
         });
         let read = mk_read(tag);
@@ -2718,10 +2724,11 @@ fn rbac_read_authorizer_node_tag_entries_target_parity_and_blank_ids() {
     };
 
     let store = in_memory_store();
+    store.seed_owner("human:alice").unwrap();
     ensure_store_members_table(&store).expect("ensure store_members");
     ensure_channel_acl_table(&store).expect("ensure channel_acls");
     let now = store.now_ms();
-    let boot = TenancyMode::multi_user(["human:alice"], BTreeMap::new());
+    let boot = StoreRoster::new(["human:alice"], BTreeMap::new());
     let alice_tctx = TrustedContext::for_turn("human:alice", "human:alice", None, false, boot);
     for (principal, role, status) in [
         ("human:alice", StoreMemberRole::Owner, StoreMemberStatus::Active),

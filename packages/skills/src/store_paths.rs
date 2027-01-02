@@ -456,6 +456,7 @@ mod tests {
     #[test]
     fn sync_plugin_skills_registers_and_prunes_on_disable() {
         let tmp = tempfile::tempdir().expect("tempdir");
+        impromptu_store::seed_store_owner_path(tmp.path().join("store.db"), "human:owner").unwrap();
         let store = impromptu_store::open_store_path(tmp.path().join("store.db")).expect("open");
         let caller = impromptu_core::state::human_caller();
 

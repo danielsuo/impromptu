@@ -822,6 +822,7 @@ async fn r1_regression_gates_warn_pct_cwd_cron_dedupe_and_agent_human_backfill()
     };
 
     let store = impromptu_store::in_memory_store();
+    store.seed_owner("human:alice").unwrap();
     let agent = Caller::agent("worker").unwrap();
     let human = Caller::human("alice").unwrap();
     let t_min0 = 1_766_361_600_000i64; // 2025-12-22T00:00:00Z exact minute boundary
@@ -3600,19 +3601,20 @@ async fn m1_3_post_fix_promoted_60s_debounced_recheck_coalesces_bounds_concurren
 
     let tmp = tempdir().unwrap();
     let store = in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     let human = Caller::new("human:owner");
     let t0 = 1_798_100_000_000i64;
 
     let set_promoted_rev = |rev: u64| {
         let ver = store
-            .node_get("state:human:owner:flywheel.promote_train.state")
+            .node_get("state:store:flywheel.promote_train.state")
             .unwrap()
             .map(|n| n.version);
         store
             .node_put(
                 &human,
                 NodePutReq {
-                    id: Some("state:human:owner:flywheel.promote_train.state".into()),
+                    id: Some("state:store:flywheel.promote_train.state".into()),
                     tags: vec!["state".into(), "flywheel".into()],
                     body: json!({"last_promoted_rev": rev}),
                     expected_version: ver,
@@ -5860,6 +5862,7 @@ async fn self_auto_triage_human_owner_under_protected_writes_stamps_caller_actor
 
     // 3. Running sync_once as `human:owner` under ProtectedWrites + LandingGate + schemas promotes
     //    all 4 untouched low-risk bindings and dispatches strictly 3 at P3 with zero errors.
+    store.seed_owner(&human.principal).unwrap();
     let human_pipe = FlywheelPipeline::new(
         store.clone(),
         human.clone(),
@@ -7101,6 +7104,7 @@ fn s2a_flywheel_canonical_decisions_and_lead_first_sla() {
     use impromptu_store::{format_state_node_id, in_memory_store, NodePutReq};
 
     let store = in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     let fw = Caller::new("agent:flywheel");
     let owner = Caller::human("owner").unwrap();
     let t0 = 1_800_000_500_000i64;
@@ -7346,8 +7350,8 @@ fn s2a_flywheel_canonical_decisions_and_lead_first_sla() {
 
     // reconcile_lane_stop_escalations reads PromoteTrainState & MergeTrainState, skips overridden
     // culprits, escalates baseline_red after 15m, and cancels once cleared.
-    let prom_id = format_state_node_id(&fw.principal, STATE_PROMOTE_TRAIN_KEY).unwrap();
-    let merge_id = format_state_node_id(&fw.principal, STATE_MERGE_TRAIN_KEY).unwrap();
+    let prom_id = format_state_node_id(impromptu_store::STORE_PRINCIPAL, STATE_PROMOTE_TRAIN_KEY).unwrap();
+    let merge_id = format_state_node_id(impromptu_store::STORE_PRINCIPAL, STATE_MERGE_TRAIN_KEY).unwrap();
     let prom_st = PromoteTrainState {
         blocked_culprit_cl: Some(77),
         overridden_culprit_rev: Some(77),
@@ -7355,7 +7359,7 @@ fn s2a_flywheel_canonical_decisions_and_lead_first_sla() {
     };
     store
         .node_put(
-            &fw,
+            &owner,
             NodePutReq {
                 id: Some(prom_id),
                 tags: vec!["state".into()],
@@ -7378,7 +7382,7 @@ fn s2a_flywheel_canonical_decisions_and_lead_first_sla() {
     };
     store
         .node_put(
-            &fw,
+            &owner,
             NodePutReq {
                 id: Some(merge_id.clone()),
                 tags: vec!["state".into()],
@@ -7399,7 +7403,7 @@ fn s2a_flywheel_canonical_decisions_and_lead_first_sla() {
     };
     store
         .node_put(
-            &fw,
+            &owner,
             NodePutReq {
                 id: Some(merge_id),
                 tags: vec!["state".into()],
@@ -7527,6 +7531,7 @@ fn s2a_r1_episode_stability_reopen_and_triage_edge_cases() {
     use std::sync::{Arc, RwLock};
 
     let store = in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     store
         .update_protected_writes(|pw| {
             pw.mutable_tag_prefixes.push("attention:".into());
@@ -7536,7 +7541,7 @@ fn s2a_r1_episode_stability_reopen_and_triage_edge_cases() {
     let fw = Caller::new("agent:flywheel");
     let owner = Caller::human("owner").unwrap();
     let cfg = FlywheelConfig::default();
-    let train = PromoteTrain::new(store.clone(), fw.clone(), Arc::new(RwLock::new(cfg.clone())));
+    let train = PromoteTrain::new(store.clone(), owner.clone(), Arc::new(RwLock::new(cfg.clone())));
     let t0 = 1_800_002_000_000i64;
     let five_m = 5 * 60 * 1_000i64;
 
@@ -7558,10 +7563,10 @@ fn s2a_r1_episode_stability_reopen_and_triage_edge_cases() {
             )
             .unwrap();
     }
-    let prom_id = format_state_node_id(&fw.principal, STATE_PROMOTE_TRAIN_KEY).unwrap();
+    let prom_id = format_state_node_id(impromptu_store::STORE_PRINCIPAL, STATE_PROMOTE_TRAIN_KEY).unwrap();
     store
         .node_put(
-            &fw,
+            &owner,
             NodePutReq {
                 id: Some(prom_id.clone()),
                 tags: vec!["state".into(), "flywheel".into()],
@@ -7588,7 +7593,7 @@ fn s2a_r1_episode_stability_reopen_and_triage_edge_cases() {
     // Clear promote culprit before testing submit lane episodes.
     store
         .node_put(
-            &fw,
+            &owner,
             NodePutReq {
                 id: Some(prom_id),
                 tags: vec!["state".into(), "flywheel".into()],

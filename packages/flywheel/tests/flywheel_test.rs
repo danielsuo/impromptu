@@ -2393,6 +2393,7 @@ fn protected_writes_blocks_agent_plugin_channel_spoof_and_allows_human_task_migr
             ],
         )
         .unwrap();
+    store.seed_owner(&alice.principal).unwrap();
     consolidate_main_channel(&store).unwrap();
     assert!(store.node_get("task-pre").unwrap().unwrap().has_tag("channel:main"));
     assert!(store.node_get("msg-pre-reply").unwrap().unwrap().has_tag("channel:main"));
@@ -2616,6 +2617,7 @@ fn protected_writes_blocks_agent_plugin_channel_spoof_and_allows_human_task_migr
     // `sync_store_channel` as `human_caller()` can update the `store`-owned channel node cleanly
     // (preserving its stored owner via `OMITTED_ACTOR`), while `agent:rogue` is denied.
     let hidden_cfg = FlywheelConfig { show_in_chat: false, ..Default::default() };
+    store.seed_owner("human:owner").unwrap();
     assert!(sync_store_channel(&store, &rogue, &hidden_cfg, &ChannelSyncReq::default()).is_err());
     sync_store_channel(&store, &human_caller(), &hidden_cfg, &ChannelSyncReq::default())
         .expect("human_caller sync_store_channel updates store-owned channel node");
@@ -2691,6 +2693,7 @@ async fn oop_store_host_hello_backfills_human_tagged_tasks_over_armed_socket() {
             })
         }
     }
+    impromptu_store::seed_store_owner(mem.as_ref(), "human:owner").unwrap();
     let opener: Arc<dyn impromptu_store::rpc_server::StoreServerOpener> =
         Arc::new(SharedHookedMem { backend: mem, hooks });
     let srv_sock = sock_path.clone();
@@ -3014,6 +3017,7 @@ fn channel_populator_and_backfill_do_not_duplicate_wake_router_wakes() {
         .unwrap();
     let hooks = StoreHooks::new("default", backend.clone(), hooks_ctx).unwrap();
     let store = Store::from_backend_unhooked(backend).with_hooks(hooks);
+    store.seed_owner("human:admin").unwrap();
     configure_test_swarm_store(&store);
 
     let admin = Caller::human("admin").unwrap();
@@ -3123,6 +3127,7 @@ fn channel_populator_and_backfill_do_not_duplicate_wake_router_wakes() {
     //    rewrites committed as `store` principal) -> 0 wakes!
     store.install_hook_plugin(&ChannelPopulator::default()).unwrap();
     let before_hook_backfill = store.head_seq().unwrap();
+    store.seed_owner("human:owner").unwrap();
     store
         .node_put(
             &human_caller(),
@@ -4365,6 +4370,7 @@ async fn flywheel_scope_excludes_cos_other_repo_and_non_flywheel_tasks() {
     let mut cfg = train_test_cfg();
     cfg.scope_repos = vec!["impromptu".into()];
     let store = Store::from_backend(Arc::new(MemoryBackend::new()));
+    store.seed_owner("human:owner").unwrap();
     store.install_hook_plugin(&LandingGate::new(cfg.clone())).unwrap();
     store.install_hook_plugin(&ChannelPopulator::new(cfg.clone())).unwrap();
 
@@ -5359,7 +5365,7 @@ impl IntegrationWorkspaceOps for BaselineVerifyOps {
                 touched_files: touched_files.to_vec(),
             });
             if let Some(store) = self.observe_store.lock().unwrap().clone() {
-                let state_id = format!("state:human:owner:{STATE_MERGE_TRAIN_KEY}");
+                let state_id = format!("state:store:{STATE_MERGE_TRAIN_KEY}");
                 let active = store
                     .node_get(&state_id)
                     .ok()
@@ -6841,7 +6847,7 @@ async fn merge_train_recovers_stale_active_prep_on_boot_and_idempotent_already_s
     let store = store_with_flywheel(cfg.clone());
 
     // Pre-populate both Lane 2 state and stale Lane 1 active_prep simulating a hard crash.
-    let promote_id = format!("state:human:owner:{STATE_PROMOTE_TRAIN_KEY}");
+    let promote_id = format!("state:store:{STATE_PROMOTE_TRAIN_KEY}");
     let promote_state = PromoteTrainState {
         last_promoted_rev: 800,
         ..Default::default()
@@ -6858,7 +6864,7 @@ async fn merge_train_recovers_stale_active_prep_on_boot_and_idempotent_already_s
         )
         .unwrap();
 
-    let merge_id = format!("state:human:owner:{STATE_MERGE_TRAIN_KEY}");
+    let merge_id = format!("state:store:{STATE_MERGE_TRAIN_KEY}");
     let stale_state = MergeTrainState {
         next_batch_seq: 4,
         active_prep: Some(ActivePrepState {
@@ -7603,7 +7609,7 @@ async fn merge_train_prepares_at_head_ahead_of_stale_promote_base_and_enforces_m
             .node_put(
                 &Caller::new("human:owner"),
                 NodePutReq {
-                    id: Some(format!("state:human:owner:{STATE_PROMOTE_TRAIN_KEY}")),
+                    id: Some(format!("state:store:{STATE_PROMOTE_TRAIN_KEY}")),
                     tags: vec!["state".into(), "flywheel".into()],
                     body: serde_json::to_value(&state).unwrap(),
                     expected_version: None,
@@ -7800,7 +7806,7 @@ async fn merge_train_prepare_failure_records_bounded_error_backs_off_and_clears_
     }
 
     // Verify `last_error` is already cleared once assembly succeeds (while verifying is running).
-    let merge_id = format!("state:human:owner:{STATE_MERGE_TRAIN_KEY}");
+    let merge_id = format!("state:store:{STATE_MERGE_TRAIN_KEY}");
     let store_hook = store.clone();
     let merge_id_hook = merge_id.clone();
     let cleared_during_verify = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -9780,6 +9786,7 @@ async fn store_channel_binds_only_genuine_open_unlinked_feedback_without_mention
     hooks_ctx.install(&LandingGate::new(cfg.clone())).unwrap();
     let hooks = StoreHooks::new("default", backend.clone(), hooks_ctx).unwrap();
     let store = Store::from_backend_unhooked(backend).with_hooks(hooks);
+    store.seed_owner("human:owner").unwrap();
     configure_test_swarm_store(&store);
 
     let owner = human_caller();
@@ -10167,6 +10174,7 @@ async fn store_channel_prunes_stale_and_malformed_bindings_idempotently() {
     hooks_ctx.install(&LandingGate::new(cfg.clone())).unwrap();
     let hooks = StoreHooks::new("default", backend.clone(), hooks_ctx).unwrap();
     let store = Store::from_backend_unhooked(backend).with_hooks(hooks);
+    store.seed_owner("human:owner").unwrap();
     configure_test_swarm_store(&store);
 
     let owner = human_caller();
@@ -10488,6 +10496,7 @@ async fn trusted_owners_rejects_agent_author_spoof_and_landing_gate_blocks_bindi
         )
         .unwrap();
 
+    store.seed_owner("human:owner").unwrap();
     let pipe = FlywheelPipeline::new(
         store.clone(),
         human_caller(),
@@ -11134,6 +11143,7 @@ async fn trusted_owners_handles_human_owner_case_normalized_principals_and_stays
     );
 
     let (gh_peer, _gh_host) = spawn_github_tools_peer(&store, "org/repo", &gh_base, &tok);
+    store.seed_owner("human:owner").unwrap();
     let pipe1 = FlywheelPipeline::new(
         store.clone(),
         human_caller(),
@@ -12931,6 +12941,7 @@ async fn flywheel_and_github_reply_edges_pass_live_swarm_before_commit_hook() {
     hooks_ctx.install(&LandingGate::new(cfg.clone())).unwrap();
     let hooks = StoreHooks::new("default", backend.clone(), hooks_ctx).unwrap();
     let store = Store::from_backend_unhooked(backend).with_hooks(hooks);
+    store.seed_owner("human:owner").unwrap();
 
     // Confirm live `Swarm` `store.commit.before` vetoes retired `reply_to` PutEdge writes.
     let veto = store
@@ -13573,7 +13584,7 @@ async fn merge_train_global_failure_clears_active_prep_and_enforces_durable_back
         ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<StackCandidateOutcome, String>>
         {
             Box::pin(async move {
-                let state_id = format!("state:human:owner:{STATE_MERGE_TRAIN_KEY}");
+                let state_id = format!("state:store:{STATE_MERGE_TRAIN_KEY}");
                 let base = self
                     .store
                     .node_get(&state_id)
@@ -13630,7 +13641,7 @@ async fn merge_train_global_failure_clears_active_prep_and_enforces_durable_back
         .node_put(
             &Caller::new("human:owner"),
             NodePutReq {
-                id: Some(format!("state:human:owner:{STATE_PROMOTE_TRAIN_KEY}")),
+                id: Some(format!("state:store:{STATE_PROMOTE_TRAIN_KEY}")),
                 tags: vec!["state".into(), "flywheel".into()],
                 body: serde_json::to_value(PromoteTrainState {
                     last_promoted_rev: 100,
@@ -15641,7 +15652,7 @@ fn store_principal_promote_train_preserves_concurrent_owner_pause_and_rev() {
     assert!(resume_resp.ok);
     let owner_pt: PromoteTrainState = serde_json::from_value(
         store
-            .node_get(&format_state_node_id("human:owner", STATE_PROMOTE_TRAIN_KEY).unwrap())
+            .node_get(&format_state_node_id("store", STATE_PROMOTE_TRAIN_KEY).unwrap())
             .unwrap()
             .unwrap()
             .body,
@@ -15685,6 +15696,8 @@ fn r2_train_merge_preserves_refailed_culprit_and_backoff_non_owner_operators_and
         let hooks = StoreHooks::new("default", backend.clone(), hooks_ctx).unwrap();
         let s = Store::from_backend_unhooked(backend).with_hooks(hooks);
         configure_test_swarm_store(&s);
+        s.seed_owner("human:owner").unwrap();
+        s.seed_owner("human:ops").unwrap();
         s
     };
 
@@ -15726,7 +15739,7 @@ fn r2_train_merge_preserves_refailed_culprit_and_backoff_non_owner_operators_and
     // Daemon absorbs override (override_culprit_seq=1), re-runs rev 777, and 777 fails AGAIN.
     let owner_after_override: PromoteTrainState = serde_json::from_value(
         policy_store
-            .node_get(&format_state_node_id("human:owner", STATE_PROMOTE_TRAIN_KEY).unwrap())
+            .node_get(&format_state_node_id("store", STATE_PROMOTE_TRAIN_KEY).unwrap())
             .unwrap()
             .unwrap()
             .body,
@@ -15805,7 +15818,7 @@ fn r2_train_merge_preserves_refailed_culprit_and_backoff_non_owner_operators_and
     .unwrap();
     let owner_after_kick: MergeTrainState = serde_json::from_value(
         policy_store
-            .node_get(&format_state_node_id("human:owner", STATE_MERGE_TRAIN_KEY).unwrap())
+            .node_get(&format_state_node_id("store", STATE_MERGE_TRAIN_KEY).unwrap())
             .unwrap()
             .unwrap()
             .body,
@@ -15918,7 +15931,7 @@ fn r2_train_merge_preserves_refailed_culprit_and_backoff_non_owner_operators_and
     assert_eq!(unparked_canary.body["unpark_by"], "human:ops");
     assert_eq!(unparked_canary.body["unpark_epoch"], 1);
 
-    // --- P1-4b: Direct in-proc non-owner `human:ops` (`is_trusted_host = false`) on a
+    // --- P1-4b: Direct in-proc co-owner `human:ops` (`is_trusted_host = false`) on a
     //     `ProtectedWrites` policy-enforced Store succeeds for `exec_train_control` & dispatch. ---
     for direct_req in [
         json!({ "action": "pause_train", "lane": "both", "reason": "ops direct pause" }),
@@ -15941,13 +15954,16 @@ fn r2_train_merge_preserves_refailed_culprit_and_backoff_non_owner_operators_and
 
     // --- P1-4c: Soft-deleted state/policy nodes (`deleted = true`, `version >= 2`) do not wedge CAS. ---
     let pause_state_id = "policy:swarm.task_dispatch.pause".to_string();
-    let mt_state_id = format_state_node_id("human:owner", STATE_MERGE_TRAIN_KEY).unwrap();
-    let pt_state_id = format_state_node_id("human:owner", STATE_PROMOTE_TRAIN_KEY).unwrap();
+    let mt_state_id = format_state_node_id("store", STATE_MERGE_TRAIN_KEY).unwrap();
+    let pt_state_id = format_state_node_id("store", STATE_PROMOTE_TRAIN_KEY).unwrap();
+    policy_store.seed_owner("human:owner").unwrap();
     for sid in [&pause_state_id, &mt_state_id, &pt_state_id] {
         let cur = policy_store.node_get(sid).unwrap().unwrap();
         assert!(cur.version >= 1);
+        let del_caller =
+            if sid == &pause_state_id { Caller::new("human:owner") } else { Caller::store() };
         policy_store
-            .node_delete(&Caller::new("human:owner"), sid, Some(cur.version))
+            .node_delete(&del_caller, sid, Some(cur.version))
             .unwrap();
         assert!(policy_store.node_get(sid).unwrap().is_none());
     }
@@ -17297,6 +17313,7 @@ async fn owner_scoped_feedback_auto_accepts_only_authenticated_owner_and_scopes_
         )
         .unwrap();
 
+    store.seed_owner("human:owner").unwrap();
     let pipe = FlywheelPipeline::new(
         store.clone(),
         owner.clone(),
@@ -17410,7 +17427,7 @@ async fn m0_2_multi_user_flywheel_trusted_authors_and_dispatch_pause_policy_tran
     assert_eq!(mu_alice, vec!["human:alice".to_string()]);
 
     // StoreChannelSource on a MultiUser store trusts human:alice (instance_owner), not human:bob.
-    let mu_store = impromptu_store::in_memory_store().with_multi_user(true).unwrap();
+    let mu_store = impromptu_store::in_memory_store();
     let alice = Caller::human("alice").unwrap();
     let bob = Caller::human("bob").unwrap();
     mu_store
@@ -17470,12 +17487,13 @@ async fn m0_2_multi_user_flywheel_trusted_authors_and_dispatch_pause_policy_tran
     let su_store = impromptu_store::in_memory_store();
     let legacy_id =
         format_state_node_id(DEFAULT_HUMAN_PRINCIPAL, "swarm.task_dispatch.pause").unwrap();
+    su_store.seed_owner(DEFAULT_HUMAN_PRINCIPAL).unwrap();
     su_store
         .node_put(
-            &human_caller(),
+            &Caller::store(),
             NodePutReq {
-                id: Some(legacy_id.clone()),
-                tags: vec!["state".into()],
+                id: Some(POLICY_TASK_DISPATCH_PAUSE_ID.into()),
+                tags: vec!["kind:policy".into()],
                 body: json!({ "paused": true, "reason": "legacy pause" }),
                 expected_version: None,
             },
@@ -17686,12 +17704,12 @@ async fn store_channel_source_poll_uses_effective_tenancy_for_store_members() {
         }
         reset_counts();
         let t_alice = poll_trust(source_alice.poll(&probe).await.unwrap());
-        assert!(t_alice["fb-owner"]);
-        assert!(t_alice["fb-owner-alice-author"]);
+        assert!(!t_alice["fb-owner"]);
+        assert!(!t_alice["fb-owner-alice-author"]);
         assert!(t_alice["fb-alice"]);
         assert!(!t_alice["fb-bob"]);
         let t_none = poll_trust(source_none.poll(&probe).await.unwrap());
-        assert!(t_none["fb-owner"]);
+        assert!(!t_none["fb-owner"]);
         assert!(!t_none["fb-owner-alice-author"]);
         assert!(!t_none["fb-alice"]);
         assert!(!t_none["fb-bob"]);
@@ -17718,7 +17736,6 @@ async fn store_channel_source_poll_uses_effective_tenancy_for_store_members() {
             &CommitMeta::default(),
         )
         .unwrap();
-    assert_eq!(backing.is_multi_user(), Ok(false));
 
     reset_counts();
     let mu_alice = poll_trust(source_alice.poll(&probe).await.unwrap());
@@ -17744,13 +17761,14 @@ async fn store_channel_source_poll_uses_effective_tenancy_for_store_members() {
     let err = source_alice.poll(&probe).await.unwrap_err();
     assert!(err.contains("E_PERMISSION_DENIED"), "{err}");
 
-    backing.set_multi_user(true).unwrap();
+    // ADR 0001: no store:meta short-circuit; clearing the fault restores polling.
+    deny_members_query.store(false, Ordering::SeqCst);
     reset_counts();
     let sc_alice = poll_trust(source_alice.poll(&probe).await.unwrap());
     assert!(!sc_alice["fb-owner"]);
     assert!(sc_alice["fb-alice"]);
     assert!(!sc_alice["fb-bob"]);
-    assert_eq!(members_queries.load(Ordering::SeqCst), 0);
+    assert_eq!(members_queries.load(Ordering::SeqCst), 1);
     assert_eq!(ddl_calls.load(Ordering::SeqCst), 0);
 }
 
@@ -19486,7 +19504,7 @@ async fn promote_train_merge_train_drain_skips_stale_non_drainable_non_binary_an
     );
     let owner_train = PromoteTrain::with_runners(
         owner_store.clone(),
-        Caller::new("human:owner"),
+        Caller::store(),
         Arc::new(std::sync::RwLock::new(cfg)),
         owner_runner.clone(),
         owner_runner.clone(),
@@ -19570,24 +19588,29 @@ async fn promote_train_merge_train_drain_skips_stale_non_drainable_non_binary_an
             store_mt_ver,
         )
         .unwrap();
-    let (_, owner_mt_ver2) = owner_train.load_merge_train_state().unwrap();
-    owner_train
-        .save_merge_train_state(
-            &MergeTrainState {
-                next_batch_seq: 71,
-                updated_at_ms: t_cleared + 5_000,
-                control_seq: 2,
-                active_prep: Some(ActivePrepState {
-                    batch_id: 71,
-                    base_rev: Some(601),
-                    phase: "submitting".into(),
-                    candidate_task_ids: vec!["t-stale-mirror".into()],
-                    pid: std::process::id(),
-                    started_at_ms: t_cleared - 1_000,
-                }),
-                ..Default::default()
+    owner_store
+        .node_put(
+            &Caller::new("human:owner"),
+            NodePutReq {
+                id: Some(format!("state:human:owner:{STATE_MERGE_TRAIN_KEY}")),
+                tags: vec!["state".into()],
+                body: serde_json::to_value(MergeTrainState {
+                    next_batch_seq: 71,
+                    updated_at_ms: t_cleared + 5_000,
+                    control_seq: 2,
+                    active_prep: Some(ActivePrepState {
+                        batch_id: 71,
+                        base_rev: Some(601),
+                        phase: "submitting".into(),
+                        candidate_task_ids: vec!["t-stale-mirror".into()],
+                        pid: std::process::id(),
+                        started_at_ms: t_cleared - 1_000,
+                    }),
+                    ..Default::default()
+                })
+                .unwrap(),
+                expected_version: None,
             },
-            owner_mt_ver2,
         )
         .unwrap();
     assert!(
@@ -21738,7 +21761,7 @@ async fn promote_train_preserves_pending_restart_across_flywheel_control_and_hon
     })));
     let train = PromoteTrain::with_runners(
         store.clone(),
-        Caller::new("human:owner"),
+        Caller::store(),
         Arc::clone(&cfg_arc),
         runner.clone(),
         runner.clone(),
@@ -21778,7 +21801,7 @@ async fn promote_train_preserves_pending_restart_across_flywheel_control_and_hon
     let pause_resp = ctl(ControlAction::PauseTrain, Some("inspect restart"), "op-restart-pause");
     assert!(pause_resp.changed);
     assert_eq!(train.run_promote_once().await.unwrap(), PromoteStepOutcome::Idle);
-    let (st_paused, _) = train.load_state().unwrap();
+    let st_paused: PromoteTrainState = serde_json::from_value(store.node_get("state:store:flywheel.promote_train.state").unwrap().unwrap().body).unwrap();
     assert!(st_paused.paused);
     assert_eq!(
         st_paused.pending_restart.as_ref().map(|p| p.target_rev),

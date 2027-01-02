@@ -17,7 +17,7 @@ use super::tokens::{
 use super::{effective_controller_state, node_visibility_markers};
 use crate::backend::{
     apply_json_merge_patch, epoch_now_ms, has_create_if_absent_node_pre, is_actor_principal,
-    is_human_principal, is_multi_user_backend, is_store_principal, node_has_tag_ci,
+    is_human_principal, is_store_principal, node_has_tag_ci,
     node_is_active_owner, node_is_revoked, normalize_filter_tags, normalize_tags, opt_trimmed_str,
     read_active_backend_node, resolve_store_members_caller_auth_with_revocation, tags_match_query,
     validate_id, validate_snapshot_reads, ClockFn, CommitError, CommitOp, CommitPrivilege,
@@ -865,7 +865,6 @@ pub fn check_backend_targeted_read(
     rbac: &PolicyRbacDoc,
     principal: &str,
     is_human: bool,
-    multi_user: bool,
     req: &StoreRead,
 ) -> Result<bool, String> {
     let p = principal.trim();
@@ -880,7 +879,6 @@ pub fn check_backend_targeted_read(
     let ctx = ReadAuthContext {
         principal: p.to_string(),
         is_human,
-        multi_user,
     };
     let resolved = resolve_read_subject(&ctx, rbac, Some(rf))?;
     let subj = ScopeSubject {
@@ -2273,26 +2271,22 @@ fn check_human_scope_owner_sync(
             a.privilege == CommitPrivilege::Owner
         }
         None => {
-            if is_multi_user_backend(backend).map_err(|e| ScopeError::Backend(e.to_string()))? {
-                if caller.trim().eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
-                    return Err(ScopeError::OwnerRequired(format!(
-                        "caller '{caller}' cannot modify owner-protected policy node '{nid}' in scope '{scope_id}'"
-                    )));
-                }
-                let active_owner = caller_node.as_ref().is_some_and(node_is_active_owner);
-                if !active_owner
-                    && caller_node
-                        .as_ref()
-                        .is_some_and(|n| node_has_tag_ci(n, "role:guest"))
-                {
-                    return Err(ScopeError::OwnerRequired(format!(
-                        "caller '{caller}' is not an active member and cannot modify '{nid}'"
-                    )));
-                }
-                active_owner
-            } else {
-                true
+            if caller.trim().eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+                return Err(ScopeError::OwnerRequired(format!(
+                    "caller '{caller}' cannot modify owner-protected policy node '{nid}' in scope '{scope_id}'"
+                )));
             }
+            let active_owner = caller_node.as_ref().is_some_and(node_is_active_owner);
+            if !active_owner
+                && caller_node
+                    .as_ref()
+                    .is_some_and(|n| node_has_tag_ci(n, "role:guest"))
+            {
+                return Err(ScopeError::OwnerRequired(format!(
+                    "caller '{caller}' is not an active member and cannot modify '{nid}'"
+                )));
+            }
+            active_owner
         }
     };
     let read: &StoreReadFn<'_> = &|r| backend.read(r);
@@ -4387,7 +4381,6 @@ mod tests {
     #[test]
     fn check_human_scope_owner_sync_empty_roster_multi_user_direct() {
         let store = Store::from_backend(Arc::new(MemoryBackend::new()));
-        store.set_multi_user(true).unwrap();
         for (id, tags) in [
             ("human:owner", vec!["role:owner".to_string()]),
             ("human:OWNER", vec!["role:owner".to_string()]),

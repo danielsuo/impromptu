@@ -6,9 +6,9 @@
 //! environments, `Context::trusted()`, prompts, or logs.
 
 use impromptu_core::state::{
-    canonical_caller_principal, is_actor_principal, is_effective_multi_user_backend,
+    canonical_caller_principal, is_actor_principal,
     is_human_principal, is_store_principal, redact_uri_passwords_in_text,
-    validate_multi_user_principal, Node, StoreBackend, StoreRead, StoreReadResult,
+    validate_caller_principal, Node, StoreBackend, StoreRead, StoreReadResult,
 };
 use impromptu_core::Context;
 use impromptu_store::policy::owned_agent_namespace_owner;
@@ -530,11 +530,8 @@ pub fn mint_attenuated_child_token(
             parent.actor()
         ));
     }
-    if actor != parent.actor()
-        && !is_human_principal(&actor)
-        && is_effective_multi_user_backend(parent_store.backend().as_ref())?
-    {
-        validate_multi_user_principal("actor", &actor)?;
+    if actor != parent.actor() && !is_human_principal(&actor) {
+        validate_caller_principal("actor", &actor)?;
         let parent_is_human = is_human_principal(parent.actor());
         let parent_owner = if parent_is_human {
             Some(parent.actor().to_string())

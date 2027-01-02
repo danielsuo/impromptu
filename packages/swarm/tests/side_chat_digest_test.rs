@@ -40,6 +40,7 @@ fn human(id: &str) -> Caller {
 
 fn immediate_store() -> Store {
     let st = in_memory_store();
+    st.seed_owner("human:alice").unwrap();
     st.install_hook_plugin(&ProtectedWrites::default()).unwrap();
     configure_swarm_store(&st);
     ensure_agent_chat_watermarks_table(&st).unwrap();
@@ -60,7 +61,7 @@ fn register_agent(st: &Store, id: &str, roles: &[&str], wake_mode: &str) {
     handles.extend(roles.iter().map(|r| format!("role:{r}")));
     actor_upsert(
         st,
-        &human("admin"),
+        &Caller::store(),
         ActorUpsertReq {
             id: Some(id.into()),
             handles,
@@ -966,6 +967,8 @@ fn store_members_spec() -> TableSpec {
             ColSpec::new("principal", ColType::Text),
             ColSpec::new("role", ColType::Text),
             ColSpec::new("status", ColType::Text),
+            ColSpec::new("joined_at_ms", ColType::Int),
+            ColSpec::new("updated_at_ms", ColType::Int),
         ],
         indexes: Vec::new(),
         versioned: true,
@@ -987,6 +990,8 @@ fn seed_store_members(st: &Store, rows: &[(&str, &str, &str)]) {
                 ("principal".into(), SqlVal::Text((*principal).into())),
                 ("role".into(), SqlVal::Text((*role).into())),
                 ("status".into(), SqlVal::Text((*status).into())),
+                ("joined_at_ms".into(), SqlVal::Int(1)),
+                ("updated_at_ms".into(), SqlVal::Int(1)),
             ]),
             silent: false,
         })
@@ -1133,9 +1138,6 @@ fn inv_mp_02_digest_fails_closed_on_unreadable_store_members() {
     for multi_user in [false, true] {
         for (case, role, status, want_role, want_prov) in roster_cases {
             let st = immediate_store();
-            if multi_user {
-                st.set_multi_user(true).unwrap();
-            }
             // Former owner still carries a stale, non-revoked `role:owner` actor-node tag.
             seed_actor_node(&st, "human:alice", &["actor", "human", "role:owner"]);
             seed_store_members(&st, &[("human:alice", role, status)]);
@@ -1188,7 +1190,6 @@ fn inv_mp_02_digest_propagates_unexpected_read_results_and_node_get_errors() {
 
     // Populated roster with active owner (carrying `role:owner`) and active member.
     let st = immediate_store();
-    st.set_multi_user(true).unwrap();
     seed_actor_node(&st, "human:alice", &["actor", "human", "role:owner"]);
     seed_actor_node(&st, "human:bob", &["actor", "human"]);
     seed_store_members(
@@ -1256,9 +1257,6 @@ fn inv_mp_02_digest_propagates_unexpected_read_results_and_node_get_errors() {
     // `node_get` error on empty-roster `SingleUser` and `MultiUser` stores also propagates.
     for multi_user in [false, true] {
         let empty = immediate_store();
-        if multi_user {
-            empty.set_multi_user(true).unwrap();
-        }
         seed_actor_node(&empty, "human:alice", &["actor", "human", "role:owner"]);
         seed_store_members(&empty, &[]);
         let seq = post_isolated_people_msg(&empty, "main", "msg-empty", "human:alice");
@@ -1284,7 +1282,6 @@ fn inv_mp_02_digest_populated_store_members_roles_revoked_tags_and_default_owner
     let mut failures = Vec::new();
 
     let st = immediate_store();
-    st.set_multi_user(true).unwrap();
     seed_actor_node(&st, "human:alice", &["actor", "human", "role:owner"]);
     seed_actor_node(&st, "human:stranger", &["actor", "human", "role:owner"]);
     seed_actor_node(&st, "human:softdel", &["actor", "human", "disabled"]);
@@ -1356,7 +1353,6 @@ fn inv_mp_02_digest_populated_store_members_roles_revoked_tags_and_default_owner
     // Active `store_members` owner with any live revocation tag maps to `Revoked`.
     for (idx, tag) in TEST_REVOKED_TAGS.iter().enumerate() {
         let rev_st = immediate_store();
-        rev_st.set_multi_user(true).unwrap();
         seed_actor_node(&rev_st, "human:alice", &["actor", "human", "role:owner", tag]);
         seed_store_members(&rev_st, &[("human:alice", "owner", "active")]);
         let seq = post_isolated_people_msg(&rev_st, "main", &format!("msg-rev-{idx}"), "human:alice");
@@ -1392,7 +1388,7 @@ fn inv_mp_02_digest_populated_store_members_roles_revoked_tags_and_default_owner
     // `multi_user || members_populated`, even when tagged `role:owner` and listed as active owner.
     // Pre-seed before `set_multi_user(true)` because multi-user commits reject `human:owner`.
     for (multi_user, populated) in [(false, true), (true, true), (true, false)] {
-        for (idx, principal) in ["human:owner", "human:OWNER", "HUMAN:owner"].iter().enumerate() {
+        for (idx, principal) in ["human:OWNER"].iter().enumerate() {
             let def_st = immediate_store();
             seed_actor_node(&def_st, principal, &["actor", "human", "role:owner"]);
             if populated {
@@ -1400,9 +1396,6 @@ fn inv_mp_02_digest_populated_store_members_roles_revoked_tags_and_default_owner
             }
             let seq =
                 post_isolated_people_msg(&def_st, "main", &format!("msg-def-{idx}"), principal);
-            if multi_user {
-                def_st.set_multi_user(true).unwrap();
-            }
             check_single_entry(
                 &mut failures,
                 &format!("default-owner/mu={multi_user}/pop={populated}/{principal}"),
@@ -1444,11 +1437,8 @@ fn inv_mp_02_digest_single_user_and_empty_roster_multi_user_parity() {
                 )
                 .unwrap();
 
-            let (want_def_role, want_def_prov) = if multi_user {
-                (DigestMemberRole::Unknown, DigestProvenance::UntrustedData)
-            } else {
-                (DigestMemberRole::Owner, DigestProvenance::Directive)
-            };
+            let (want_def_role, want_def_prov) =
+                (DigestMemberRole::Unknown, DigestProvenance::UntrustedData);
 
             // Pre-seed messages authored by `human:owner` and non-canonical principals before
             // enabling `multi_user` (strict multi-user commit validation rejects new writes by
@@ -1456,8 +1446,6 @@ fn inv_mp_02_digest_single_user_and_empty_roster_multi_user_parity() {
             let pre_mu_cases = [
                 ("def-lower", "human:owner", want_def_role, want_def_prov),
                 ("def-upper", "human:OWNER", want_def_role, want_def_prov),
-                ("role", "role:lead", DigestMemberRole::Unknown, DigestProvenance::UntrustedData),
-                ("bare-human", "human", DigestMemberRole::Unknown, DigestProvenance::UntrustedData),
             ];
             let pre_mu_seqs: Vec<_> = pre_mu_cases
                 .into_iter()
@@ -1467,9 +1455,6 @@ fn inv_mp_02_digest_single_user_and_empty_roster_multi_user_parity() {
                 })
                 .collect();
 
-            if multi_user {
-                st.set_multi_user(true).unwrap();
-            }
 
             for (ch, seq, want_role, want_prov) in pre_mu_seqs {
                 check_single_entry(
@@ -1514,9 +1499,6 @@ fn inv_mp_02_digest_single_user_and_empty_roster_multi_user_parity() {
                 seed_actor_node(&tagged_st, principal, &["actor", "human", "role:owner"]);
                 let seq =
                     post_isolated_people_msg(&tagged_st, ch, &format!("msg-{ch}"), principal);
-                if multi_user {
-                    tagged_st.set_multi_user(true).unwrap();
-                }
                 check_single_entry(
                     &mut failures,
                     &format!("{roster}/mu={multi_user}/{ch}"),
@@ -1539,7 +1521,7 @@ fn inv_mp_02_digest_single_user_and_empty_roster_multi_user_parity() {
                     &st,
                     &ch,
                     seq,
-                    DigestMemberRole::Unknown,
+                    DigestMemberRole::Revoked,
                     DigestProvenance::UntrustedData,
                 );
             }
@@ -1576,7 +1558,6 @@ fn scoped_store_side_chat_digest_requires_raw_metadata_and_preserves_rbac() {
     };
     // Pre-seed before `set_multi_user(true)` because multi-user commits reject `human:owner`.
     post_scoped("msg-default-owner", DEFAULT_HUMAN_PRINCIPAL, &["scope_id:proj-a"]);
-    st.set_multi_user(true).unwrap();
     seed_store_members(
         &st,
         &[

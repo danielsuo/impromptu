@@ -10,7 +10,7 @@
 use crate::inbox::{
     InboxItemKind, InboxItemStatus, InboxNode, InboxSubjectEdge, INBOX_KIND_ELEVATION_REQUEST,
 };
-use crate::rbac::{InstructionProvenance, PrincipalRole, TenancyMode, TrustedContext};
+use crate::rbac::{InstructionProvenance, PrincipalRole, StoreRoster, TrustedContext};
 use crate::tool_access::tool_access_aod::{
     eval_tool_grants_at, is_tool_tier3_in_store, GrantEvalVerdict, SessionGrantCache,
 };
@@ -154,7 +154,7 @@ pub(crate) fn same_human_or_exact_principal(a: &str, b: &str) -> bool {
         && a.strip_prefix("human:").unwrap_or(a) == b.strip_prefix("human:").unwrap_or(b)
 }
 
-pub(crate) fn tenancy_has_human_owner(tenancy: &TenancyMode, principal: &str) -> bool {
+pub(crate) fn tenancy_has_human_owner(tenancy: &StoreRoster, principal: &str) -> bool {
     let p = principal.trim();
     if is_non_human_principal(p) {
         return false;
@@ -170,7 +170,7 @@ pub fn is_human_owner_directive(ctx: &TrustedContext) -> bool {
         && !is_non_human_principal(ctx.initiating_principal())
 }
 
-pub(crate) fn tenancy_has_human_admin(tenancy: &TenancyMode, principal: &str) -> bool {
+pub(crate) fn tenancy_has_human_admin(tenancy: &StoreRoster, principal: &str) -> bool {
     let p = principal.trim();
     if is_non_human_principal(p) {
         return false;
@@ -181,11 +181,11 @@ pub(crate) fn tenancy_has_human_admin(tenancy: &TenancyMode, principal: &str) ->
         || tenancy.role_for(&format!("human:{bare}")) == PrincipalRole::Admin
 }
 
-pub(crate) fn tenancy_has_human_owner_or_admin(tenancy: &TenancyMode, principal: &str) -> bool {
+pub(crate) fn tenancy_has_human_owner_or_admin(tenancy: &StoreRoster, principal: &str) -> bool {
     tenancy_has_human_owner(tenancy, principal) || tenancy_has_human_admin(tenancy, principal)
 }
 
-pub(crate) fn tenancy_has_human_member_or_above(tenancy: &TenancyMode, principal: &str) -> bool {
+pub(crate) fn tenancy_has_human_member_or_above(tenancy: &StoreRoster, principal: &str) -> bool {
     let p = principal.trim();
     if is_non_human_principal(p) {
         return false;
@@ -193,9 +193,7 @@ pub(crate) fn tenancy_has_human_member_or_above(tenancy: &TenancyMode, principal
     if tenancy_has_human_owner(tenancy, p) {
         return true;
     }
-    let TenancyMode::MultiUser { members, .. } = tenancy else {
-        return false;
-    };
+    let members = &tenancy.members;
     let bare = p.strip_prefix("human:").unwrap_or(p);
     let canon = format!("human:{bare}");
     members.iter().any(|(k, role)| {
@@ -204,9 +202,9 @@ pub(crate) fn tenancy_has_human_member_or_above(tenancy: &TenancyMode, principal
     })
 }
 
-pub(crate) fn tenancy_human_roster_bare(tenancy: &Option<TenancyMode>) -> BTreeSet<String> {
+pub(crate) fn tenancy_human_roster_bare(tenancy: &Option<StoreRoster>) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    if let Some(TenancyMode::MultiUser { owners, members }) = tenancy {
+    if let Some(StoreRoster { owners, members }) = tenancy {
         for raw in owners.iter().chain(members.keys()) {
             let p = raw.trim();
             if !is_non_human_principal(p) {
@@ -222,12 +220,11 @@ pub(crate) fn tenancy_human_roster_bare(tenancy: &Option<TenancyMode>) -> BTreeS
 
 /// True iff `ctx` is a direct untainted `Request` issued and acted upon by a `MultiUser` human `Admin`.
 pub(crate) fn is_human_admin_request(ctx: &TrustedContext) -> bool {
-    matches!(ctx.tenancy(), TenancyMode::MultiUser { .. })
-        && ctx.provenance() == InstructionProvenance::Request
+    ctx.provenance() == InstructionProvenance::Request
         && !is_non_human_principal(ctx.acting_principal())
         && !is_non_human_principal(ctx.initiating_principal())
         && same_human_or_exact_principal(ctx.acting_principal(), ctx.initiating_principal())
-        && tenancy_has_human_admin(ctx.tenancy(), ctx.acting_principal())
+        && tenancy_has_human_admin(ctx.roster(), ctx.acting_principal())
 }
 
 pub(crate) fn normalize_role_name(raw: &str) -> Result<String, String> {
@@ -523,10 +520,10 @@ impl OneShotDelegation {
         let action = validate_token("action", &self.action)?;
         let canon_agent = canonicalize_agent_principal("target_agent", raw_target)?;
         let bare_target = canon_agent.strip_prefix("agent:").unwrap_or(&canon_agent);
-        if issuer.tenancy().is_owner(raw_target)
-            || issuer.tenancy().is_owner(&canon_agent)
+        if issuer.roster().is_owner(raw_target)
+            || issuer.roster().is_owner(&canon_agent)
             || (!raw_target.starts_with("agent:")
-                && tenancy_has_human_owner(issuer.tenancy(), bare_target))
+                && tenancy_has_human_owner(issuer.roster(), bare_target))
         {
             return Err(format!(
                 "one-shot target_agent '{raw_target}' must be a non-owner agent principal"
@@ -784,7 +781,7 @@ where
 /// non-owner principal or carries malformed data.
 pub fn effective_self_serve_groups(
     store: &dyn StoreBackend,
-    tenancy: &TenancyMode,
+    tenancy: &StoreRoster,
     config: &ElevationsConfig,
 ) -> Result<BTreeSet<String>, String> {
     let node = store
@@ -864,7 +861,7 @@ pub(crate) fn parse_elevation_approval_policy(
 /// `policy:elevations` node, failing closed on non-owner authorship or malformed fields.
 pub fn effective_elevation_approval_policy(
     store: &dyn StoreBackend,
-    tenancy: &TenancyMode,
+    tenancy: &StoreRoster,
     config: &ElevationsConfig,
 ) -> Result<ElevationApprovalPolicy, String> {
     let fallback = ElevationApprovalPolicy {
@@ -1013,13 +1010,12 @@ fn append_elevation_inbox_resolution(
 
 fn tenancy_approver_handles(
     store: &dyn StoreBackend,
-    tenancy: &TenancyMode,
+    tenancy: &StoreRoster,
     rec: &Elevation,
     config: &ElevationsConfig,
 ) -> Result<Vec<String>, String> {
-    match tenancy {
-        TenancyMode::SingleUser { owner } => Ok(vec![owner.clone()]),
-        TenancyMode::MultiUser { owners, members } => {
+    let StoreRoster { owners, members } = tenancy;
+    {
             let mut out: BTreeSet<String> = owners.iter().cloned().collect();
             let policy = effective_elevation_approval_policy(store, tenancy, config)?;
             if policy.admin_approval_groups.contains(&rec.power_group) {
@@ -1060,14 +1056,13 @@ fn tenancy_approver_handles(
                 }
             }
             Ok(out.into_iter().collect())
-        }
     }
 }
 
 fn insert_elevation_record(
     store: &dyn StoreBackend,
     actor: &str,
-    tenancy: &TenancyMode,
+    tenancy: &StoreRoster,
     mut rec: Elevation,
     self_serve: bool,
     config: &ElevationsConfig,
@@ -1231,7 +1226,7 @@ pub fn request_elevation(
     insert_elevation_record(
         store,
         ctx.acting_principal(),
-        ctx.tenancy(),
+        ctx.roster(),
         rec,
         false,
         &ElevationsConfig::default(),
@@ -1334,7 +1329,7 @@ pub fn submit_elevation_request(
         rec.approved_by = Some(actor.to_string());
         rec.approved_at = Some(now_ms);
         rec.expires_at = Some(expires_at);
-        return insert_elevation_record(store, actor, ctx.tenancy(), rec, false, &cfg);
+        return insert_elevation_record(store, actor, ctx.roster(), rec, false, &cfg);
     }
 
     let raw_pg = req
@@ -1352,7 +1347,7 @@ pub fn submit_elevation_request(
         .ok_or_else(|| "elevation request requires a non-empty request_message_id".to_string())?;
     let cited = verify_cited_message(store, raw_msg_id)?;
 
-    let self_serve_set = effective_self_serve_groups(store, ctx.tenancy(), &cfg)?;
+    let self_serve_set = effective_self_serve_groups(store, ctx.roster(), &cfg)?;
     let group_key = pg.as_key();
     let self_serve = is_lead && ctx.has_owner_provenance() && self_serve_set.contains(&group_key);
     let mut rec = pending_record(
@@ -1373,7 +1368,7 @@ pub fn submit_elevation_request(
         rec.approved_at = Some(now_ms);
         rec.expires_at = Some(exp);
     }
-    insert_elevation_record(store, actor, ctx.tenancy(), rec, self_serve, &cfg)
+    insert_elevation_record(store, actor, ctx.roster(), rec, self_serve, &cfg)
 }
 
 /// Approves a `Pending` elevation via CAS (`Pending` -> `Active`), sets `expires_at = now_ms +
@@ -1420,7 +1415,7 @@ pub fn approve_elevation_with_config(
     }
     let approver_principal = canonical_human_principal(approver.acting_principal())
         .map_err(|e| format!("permission denied: invalid human approver: {e}"))?;
-    let policy = effective_elevation_approval_policy(store, approver.tenancy(), config)?;
+    let policy = effective_elevation_approval_policy(store, approver.roster(), config)?;
     if is_admin && policy.admin_approval_groups.is_empty() {
         return Err(format!(
             "permission denied: non-owner '{}' ({:?}) cannot approve elevation '{}'",
@@ -2023,11 +2018,11 @@ pub(crate) fn sql_int(values: &BTreeMap<String, SqlVal>, key: &str) -> Option<i6
 }
 
 pub(crate) fn is_self_owned_agent_human(
-    tenancy: &Option<TenancyMode>,
+    tenancy: &Option<StoreRoster>,
     caller: &str,
     agent_id: &str,
 ) -> bool {
-    let Some(t @ TenancyMode::MultiUser { .. }) = tenancy.as_ref() else {
+    let Some(t) = tenancy.as_ref() else {
         return false;
     };
     if !tenancy_has_human_member_or_above(t, caller) {
@@ -2118,7 +2113,7 @@ pub(crate) fn batch_approves_elevation_row(ops: &[CommitOp], target_id: &str) ->
 }
 
 async fn load_approval_policy_state(
-    tenancy: &Option<TenancyMode>,
+    tenancy: &Option<StoreRoster>,
     fallback: &ElevationApprovalPolicy,
     state: &Option<impromptu_core::StateFn>,
 ) -> Result<ElevationApprovalPolicy, String> {
@@ -2239,7 +2234,7 @@ pub(crate) async fn effective_table_row_before_op_async(
 }
 
 pub(crate) async fn check_rbac_batch_ownership_async(
-    tenancy: &Option<TenancyMode>,
+    tenancy: &Option<StoreRoster>,
     caller: &str,
     is_system: bool,
     is_owner: bool,
@@ -2253,7 +2248,6 @@ pub(crate) async fn check_rbac_batch_ownership_async(
             caller,
             is_system,
             is_store_owner: is_owner,
-            multi_user_cfg: matches!(tenancy, Some(TenancyMode::MultiUser { .. })),
             roster_humans: &roster,
             meta,
             state,
@@ -2264,7 +2258,7 @@ pub(crate) async fn check_rbac_batch_ownership_async(
 }
 
 pub(crate) async fn check_rbac_owner_scoped_tables_async(
-    tenancy: &Option<TenancyMode>,
+    tenancy: &Option<StoreRoster>,
     fallback: &ElevationApprovalPolicy,
     caller: &str,
     ops: &[CommitOp],
@@ -2304,7 +2298,7 @@ pub(crate) async fn check_rbac_owner_scoped_tables_async(
 }
 
 struct OwnerElevCheckCtx<'a> {
-    tenancy: &'a Option<TenancyMode>,
+    tenancy: &'a Option<StoreRoster>,
     fallback: &'a ElevationApprovalPolicy,
     caller: &'a str,
     state: &'a Option<impromptu_core::StateFn>,
@@ -2326,7 +2320,7 @@ async fn check_owner_elevation_two_person_async(
     if state.is_none()
         && (is_patch
             || fallback.require_two_person_elevation
-            || matches!(tenancy, Some(TenancyMode::MultiUser { .. })))
+            || tenancy.is_some())
     {
         return Err(format!("cannot verify existing elevation '{id}' for two-person policy"));
     }
@@ -2360,7 +2354,7 @@ async fn check_owner_elevation_two_person_async(
 }
 
 pub(crate) struct AdminElevationApprovalCtx<'a> {
-    pub tenancy: &'a Option<TenancyMode>,
+    pub tenancy: &'a Option<StoreRoster>,
     pub fallback: &'a ElevationApprovalPolicy,
     pub caller: &'a str,
     pub is_human_admin: bool,
@@ -2403,7 +2397,6 @@ pub(crate) async fn check_admin_elevation_approval_async(
     ctx: &AdminElevationApprovalCtx<'_>,
 ) -> Result<(), String> {
     let is_admin = ctx.is_human_admin
-        && matches!(ctx.tenancy, Some(TenancyMode::MultiUser { .. }))
         && ctx.tenancy.as_ref().is_some_and(|t| tenancy_has_human_admin(t, ctx.caller));
     if !is_admin {
         return Err(format!("caller '{}' cannot approve elevation '{}'", ctx.caller, ctx.pk_str));

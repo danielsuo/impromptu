@@ -65,6 +65,7 @@ fn setup_backends() -> (TempDir, Arc<DigestTokenAuthBackend>, DeviceAuthStore) {
 async fn remote_access_probe_disabled_by_default_and_owner_only() {
     let (_dir, op, _dev) = setup_backends();
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let server = StoreHttpServer::builder(backend)
         .auth_backend(op)
         .build()
@@ -129,7 +130,7 @@ async fn remote_access_probe_opt_in_with_fake_tailscale_binary() {
         ),
     );
 
-    let server = StoreHttpServer::builder(Arc::new(MemoryBackend::new()))
+    let server = StoreHttpServer::builder({ let b = Arc::new(MemoryBackend::new()); impromptu_store::seed_store_owner(b.as_ref(), "human:owner").unwrap(); b })
         .config(cfg)
         .auth_backend(op)
         .device_auth(dev)
@@ -184,7 +185,7 @@ async fn funnel_guard_and_trusted_proxy_header_sanitization() {
         ..Default::default()
     };
     // Initially NO trusted proxies configured -> Tailscale-User-Login & XFF stripped!
-    let srv_untrusted = StoreHttpServer::builder(Arc::new(MemoryBackend::new()))
+    let srv_untrusted = StoreHttpServer::builder({ let b = Arc::new(MemoryBackend::new()); impromptu_store::seed_store_owner(b.as_ref(), "human:owner").unwrap(); b })
         .config(cfg.clone())
         .auth_backend(Arc::clone(&op) as Arc<dyn impromptu_store_http::AuthBackend>)
         .device_auth(dev.clone())
@@ -252,7 +253,7 @@ async fn funnel_guard_and_trusted_proxy_header_sanitization() {
     // Now trust 127.0.0.1/32 -> Tailscale-User-Login is recorded on non-Funnel requests,
     // and stripped on Funnel requests.
     cfg.trusted_proxies = vec!["127.0.0.1/32".parse::<IpCidr>().unwrap()];
-    let srv_trusted = StoreHttpServer::builder(Arc::new(MemoryBackend::new()))
+    let srv_trusted = StoreHttpServer::builder({ let b = Arc::new(MemoryBackend::new()); impromptu_store::seed_store_owner(b.as_ref(), "human:owner").unwrap(); b })
         .config(cfg)
         .auth_backend(op)
         .device_auth(dev)
@@ -328,7 +329,7 @@ async fn funnel_guard_with_non_empty_base_path() {
         funnel_allow_paths: vec!["/api/hello".into()],
         ..Default::default()
     };
-    let server = StoreHttpServer::builder(Arc::new(MemoryBackend::new()))
+    let server = StoreHttpServer::builder({ let b = Arc::new(MemoryBackend::new()); impromptu_store::seed_store_owner(b.as_ref(), "human:owner").unwrap(); b })
         .config(cfg)
         .auth_backend(op)
         .device_auth(dev)

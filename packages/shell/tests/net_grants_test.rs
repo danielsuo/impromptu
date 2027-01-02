@@ -737,6 +737,7 @@ async fn shell_net_e2e_request_resolve_retry_all_decisions_and_edge_cases() {
     );
     let instrumented = Arc::new(InstrumentedBackend::new(mem));
     let store = Store::from_backend(Arc::clone(&instrumented) as Arc<dyn StoreBackend>);
+    store.seed_owner("human:owner").unwrap();
     ensure_tool_grant_table(&store).unwrap();
 
     // SandboxConfig::default() stays unchanged.
@@ -1166,6 +1167,7 @@ async fn shell_net_e2e_request_resolve_retry_all_decisions_and_edge_cases() {
 #[tokio::test]
 async fn shell_net_guards_mandatory_concurrency_opaque_hook_and_no_netns_fallback() {
     let store = impromptu_store::in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     ensure_tool_grant_table(&store).unwrap();
     grant_tool_access(
         &store,
@@ -1379,6 +1381,7 @@ async fn shell_net_unix_socket_resolver_and_oop_runtime_lift_and_reload() {
     let mem = Arc::new(MemoryBackend::new());
     let instrumented = Arc::new(InstrumentedBackend::new(mem));
     let store = Store::from_backend(Arc::clone(&instrumented) as Arc<dyn StoreBackend>);
+    store.seed_owner("human:owner").unwrap();
     ensure_tool_grant_table(&store).unwrap();
 
     grant_tool_access(

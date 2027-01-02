@@ -4945,6 +4945,7 @@ async fn shift_left_triage_context_enriches_legacy_bindings_and_preserves_cas_an
     };
 
     let store = impromptu_store::in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     let store_caller = Caller::store();
     let human = human_caller();
     let cfg = self_enabled_config();

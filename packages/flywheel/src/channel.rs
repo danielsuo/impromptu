@@ -1934,6 +1934,7 @@ mod batch_tag_scan_tests {
     #[test]
     fn flywheel_migration_preserved_for_detached_standalone_task_dangling_mixed_and_direct_reply() {
         let store = in_memory_store();
+        store.seed_owner("human:owner").unwrap();
         let owner = Caller::new("human:owner");
 
         // Seed nodes BEFORE installing `ChannelPopulator` so we can verify `sync_store_channel`,

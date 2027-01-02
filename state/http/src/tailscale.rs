@@ -3,7 +3,8 @@
 //! `GET /api/auth/remote-access` status probe.
 
 use crate::auth::{
-    ct_eq, hdr, map_external_login_to_human_principal, principal_node_revoked_reason, AuthContext,
+    ct_eq, hdr, map_external_login_to_human_principal, principal_node_revoked_reason,
+    validate_non_default_principal, AuthContext,
     Principal, NOT_ACTIVE_MEMBER_REASON,
 };
 use crate::config::{authority_host, ApiError};
@@ -20,7 +21,7 @@ use axum::Json;
 use chrono::{DateTime, Datelike};
 use impromptu_core::pkg::runtime::is_loopback_host;
 use impromptu_core::state::{
-    epoch_now_ms, validate_multi_user_principal, Caller, CommitError, CommitOp, Precondition,
+    epoch_now_ms, Caller, CommitError, CommitOp, Precondition,
     SqlVal, StoreBackend, StoreRead, StoreReadResult,
 };
 use impromptu_store::backend::store_members_is_populated;
@@ -2148,7 +2149,7 @@ fn inspect_tailscale_owner_pin(backend: &dyn StoreBackend) -> Result<PinLookup, 
             let Some(raw_principal) = n.body.get("principal").and_then(|v| v.as_str()) else {
                 return Ok(PinLookup::Corrupt);
             };
-            if validate_multi_user_principal("tailscale owner principal", raw_principal).is_err()
+            if validate_non_default_principal("tailscale owner principal", raw_principal).is_err()
                 || !Principal::parse(raw_principal).is_ok_and(|p| p.is_human())
             {
                 return Ok(PinLookup::Corrupt);
@@ -2187,7 +2188,7 @@ pub fn read_tailscale_owner_pin(
 pub(crate) fn map_tailscale_login_to_member_principal(
     canonical_login: &str,
 ) -> Result<Principal, ApiError> {
-    if let Ok(p) = map_external_login_to_human_principal(canonical_login, &[], true) {
+    if let Ok(p) = map_external_login_to_human_principal(canonical_login, &[]) {
         if crate::scoped_tokens::validate_human_member_principal(
             "principal",
             p.as_str(),
@@ -2611,13 +2612,6 @@ pub(crate) fn resolve_or_claim_tailscale_owner(
     match state.store.commit_as(&Caller::store(), &pre, &ops) {
         Ok(_) => {
             state.invalidate_and_bump_acl();
-            match state.store.set_multi_user(true) {
-                Ok(true) => {
-                    state.invalidate_and_bump_acl();
-                }
-                Ok(false) => {}
-                Err(err) => return Err(ApiError::from_commit_error(err)),
-            }
             let claimed_cookies = match state.device_auth.as_ref() {
                 Some(dev) => Some(
                     dev.issue_direct_web_cookies(
@@ -2732,11 +2726,7 @@ pub(crate) async fn authenticate_and_claim_tailscale_unix_request(
             "Tailscale user is not in allow_users",
         ));
     };
-    let principal = map_external_login_to_human_principal(
-        &identity.login_name,
-        &[],
-        state.server_auth.is_multi_user(),
-    )
+    let principal = map_external_login_to_human_principal(&identity.login_name, &[])
     .map_err(|_| {
         ApiError::forbidden_reason("Tailscale login cannot map to a valid human principal")
     })?;

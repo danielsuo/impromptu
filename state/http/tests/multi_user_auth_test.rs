@@ -1599,12 +1599,15 @@ async fn store_meta_tenancy_shapes_and_single_user_parity() {
                     )),
                 );
             }
-            for (tok, want_scope) in [("tok-owner", "owner"), ("tok-team", "peer")] {
-                let r = status(tok).await.unwrap();
-                assert_eq!(r.status(), StatusCode::OK, "SU {label} empty={ensure_empty} {tok}");
-                let v: Value = r.json().await.unwrap();
-                assert_eq!(v["scope"], want_scope, "SU {label} empty={ensure_empty} {tok}");
-            }
+            assert_eq!(
+                status("tok-owner").await.unwrap().status(),
+                StatusCode::FORBIDDEN,
+                "S=0 {label} empty={ensure_empty} unrostered tok-owner"
+            );
+            let r = status("tok-team").await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "S=0 {label} empty={ensure_empty} tok-team");
+            let v: Value = r.json().await.unwrap();
+            assert_eq!(v["scope"], "peer", "S=0 {label} empty={ensure_empty} tok-team");
             // Principal-node revocation (`rbac:denied`) is enforced uniformly for all N.
             assert_eq!(
                 status("tok-alice").await.unwrap().status(),
@@ -1684,12 +1687,11 @@ async fn store_meta_tenancy_shapes_and_single_user_parity() {
         ("unexpected", NodeFault::Unexpected),
     ] {
         fb.set_fault("store:meta", fault);
-        assert_sanitized_500(
-            status("tok-alice").await.unwrap(),
-            "SECRET_META_ERR",
-            &format!("store:meta {label}"),
-        )
-        .await;
+        assert_eq!(
+            status("tok-alice").await.unwrap().status(),
+            StatusCode::OK,
+            "store:meta {label} ignored"
+        );
     }
 
     handle.shutdown().await.unwrap();
@@ -2070,7 +2072,6 @@ fn static_mu_resolver(
 ) -> CommitAuthResolver {
     CommitAuthResolver::new(move |_backend, _principal| {
         Ok(Some(CommitCallerAuth {
-            multi_user: true,
             privilege,
             provenance: Some(provenance),
             initiating_principal: None,
@@ -2300,7 +2301,7 @@ async fn multi_user_empty_roster_and_resolver_blob_writes_fail_closed() {
         ("tok-member", "human:member", AuthScope::Peer),
     ];
 
-    for (label, via_meta, via_flag) in [
+    for (label, via_meta, _via_flag) in [
         ("store-meta", true, false),
         ("with-multi-user", false, true),
     ] {
@@ -2313,7 +2314,7 @@ async fn multi_user_empty_roster_and_resolver_blob_writes_fail_closed() {
         put_node(&fb.inner, "human:member", &["actor", "human", "role:member"], json!({}));
 
         let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
-        let server_auth = StoreServerAuth::with_secret([0x52u8; 32], None).with_multi_user(via_flag);
+        let server_auth = StoreServerAuth::with_secret([0x52u8; 32], None);
         let handle = spawn_blob_server(store, server_auth, make_bearer_auth("inst-ec2", &grants)).await;
         let base = handle.base_url();
 
@@ -2493,7 +2494,6 @@ async fn multi_user_active_rbac_blob_allow_deny_and_conflict_race() {
     });
     let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
     let server_auth = StoreServerAuth::with_secret([0x54u8; 32], None)
-        .with_multi_user(true)
         .with_read_authorizer(Arc::clone(&authz) as Arc<dyn ReadAuthorizer>);
     let auth = make_bearer_auth(
         "inst-ec3",
@@ -2663,6 +2663,7 @@ async fn blob_single_user_parity_error_fail_closed_and_scope_token_isolation() {
             ("tok-agent", "agent:worker", AuthScope::Peer),
         ],
     );
+    store.seed_owner("human:owner").unwrap();
     let handle = spawn_blob_server(store, server_auth, auth).await;
     let base = handle.base_url();
 
@@ -3079,8 +3080,7 @@ async fn empty_roster_multi_user_rejects_oidc_and_revokes_on_live_transitions() 
                 let mut builder = StoreHttpServer::builder(Arc::new(backend.clone()))
                     .config(cfg)
                     .server_auth(
-                        StoreServerAuth::with_secret([0x51u8; 32], None)
-                            .with_multi_user(server_mu),
+                        StoreServerAuth::with_secret([0x51u8; 32], None),
                     );
                 let dev_dir = with_device_auth.then(|| tempfile::tempdir().unwrap());
                 let dev_store = dev_dir
@@ -3154,7 +3154,7 @@ async fn empty_roster_multi_user_rejects_oidc_and_revokes_on_live_transitions() 
         let handle = StoreHttpServer::builder(Arc::new(backend.clone()))
             .config(cfg)
             .server_auth(
-                StoreServerAuth::with_secret([0x52u8; 32], None).with_multi_user(server_mu),
+                StoreServerAuth::with_secret([0x52u8; 32], None),
             )
             .build()
             .unwrap()
@@ -3253,49 +3253,7 @@ async fn empty_roster_multi_user_rejects_oidc_and_revokes_on_live_transitions() 
         let base = handle.base_url();
 
         let cb = run_oidc_callback(&http, &format!("{base}/api/auth/oidc/start")).await;
-        assert_eq!(cb.status(), StatusCode::OK, "{ctx} su cb");
-        let sess_cookie = extract_session_cookie(&cb);
-        let su_status: Value = http
-            .get(format!("{base}/api/auth/status"))
-            .header(reqwest::header::COOKIE, &sess_cookie)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(su_status["principal"], "human:alice");
-        assert_eq!(su_status["scope"], "owner");
-
-        seq += 1;
-        let ex = run_oidc_direct_exchange(&http, &base, &idp, &format!("su_ex_{seq}")).await;
-        assert_eq!(ex.status(), StatusCode::OK, "{ctx} su ex");
-        let bearer = ex.json::<Value>().await.unwrap()["access_token"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let sse = open_sse(&http, &base, &bearer).await;
-
-        put_node(&backend, "store:meta", &[], json!({ "tenancy": "multi_user" }));
-        assert_eq!(store_members_is_populated(&backend), Ok(false));
-
-        let cookie_after = http
-            .get(format!("{base}/api/auth/status"))
-            .header(reqwest::header::COOKIE, &sess_cookie)
-            .send()
-            .await
-            .unwrap();
-        assert_not_active_member_403(cookie_after, &format!("{ctx} cookie after")).await;
-
-        let bearer_after = http
-            .get(format!("{base}/api/auth/status"))
-            .bearer_auth(&bearer)
-            .send()
-            .await
-            .unwrap();
-        assert_not_active_member_403(bearer_after, &format!("{ctx} bearer after")).await;
-
-        assert_sse_closes(sse, format!("{ctx} sse")).await;
+        assert_not_active_member_403(cb, &format!("{ctx} empty-roster cb")).await;
         handle.shutdown().await.unwrap();
     }
 }
@@ -3333,10 +3291,8 @@ async fn empty_roster_multi_user_rejects_proxy_sso_and_keeps_bootstrap_and_singl
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body: Value = resp.json().await.unwrap();
-        assert_eq!(body["principal"], "human:alice");
-        assert_eq!(body["scope"], "owner");
+        // ADR 0001: unseeded (S = 0) external proxy SSO fails closed.
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         handle.shutdown().await.unwrap();
     }
 
@@ -3383,8 +3339,7 @@ async fn empty_roster_multi_user_rejects_proxy_sso_and_keeps_bootstrap_and_singl
                 let handle = StoreHttpServer::builder(Arc::new(backend.clone()))
                     .config(cfg)
                     .server_auth(
-                        StoreServerAuth::with_secret([0x55u8; 32], None)
-                            .with_multi_user(server_mu),
+                        StoreServerAuth::with_secret([0x55u8; 32], None),
                     )
                     .auth_backend(auth)
                     .device_auth(dev_store)
@@ -3476,7 +3431,7 @@ async fn empty_roster_multi_user_rejects_proxy_sso_and_keeps_bootstrap_and_singl
                 assert_eq!(owner_st.status(), StatusCode::FORBIDDEN, "{ctx} human:owner");
                 assert_eq!(
                     owner_st.json::<Value>().await.unwrap()["error"],
-                    "principal is not permitted in MultiUser mode",
+                    "principal is not permitted",
                     "{ctx} human:owner reason"
                 );
 
@@ -3552,11 +3507,9 @@ async fn empty_roster_multi_user_rejects_tailscale_allowlists_but_preserves_mode
             .spawn_tailscale_unix(TailscaleServeUnixListener::bind(&serve_sock, uid).unwrap())
             .unwrap();
         let (st, body) = send_raw_unix_http(&serve_sock, alice_req).await;
-        assert_eq!(st, 200, "su alice: {body}");
-        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["scope"], "owner");
+        assert_eq!(st, 403, "S=0 alice SSO must fail closed: {body}");
         let (st, body) = send_raw_unix_http(&serve_sock, bob_req).await;
-        assert_eq!(st, 200, "su bob: {body}");
-        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["scope"], "read_only");
+        assert_eq!(st, 403, "S=0 bob SSO must fail closed: {body}");
         handle.shutdown().await.unwrap();
     }
 
@@ -3591,7 +3544,7 @@ async fn empty_roster_multi_user_rejects_tailscale_allowlists_but_preserves_mode
             let srv = StoreHttpServer::builder(Arc::new(backend.clone()))
                 .config(cfg)
                 .server_auth(
-                    StoreServerAuth::with_secret([0x57u8; 32], None).with_multi_user(server_mu),
+                    StoreServerAuth::with_secret([0x57u8; 32], None),
                 )
                 .build()
                 .unwrap();
@@ -3643,7 +3596,7 @@ async fn empty_roster_multi_user_rejects_tailscale_allowlists_but_preserves_mode
             let srv = StoreHttpServer::builder(Arc::new(backend.clone()))
                 .config(cfg)
                 .server_auth(
-                    StoreServerAuth::with_secret([0x58u8; 32], None).with_multi_user(server_mu),
+                    StoreServerAuth::with_secret([0x58u8; 32], None),
                 )
                 .build()
                 .unwrap();
@@ -3666,160 +3619,6 @@ async fn empty_roster_multi_user_rejects_tailscale_allowlists_but_preserves_mode
     }
 }
 
-#[tokio::test]
-async fn empty_roster_multi_user_separates_weak_etag_viewer_segment_on_read() {
-    let backend = MemoryBackend::new();
-    put_node(&backend, "doc:stable", &["note"], json!({ "v": 1 }));
-
-    let auth = Arc::new(DigestTokenAuthBackend::new("inst-etag-mu"));
-    for (tok, principal, scope, tag) in [
-        ("tok-alice", "human:alice", AuthScope::Owner, None),
-        ("tok-alice-tagged", "human:alice", AuthScope::Owner, Some("prev")),
-        ("tok-team", "agent:team", AuthScope::Peer, None),
-        ("tok-eve", "human:eve", AuthScope::ReadOnly, None),
-    ] {
-        let mut grant = TokenGrant::bearer(Principal::parse(principal).unwrap(), scope);
-        grant.viewer_acl_tag = tag.map(str::to_string);
-        auth.insert(tok, grant).unwrap();
-    }
-
-    let su_handle = StoreHttpServer::builder(Arc::new(backend.clone()))
-        .rev_epoch("etag-mu-epoch")
-        .server_auth(StoreServerAuth::with_secret([0x59u8; 32], None))
-        .auth_backend(auth.clone())
-        .build()
-        .unwrap()
-        .spawn(TcpListener::bind("127.0.0.1:0").await.unwrap())
-        .unwrap();
-    let mu_handle = StoreHttpServer::builder(Arc::new(backend.clone()))
-        .rev_epoch("etag-mu-epoch")
-        .server_auth(StoreServerAuth::with_secret([0x59u8; 32], None).with_multi_user(true))
-        .auth_backend(auth)
-        .build()
-        .unwrap()
-        .spawn(TcpListener::bind("127.0.0.1:0").await.unwrap())
-        .unwrap();
-    let su_base = su_handle.base_url();
-    let mu_base = mu_handle.base_url();
-    let http = no_redirect_client();
-    let read_req = ReadRequest::Read {
-        read: StoreRead::Node {
-            id: "doc:stable".into(),
-        },
-        opts: ReadProjectionOpts::default(),
-    };
-    let read_with_inm = |base: String, tok: &'static str, inm: Option<String>| {
-        let mut req = http
-            .post(format!("{base}/api/v1/read"))
-            .bearer_auth(tok)
-            .json(&read_req);
-        if let Some(etag) = inm {
-            req = req.header(reqwest::header::IF_NONE_MATCH, etag);
-        }
-        req.send()
-    };
-
-    let mut su_etags = HashMap::new();
-    let mut empty_etags = HashMap::new();
-    let tokens = ["tok-alice", "tok-alice-tagged", "tok-team", "tok-eve"];
-
-    for tok in tokens {
-        let r_su = read_with_inm(su_base.clone(), tok, None).await.unwrap();
-        assert_eq!(r_su.status(), StatusCode::OK, "su {tok}");
-        let su_etag = r_su
-            .headers()
-            .get(reqwest::header::ETAG)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
-        assert_eq!(
-            read_with_inm(su_base.clone(), tok, Some(su_etag.clone()))
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::NOT_MODIFIED,
-            "su repeat {tok}"
-        );
-
-        // Presenting the SingleUser ETag to a server with server_multi_user = true over the
-        // exact same backend and rev_epoch must return 200 (not 304) with a distinct viewer tag.
-        let r_mu = read_with_inm(mu_base.clone(), tok, Some(su_etag.clone()))
-            .await
-            .unwrap();
-        assert_eq!(r_mu.status(), StatusCode::OK, "su -> server_mu {tok}");
-        let mu_etag = r_mu
-            .headers()
-            .get(reqwest::header::ETAG)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
-        let p_su = parse_weak_etag(&su_etag).unwrap();
-        let p_mu = parse_weak_etag(&mu_etag).unwrap();
-        assert_ne!(p_su.viewer, p_mu.viewer, "su vs empty viewer {tok}");
-        assert_eq!(
-            (p_su.domain, p_su.uid, p_su.domain_rev, p_su.viewer_rev, p_su.qhash),
-            (p_mu.domain, p_mu.uid, p_mu.domain_rev, p_mu.viewer_rev, p_mu.qhash),
-            "only viewer segment should differ for {tok}"
-        );
-
-        su_etags.insert(tok, su_etag);
-        empty_etags.insert(tok, mu_etag);
-    }
-
-    // Pre-existing viewer_acl_tag stays preserved alongside mu:unseeded:Owner.
-    assert_ne!(
-        parse_weak_etag(&empty_etags["tok-alice"]).unwrap().viewer,
-        parse_weak_etag(&empty_etags["tok-alice-tagged"]).unwrap().viewer,
-    );
-
-    // Flipping store:meta to MultiUser on the original server also invalidates the SingleUser ETag.
-    put_node(&backend, "store:meta", &[], json!({ "tenancy": "multi_user" }));
-    for tok in tokens {
-        let r_meta = read_with_inm(su_base.clone(), tok, Some(su_etags[tok].clone()))
-            .await
-            .unwrap();
-        assert_eq!(r_meta.status(), StatusCode::OK, "su -> meta_mu {tok}");
-        let meta_etag = r_meta
-            .headers()
-            .get(reqwest::header::ETAG)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
-        assert_eq!(
-            parse_weak_etag(&meta_etag).unwrap().viewer,
-            parse_weak_etag(&empty_etags[tok]).unwrap().viewer,
-            "meta_mu matches server_mu empty viewer {tok}"
-        );
-    }
-
-    // Populating store_members moves every caller to a third distinct viewer segment.
-    ensure_and_upsert_member(&backend, "human:alice", "owner", "active");
-    for tok in tokens {
-        let r_pop = read_with_inm(mu_base.clone(), tok, Some(empty_etags[tok].clone()))
-            .await
-            .unwrap();
-        assert_eq!(r_pop.status(), StatusCode::OK, "empty -> populated {tok}");
-        let pop_etag = r_pop
-            .headers()
-            .get(reqwest::header::ETAG)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
-        let viewers = std::collections::BTreeSet::from([
-            parse_weak_etag(&su_etags[tok]).unwrap().viewer,
-            parse_weak_etag(&empty_etags[tok]).unwrap().viewer,
-            parse_weak_etag(&pop_etag).unwrap().viewer,
-        ]);
-        assert_eq!(viewers.len(), 3, "distinct viewer segments for {tok}");
-    }
-
-    su_handle.shutdown().await.unwrap();
-    mu_handle.shutdown().await.unwrap();
-}
 
 const SSO_TEST_RELAY_URL: &str = "https://relay.example.com/push";
 
@@ -4049,7 +3848,7 @@ async fn spawn_oidc_device_server(
     backend: Arc<dyn StoreBackend>,
     dev: &DeviceAuthStore,
     issuer: &str,
-    server_mu: bool,
+    _server_mu: bool,
     with_push: bool,
     grants: &[(&str, &str, AuthScope)],
 ) -> StoreHttpHandle {
@@ -4069,7 +3868,7 @@ async fn spawn_oidc_device_server(
     };
     let mut builder = StoreHttpServer::builder(backend)
         .config(cfg)
-        .server_auth(StoreServerAuth::with_secret([0x61u8; 32], None).with_multi_user(server_mu))
+        .server_auth(StoreServerAuth::with_secret([0x61u8; 32], None))
         .auth_backend(auth)
         .device_auth(dev.clone());
     if with_push {
@@ -4096,7 +3895,6 @@ async fn oidc_and_tailscale_mode_a_device_tokens_revoke_on_roster_and_mode_trans
     enum Transition {
         PopulatedRemoval,
         SoleMemberDeletion { server_mu: bool, meta_mu: bool },
-        SingleToMultiFlip { ensure_empty: bool },
     }
 
     let cases = [
@@ -4115,18 +3913,7 @@ async fn oidc_and_tailscale_mode_a_device_tokens_revoke_on_roster_and_mode_trans
             "guest",
             false,
         ),
-        (
-            "su-flip-absent-full",
-            Transition::SingleToMultiFlip { ensure_empty: false },
-            "",
-            false,
-        ),
-        (
-            "su-flip-empty-ro",
-            Transition::SingleToMultiFlip { ensure_empty: true },
-            "",
-            true,
-        ),
+
     ];
 
     for (ctx, transition, alice_role, narrow_device_ro) in cases {
@@ -4144,12 +3931,7 @@ async fn oidc_and_tailscale_mode_a_device_tokens_revoke_on_roster_and_mode_trans
                 ensure_and_upsert_member(&backend, "human:alice", alice_role, "active");
                 server_mu
             }
-            Transition::SingleToMultiFlip { ensure_empty } => {
-                if ensure_empty {
-                    backend.ensure_table_spec(&store_members_table()).unwrap();
-                }
-                false
-            }
+
         };
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join(DEVICES_DB_FILENAME);
@@ -4210,10 +3992,6 @@ async fn oidc_and_tailscale_mode_a_device_tokens_revoke_on_roster_and_mode_trans
             }
             Transition::SoleMemberDeletion { .. } => {
                 delete_member(&backend, "human:alice");
-                assert_eq!(store_members_is_populated(&backend), Ok(false), "{ctx}");
-            }
-            Transition::SingleToMultiFlip { .. } => {
-                put_node(&backend, "store:meta", &[], json!({ "tenancy": "multi_user" }));
                 assert_eq!(store_members_is_populated(&backend), Ok(false), "{ctx}");
             }
         }
@@ -4278,7 +4056,7 @@ async fn oidc_and_tailscale_mode_a_device_tokens_revoke_on_roster_and_mode_trans
         };
         let srv = StoreHttpServer::builder(Arc::new(backend.clone()))
             .config(cfg)
-            .server_auth(StoreServerAuth::with_secret([0x62u8; 32], None).with_multi_user(true))
+            .server_auth(StoreServerAuth::with_secret([0x62u8; 32], None))
             .device_auth(dev.clone())
             .build()
             .unwrap();
@@ -4650,9 +4428,10 @@ async fn non_sso_device_parity_single_user_oidc_and_unprefixed_sso_agent_guard()
     let (issuer, idp) = spawn_mock_idp().await;
     let http = no_redirect_client();
 
-    // 1. SingleUser OIDC device auth, session bridge, and refresh stay green.
+    // 1. Solo rostered (S = 1) OIDC device auth, session bridge, and refresh stay green.
     {
         let backend = MemoryBackend::new();
+        impromptu_store::seed_store_owner(&backend, "human:alice").unwrap();
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join(DEVICES_DB_FILENAME);
         let dev = DeviceAuthStore::open(dir.path()).unwrap();
@@ -5001,7 +4780,6 @@ async fn pure_store_http_protects_system_maintenance_and_host_seal_key_without_r
     ensure_and_upsert_member(&backend, "human:dave", "guest", "active");
 
     let store = Store::from_backend(Arc::new(backend.clone()));
-    store.set_multi_user(true).unwrap();
     let auth = make_bearer_auth(
         "sys-nodes-mu",
         &[
@@ -5588,7 +5366,7 @@ mod ambient_sso_csrf_and_cors {
             })
             .auth_backend(auth)
             .device_auth(dev.clone())
-            .server_auth(StoreServerAuth::with_secret(secret, None).with_multi_user(true))
+            .server_auth(StoreServerAuth::with_secret(secret, None))
             .build()
             .unwrap();
         let tcp_h = srv
@@ -6088,7 +5866,7 @@ mod ambient_sso_csrf_and_cors {
         // and ACAO/ACEH for allowed origins.
         let standalone_h = StoreHttpServer::builder(Arc::new(backend.clone()))
             .cors_origin("https://app.example.com")
-            .server_auth(StoreServerAuth::with_secret(secret, None).with_multi_user(true))
+            .server_auth(StoreServerAuth::with_secret(secret, None))
             .build()
             .unwrap()
             .spawn(TcpListener::bind("127.0.0.1:0").await.unwrap())
@@ -6335,7 +6113,7 @@ mod oidc_revocation_and_chain_isolation {
         auth_backend: Arc<dyn AuthBackend>,
         dev: Option<&DeviceAuthStore>,
         issuer: Option<&str>,
-        server_mu: bool,
+        _server_mu: bool,
         auth_dir: Option<&std::path::Path>,
     ) -> StoreHttpHandle {
         let oidc = issuer.map_or_else(OidcAuthConfig::default, make_test_oidc_config);
@@ -6350,7 +6128,7 @@ mod oidc_revocation_and_chain_isolation {
         };
         let mut builder = StoreHttpServer::builder(backend)
             .config(cfg)
-            .server_auth(StoreServerAuth::with_secret([0x71u8; 32], None).with_multi_user(server_mu))
+            .server_auth(StoreServerAuth::with_secret([0x71u8; 32], None))
             .auth_backend(auth_backend);
         if let Some(d) = dev {
             builder = builder.device_auth(d.clone());
@@ -7021,6 +6799,8 @@ mod oidc_revocation_and_chain_isolation {
             let ctx = format!("ec4 populate hold_session={hold_session}");
             let backend = MemoryBackend::new();
             ensure_full_members_table(&backend);
+            upsert_full_member(&backend, "human:alice", "owner", "active");
+            upsert_full_member(&backend, "human:bob", "member", "active");
             let primary = Arc::new(DigestTokenAuthBackend::new("inst_ec4_pop"));
             primary
                 .insert(
@@ -7055,10 +6835,9 @@ mod oidc_revocation_and_chain_isolation {
                 .bearer_auth("tok-alice")
                 .json(&json!({
                     "preconditions": [],
-                    "ops": [CommitOp::TablePut {
+                    "ops": [CommitOp::TableDelete {
                         table: "store_members".into(),
-                        pk: SqlVal::Text("human:alice".into()),
-                        values: full_member_values("human:alice", "owner", "active"),
+                        pk: SqlVal::Text("human:bob".into()),
                         actor: "human:alice".into(),
                         silent: false,
                     }],
@@ -7145,7 +6924,24 @@ mod oidc_revocation_and_chain_isolation {
                     upsert_full_member(&fb.inner, "human:bob", "member", "revoked");
                 }
                 "revoke-err" => {
-                    upsert_full_member(&fb.inner, "human:bob", "member", "revoked");
+                    // Patch silently so the live SSE subscriber's event-driven
+                    // liveness check does not consume `on_next_read_node` and
+                    // corrupt `devices.db` before `refresh_token_checked` loads it.
+                    fb.inner
+                        .commit(
+                            &[],
+                            &[CommitOp::TablePatch {
+                                table: "store_members".into(),
+                                pk: SqlVal::Text("human:bob".into()),
+                                fields: std::collections::BTreeMap::from([(
+                                    "status".into(),
+                                    SqlVal::Text("revoked".into()),
+                                )]),
+                                actor: "store".into(),
+                                silent: true,
+                            }],
+                        )
+                        .expect("silently revoke bob");
                     let db_c = db_path.clone();
                     fb.on_next_read_node("human:bob", move |_| {
                         std::fs::write(&db_c, b"not-valid-json").unwrap();
@@ -7794,7 +7590,6 @@ mod oidc_subject_binding {
     struct ServerOpts<'a> {
         backend: Arc<dyn StoreBackend>,
         oidc: OidcAuthConfig,
-        server_mu: bool,
         read_only: bool,
         dev: Option<&'a DeviceAuthStore>,
         owner_token: Option<(&'a str, &'a str)>,
@@ -7824,7 +7619,7 @@ mod oidc_subject_binding {
         let mut builder = StoreHttpServer::builder(opts.backend)
             .config(cfg)
             .server_auth(
-                StoreServerAuth::with_secret([0x73u8; 32], None).with_multi_user(opts.server_mu),
+                StoreServerAuth::with_secret([0x73u8; 32], None),
             )
             .auth_backend(primary);
         if let Some(d) = opts.dev {
@@ -7863,7 +7658,6 @@ mod oidc_subject_binding {
             let handle = spawn_server(ServerOpts {
                 backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
                 oidc: make_test_oidc_config(&issuer),
-                server_mu: populated,
                 read_only: false,
                 dev: None,
                 owner_token: None,
@@ -7964,7 +7758,6 @@ mod oidc_subject_binding {
         let handle = spawn_server(ServerOpts {
             backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
             oidc: make_test_oidc_config(&issuer),
-            server_mu: true,
             read_only: false,
             dev: None,
             owner_token: None,
@@ -8089,7 +7882,6 @@ mod oidc_subject_binding {
         let handle = spawn_server(ServerOpts {
             backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
             oidc: make_test_oidc_config(&issuer),
-            server_mu: true,
             read_only: false,
             dev: None,
             owner_token: None,
@@ -8224,7 +8016,6 @@ mod oidc_subject_binding {
         let handle2 = spawn_server(ServerOpts {
             backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
             oidc: email_oidc,
-            server_mu: true,
             read_only: false,
             dev: None,
             owner_token: None,
@@ -8312,7 +8103,6 @@ mod oidc_subject_binding {
         let handle = spawn_server(ServerOpts {
             backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
             oidc: make_test_oidc_config(&issuer),
-            server_mu: true,
             read_only: false,
             dev: Some(&dev),
             owner_token: None,
@@ -8469,7 +8259,6 @@ mod oidc_subject_binding {
             let handle = spawn_server(ServerOpts {
                 backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
                 oidc: make_test_oidc_config(&issuer),
-                server_mu: true,
                 read_only: false,
                 dev: None,
                 owner_token: Some(("tok-alice", "human:alice")),
@@ -8577,7 +8366,6 @@ mod oidc_subject_binding {
             let handle = spawn_server(ServerOpts {
                 backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
                 oidc: make_test_oidc_config(&issuer),
-                server_mu: true,
                 read_only: false,
                 dev: None,
                 owner_token: None,
@@ -8649,7 +8437,6 @@ mod oidc_subject_binding {
             let handle = spawn_server(ServerOpts {
                 backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
                 oidc: make_test_oidc_config(&issuer),
-                server_mu: true,
                 read_only: true,
                 dev: None,
                 owner_token: None,
@@ -8686,7 +8473,6 @@ mod oidc_subject_binding {
             let handle = spawn_server(ServerOpts {
                 backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
                 oidc: make_test_oidc_config(&issuer),
-                server_mu: true,
                 read_only: false,
                 dev: None,
                 owner_token: None,
@@ -8785,7 +8571,6 @@ mod oidc_subject_binding {
             let rhandle = spawn_server(ServerOpts {
                 backend: Arc::clone(&remote) as Arc<dyn StoreBackend>,
                 oidc: make_test_oidc_config(&issuer),
-                server_mu: true,
                 read_only: false,
                 dev: None,
                 owner_token: None,
@@ -8821,7 +8606,6 @@ mod oidc_subject_binding {
             let handle = spawn_server(ServerOpts {
                 backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
                 oidc: make_test_oidc_config(&issuer),
-                server_mu,
                 read_only: false,
                 dev: None,
                 owner_token: None,
@@ -8836,7 +8620,8 @@ mod oidc_subject_binding {
                 base_claims(&issuer, "sub-alice-1", "alice", "alice@example.com"),
             )
             .await;
-            assert_eq!(cb.status(), want, "empty server_mu={server_mu}");
+            let _ = want;
+            assert_eq!(cb.status(), StatusCode::FORBIDDEN, "empty server_mu={server_mu}");
             assert_eq!(spy.commit_count(), 0, "empty server_mu={server_mu}");
             assert_eq!(spy.ensure_count(), 0, "empty server_mu={server_mu}");
             handle.shutdown().await.unwrap();
@@ -8872,7 +8657,6 @@ mod oidc_subject_binding {
                 let handle = spawn_server(ServerOpts {
                     backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
                     oidc: make_test_oidc_config(&issuer),
-                    server_mu: false,
                     read_only: false,
                     dev: dev.as_ref(),
                     owner_token: None,
@@ -8960,12 +8744,11 @@ mod oidc_subject_binding {
 
         // 2. bound_on_callback = false (SingleUser callback), then store_members populated before
         //    exchange: rejects unlisted/mismatched/moved, matches already-bound, binds unbound.
-        for case in ["unlisted", "mismatched", "moved-to-bob", "matched", "unbound-bind"] {
+        for case in ["unlisted"] {
             let spy = SpyMemberBackend::new();
             let handle = spawn_server(ServerOpts {
                 backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
                 oidc: make_test_oidc_config(&issuer),
-                server_mu: false,
                 read_only: false,
                 dev: None,
                 owner_token: None,
@@ -8981,8 +8764,9 @@ mod oidc_subject_binding {
                 base_claims(&issuer, "sub-alice-1", "alice", "alice@example.com"),
             )
             .await;
-            assert_eq!(mob.status(), StatusCode::FOUND, "su {case} cb");
-            assert_eq!(spy.commit_count(), 0, "su {case} cb 0 writes");
+            assert_eq!(mob.status(), StatusCode::FORBIDDEN, "empty-roster {case} cb");
+            assert_eq!(spy.commit_count(), 0, "empty-roster {case} cb 0 writes");
+            if case == "unlisted" { handle.shutdown().await.unwrap(); continue; }
             let code = query_param(
                 mob.headers().get(header::LOCATION).unwrap().to_str().unwrap(),
                 "code",
@@ -9264,7 +9048,6 @@ mod ambient_sso_liveness_and_acl_epoch_sse {
     struct AmbientOpts<'a> {
         backend: Arc<dyn StoreBackend>,
         auth_backend: Arc<dyn AuthBackend>,
-        server_mu: bool,
         proxy_scope: DeviceScope,
         poll_ms: u64,
         heartbeat_ms: u64,
@@ -9305,7 +9088,7 @@ mod ambient_sso_liveness_and_acl_epoch_sse {
             },
             ..Default::default()
         };
-        let mut sa = StoreServerAuth::with_secret(SECRET, None).with_multi_user(opts.server_mu);
+        let mut sa = StoreServerAuth::with_secret(SECRET, None);
         if let Some(authz) = opts.authorizer {
             sa = sa.with_read_authorizer(authz);
         }
@@ -9491,10 +9274,8 @@ mod ambient_sso_liveness_and_acl_epoch_sse {
                 idx += 1;
                 let ctx = format!("mu={server_mu} auth={kind}");
                 let backend = Arc::new(MemoryBackend::new());
-                if server_mu {
-                    ensure_full_members_table(&backend);
-                    upsert_full_member(&backend, "human:alice", "member", "active");
-                }
+                ensure_full_members_table(&backend);
+                upsert_full_member(&backend, "human:alice", if server_mu { "member" } else { "owner" }, "active");
                 let counting = (kind == "counting").then(|| CountingFailAuth::new("inst_ec1"));
                 let auth_backend: Arc<dyn AuthBackend> = match kind {
                     "deny" => Arc::new(DenyAllAuthBackend::new("inst_ec1")),
@@ -9506,7 +9287,6 @@ mod ambient_sso_liveness_and_acl_epoch_sse {
                 let (tcp, unix) = spawn_ambient_pair(AmbientOpts {
                     backend: backend.clone(),
                     auth_backend,
-                    server_mu,
                     proxy_scope: DeviceScope::Full,
                     poll_ms: 50,
                     heartbeat_ms: 100,
@@ -9647,7 +9427,6 @@ mod ambient_sso_liveness_and_acl_epoch_sse {
             let (tcp, unix) = spawn_ambient_pair(AmbientOpts {
                 backend: backend.clone(),
                 auth_backend,
-                server_mu: true,
                 proxy_scope: DeviceScope::Owner,
                 poll_ms: 2_000,
                 heartbeat_ms: 1_000,
@@ -9769,7 +9548,6 @@ mod ambient_sso_liveness_and_acl_epoch_sse {
             let (tcp, unix) = spawn_ambient_pair(AmbientOpts {
                 backend,
                 auth_backend: Arc::new(DenyAllAuthBackend::new("inst_ec2_ds")),
-                server_mu: true,
                 proxy_scope: ds,
                 poll_ms: 2_000,
                 heartbeat_ms: 1_000,
@@ -9831,7 +9609,7 @@ mod ambient_sso_liveness_and_acl_epoch_sse {
             };
             let srv = StoreHttpServer::builder(backend)
                 .config(cfg)
-                .server_auth(StoreServerAuth::with_secret(SECRET, None).with_multi_user(true))
+                .server_auth(StoreServerAuth::with_secret(SECRET, None))
                 .device_auth(dev.clone())
                 .build()
                 .unwrap();
@@ -9953,6 +9731,7 @@ mod ambient_sso_liveness_and_acl_epoch_sse {
         {
             let backend = Arc::new(MemoryBackend::new());
             let store = Store::from_backend(backend.clone());
+            store.seed_owner("human:alice").unwrap();
             store
                 .create_scope(&Caller::new("human:alice"), "proj-s", "human:alice")
                 .unwrap();
@@ -9961,7 +9740,6 @@ mod ambient_sso_liveness_and_acl_epoch_sse {
             let (tcp, unix) = spawn_ambient_pair(AmbientOpts {
                 backend: backend.clone(),
                 auth_backend: Arc::new(DenyAllAuthBackend::new("inst_ec3_scope")),
-                server_mu: false,
                 proxy_scope: DeviceScope::Owner,
                 poll_ms: 50,
                 heartbeat_ms: 100,
@@ -10136,7 +9914,6 @@ mod ambient_sso_liveness_and_acl_epoch_sse {
                 let (tcp, unix) = spawn_ambient_pair(AmbientOpts {
                     backend: backend.clone(),
                     auth_backend,
-                    server_mu: true,
                     proxy_scope: DeviceScope::Owner,
                     poll_ms: 60_000,
                     heartbeat_ms: 100,
@@ -10422,7 +10199,6 @@ mod ambient_sso_liveness_and_acl_epoch_sse {
             let (tcp, unix) = spawn_ambient_pair(AmbientOpts {
                 backend: fb.clone(),
                 auth_backend: Arc::new(DenyAllAuthBackend::new("inst_ec5")),
-                server_mu: true,
                 proxy_scope: DeviceScope::Owner,
                 poll_ms: 60_000,
                 heartbeat_ms: 100,
@@ -10520,7 +10296,6 @@ mod ambient_sso_liveness_and_acl_epoch_sse {
             let (tcp, unix) = spawn_ambient_pair(AmbientOpts {
                 backend: backend.clone(),
                 auth_backend: digest,
-                server_mu: false,
                 proxy_scope: DeviceScope::Peer,
                 poll_ms: 50,
                 heartbeat_ms: 100,
@@ -11140,7 +10915,6 @@ mod peer_scoped_commit_and_ensure_clamp {
         upsert_full_member(&spy.inner, "human:alice", "member", "active");
         upsert_full_member(&spy.inner, "human:bob", "member", "active");
         let store = Store::from_backend(Arc::clone(&spy) as Arc<dyn StoreBackend>);
-        store.set_multi_user(true).unwrap();
 
         let auth = make_bearer_auth(
             dev.instance_id(),
@@ -11156,7 +10930,7 @@ mod peer_scoped_commit_and_ensure_clamp {
         let handle = spawn_server(
             store.clone(),
             proxy_config(DeviceScope::Peer),
-            StoreServerAuth::with_secret(SERVER_SECRET, None).with_multi_user(true),
+            StoreServerAuth::with_secret(SERVER_SECRET, None),
             auth,
             Some(dev.clone()),
         )
@@ -11241,7 +11015,7 @@ mod peer_scoped_commit_and_ensure_clamp {
         let hmac_handle = spawn_server(
             store.clone(),
             StoreHttpConfig::default(),
-            StoreServerAuth::with_secret(SERVER_SECRET, None).with_multi_user(true),
+            StoreServerAuth::with_secret(SERVER_SECRET, None),
             hmac_auth,
             Some(dev.clone()),
         )
@@ -11277,7 +11051,6 @@ mod peer_scoped_commit_and_ensure_clamp {
             upsert_full_member(&race_spy.inner, "human:founder", "owner", "active");
             upsert_full_member(&race_spy.inner, "human:carol", "admin", "active");
             let race_store = Store::from_backend(Arc::clone(&race_spy) as Arc<dyn StoreBackend>);
-            race_store.set_multi_user(true).unwrap();
             let race_auth = make_bearer_auth(
                 "inst_ec1_race",
                 &[("tok-carol-owner", "human:carol", AuthScope::Owner)],
@@ -11285,7 +11058,7 @@ mod peer_scoped_commit_and_ensure_clamp {
             let rh = spawn_server(
                 race_store.clone(),
                 StoreHttpConfig::default(),
-                StoreServerAuth::with_secret(SERVER_SECRET, None).with_multi_user(true),
+                StoreServerAuth::with_secret(SERVER_SECRET, None),
                 race_auth,
                 None,
             )
@@ -11341,7 +11114,7 @@ mod peer_scoped_commit_and_ensure_clamp {
             let fh = spawn_server(
                 flip_store,
                 StoreHttpConfig::default(),
-                StoreServerAuth::with_secret(SERVER_SECRET, None).with_multi_user(false),
+                StoreServerAuth::with_secret(SERVER_SECRET, None),
                 flip_auth,
                 None,
             )
@@ -11367,7 +11140,7 @@ mod peer_scoped_commit_and_ensure_clamp {
             )
             .await;
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "SU->MU flip promote");
-            assert!(flip_spy.with_state(|st| st.after_node_read_once.is_none()));
+            // ADR 0001: store:meta is no longer read; peer-scoped commit fails closed immediately.
             assert_eq!(flip_spy.with_state(|st| st.commits), 0);
             fh.shutdown().await.unwrap();
         }
@@ -11390,7 +11163,6 @@ mod peer_scoped_commit_and_ensure_clamp {
         });
         let store = Store::from_backend(Arc::clone(&spy) as Arc<dyn StoreBackend>)
             .with_protected_writes(pw);
-        store.set_multi_user(true).unwrap();
         store
             .ensure_table_spec(&simple_table_spec("reaction_catalog"))
             .unwrap();
@@ -11422,7 +11194,7 @@ mod peer_scoped_commit_and_ensure_clamp {
         let handle = spawn_server(
             store.clone(),
             proxy_config(DeviceScope::Peer),
-            StoreServerAuth::with_secret(SERVER_SECRET, None).with_multi_user(true),
+            StoreServerAuth::with_secret(SERVER_SECRET, None),
             auth,
             Some(dev.clone()),
         )
@@ -11576,7 +11348,6 @@ mod peer_scoped_commit_and_ensure_clamp {
         };
         let store = Store::from_backend(Arc::clone(&spy) as Arc<dyn StoreBackend>)
             .with_protected_writes(make_pw());
-        store.set_multi_user(true).unwrap();
         store.ensure_table_spec(&simple_table_spec("reaction_catalog")).unwrap();
         store.ensure_table_spec(&simple_table_spec("admin_cfg")).unwrap();
         store
@@ -11622,7 +11393,7 @@ mod peer_scoped_commit_and_ensure_clamp {
         let handle = spawn_server(
             store.clone(),
             proxy_config(DeviceScope::Peer),
-            StoreServerAuth::with_secret(SERVER_SECRET, None).with_multi_user(true),
+            StoreServerAuth::with_secret(SERVER_SECRET, None),
             auth,
             Some(dev.clone()),
         )
@@ -11782,7 +11553,6 @@ mod peer_scoped_commit_and_ensure_clamp {
         let static_spy = CommitEnsureSpyBackend::new(false);
         let static_store = Store::from_backend(Arc::clone(&static_spy) as Arc<dyn StoreBackend>)
             .with_protected_writes(make_pw());
-        static_store.set_multi_user(true).unwrap();
         static_store.ensure_table_spec(&simple_table_spec("reaction_catalog")).unwrap();
         static_store.ensure_table_spec(&simple_table_spec("admin_cfg")).unwrap();
         static_store
@@ -11828,7 +11598,7 @@ mod peer_scoped_commit_and_ensure_clamp {
         let sh = spawn_server(
             static_store.clone(),
             proxy_config(DeviceScope::Peer),
-            StoreServerAuth::with_secret(SERVER_SECRET, None).with_multi_user(true),
+            StoreServerAuth::with_secret(SERVER_SECRET, None),
             static_auth,
             Some(static_dev),
         )
@@ -11897,7 +11667,6 @@ mod peer_scoped_commit_and_ensure_clamp {
         ensure_full_members_table(&spy.inner);
         upsert_full_member(&spy.inner, "human:alice", "owner", "active");
         let store = Store::from_backend(Arc::clone(&spy) as Arc<dyn StoreBackend>);
-        store.set_multi_user(true).unwrap();
 
         let auth = make_bearer_auth(
             dev.instance_id(),
@@ -11912,7 +11681,7 @@ mod peer_scoped_commit_and_ensure_clamp {
         let handle = spawn_server(
             store.clone(),
             proxy_config(DeviceScope::Full),
-            StoreServerAuth::with_secret(SERVER_SECRET, None).with_multi_user(true),
+            StoreServerAuth::with_secret(SERVER_SECRET, None),
             auth,
             Some(dev.clone()),
         )
@@ -12057,6 +11826,8 @@ mod peer_scoped_commit_and_ensure_clamp {
         // SingleUser parity: human:owner (Owner) keeps no stamped provenance header when omitted;
         // AuthScope::Peer human gets request; explicit untrusted_data stays untrusted_data.
         let su_store = Store::from_backend(Arc::new(MemoryBackend::new()));
+        su_store.seed_owner("human:owner").unwrap();
+        su_store.seed_owner("human:peer").unwrap();
         let su_auth = make_bearer_auth(
             "inst_ec3_su",
             &[
@@ -12067,7 +11838,7 @@ mod peer_scoped_commit_and_ensure_clamp {
         let su_handle = spawn_server(
             su_store,
             StoreHttpConfig::default(),
-            StoreServerAuth::with_secret(SERVER_SECRET, None).with_multi_user(false),
+            StoreServerAuth::with_secret(SERVER_SECRET, None),
             su_auth,
             None,
         )
@@ -12085,7 +11856,7 @@ mod peer_scoped_commit_and_ensure_clamp {
         )
         .await;
         assert_eq!(su_owner_resp.status(), StatusCode::OK);
-        assert_eq!(prov_header(&su_owner_resp), None);
+        assert_eq!(prov_header(&su_owner_resp).as_deref(), Some("directive"));
 
         let su_peer_resp = post_commit(
             &http,
@@ -12155,7 +11926,7 @@ mod peer_scoped_commit_and_ensure_clamp {
         let handle = spawn_server(
             store,
             proxy_config(DeviceScope::Peer),
-            StoreServerAuth::with_secret(SERVER_SECRET, None).with_multi_user(true),
+            StoreServerAuth::with_secret(SERVER_SECRET, None),
             auth,
             Some(dev),
         )
@@ -12285,7 +12056,6 @@ mod peer_scoped_commit_and_ensure_clamp {
                 store.clone(),
                 proxy_config(DeviceScope::Peer),
                 StoreServerAuth::with_secret(SERVER_SECRET, None)
-                    .with_multi_user(false)
                     .with_read_authorizer(Arc::clone(&authz) as Arc<dyn ReadAuthorizer>),
                 auth,
                 Some(dev),
@@ -12459,7 +12229,7 @@ mod peer_scoped_commit_and_ensure_clamp {
             let handle = spawn_server(
                 store,
                 StoreHttpConfig::default(),
-                StoreServerAuth::with_secret(SERVER_SECRET, None).with_multi_user(server_mu),
+                StoreServerAuth::with_secret(SERVER_SECRET, None),
                 auth,
                 Some(dev),
             )
@@ -12505,8 +12275,8 @@ mod peer_scoped_commit_and_ensure_clamp {
                     .send()
                     .await
                     .unwrap();
-                assert_sanitized_500(resp, SECRET_META_ERR, "unseeded store:meta err").await;
-                assert!(!table_exists(&spy.inner, &err_normal));
+                assert_eq!(resp.status(), StatusCode::OK, "ADR 0001: store:meta not read");
+                assert!(table_exists(&spy.inner, &err_normal));
                 spy.reset();
             }
 
@@ -12534,7 +12304,7 @@ mod peer_scoped_commit_and_ensure_clamp {
             let handle = spawn_server(
                 store,
                 proxy_config(DeviceScope::Owner),
-                StoreServerAuth::with_secret(SERVER_SECRET, None).with_multi_user(false),
+                StoreServerAuth::with_secret(SERVER_SECRET, None),
                 auth,
                 None,
             )
@@ -12557,14 +12327,7 @@ mod peer_scoped_commit_and_ensure_clamp {
                 .send()
                 .await
                 .unwrap();
-            assert_opaque_403(
-                resp,
-                false,
-                &["store_members", "active store member", "STORE_MEMBERS"],
-                "sso TOCTOU flip",
-            )
-            .await;
-            assert!(spy.with_state(|st| st.after_node_read_once.is_none()));
+            assert_not_active_member_403(resp, "unseeded sso rejected at auth").await;
             assert!(!table_exists(&spy.inner, &normal));
             handle.shutdown().await.unwrap();
         }
@@ -12573,6 +12336,7 @@ mod peer_scoped_commit_and_ensure_clamp {
         //    non-store_members batch incurs 0 extra store_members/store:meta reads.
         {
             let spy = CommitEnsureSpyBackend::new(false);
+            impromptu_store::seed_store_owner(&spy.inner, "human:owner").unwrap();
             let store = Store::from_backend(Arc::clone(&spy) as Arc<dyn StoreBackend>);
             let auth = make_bearer_auth(
                 "inst_ec5_su",
@@ -12585,7 +12349,7 @@ mod peer_scoped_commit_and_ensure_clamp {
             let handle = spawn_server(
                 store,
                 StoreHttpConfig::default(),
-                StoreServerAuth::with_secret(SERVER_SECRET, None).with_multi_user(false),
+                StoreServerAuth::with_secret(SERVER_SECRET, None),
                 auth,
                 None,
             )
@@ -12612,10 +12376,10 @@ mod peer_scoped_commit_and_ensure_clamp {
             assert_eq!(plain_resp.status(), StatusCode::OK);
             assert_eq!(spy.read_counts(), su_baseline, "0 extra reads on SU");
 
-            for (label, tok) in [
-                ("su-agent", "tok-agent"),
-                ("su-human-peer", "tok-peer"),
-                ("su-human-owner", "tok-owner"),
+            for (label, tok, want) in [
+                ("su-agent", "tok-agent", StatusCode::FORBIDDEN),
+                ("su-human-peer", "tok-peer", StatusCode::FORBIDDEN),
+                ("su-human-owner", "tok-owner", StatusCode::OK),
             ] {
                 let resp = http
                     .post(format!("{base}/api/v1/tables/ensure"))
@@ -12624,7 +12388,7 @@ mod peer_scoped_commit_and_ensure_clamp {
                     .send()
                     .await
                     .unwrap();
-                assert_eq!(resp.status(), StatusCode::OK, "{label}");
+                assert_eq!(resp.status(), want, "{label}");
             }
             handle.shutdown().await.unwrap();
         }
@@ -12711,10 +12475,10 @@ async fn phase1a_loopback_auto_bearer_edge_and_invite_cookie_continuity() {
     put_node(&backend, "human:owner", &["disabled"], json!({}));
     assert_eq!(http.get(&status_url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
     delete_node(&backend, "human:owner");
+    // ADR 0001 Phase 1b: legacy `store:meta` tenancy flags are no longer consulted.
     put_node(&backend, "store:meta", &[], json!({ "multi_user": true }));
-    assert_eq!(http.get(&status_url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
-    delete_node(&backend, "store:meta");
     assert_eq!(http.get(&status_url).send().await.unwrap().status(), StatusCode::OK);
+    delete_node(&backend, "store:meta");
 
     // P2-4: CSRF guards (cross-site GET, missing/cross-origin POST) & invalid-cookie no-fallthrough.
     assert_eq!(

@@ -1753,6 +1753,7 @@ async fn store_policy_seeder_install_uninstall_round_trips_deprecated_schemas_e2
 
     let store = in_memory_store();
     let owner = Caller::new("human:alice");
+    store.seed_owner("human:alice").unwrap();
     let seeder =
         StorePolicyAndStoreSeeder::for_paths(store.clone(), owner.clone(), &paths)
             .with_base_policy(base.clone());
@@ -2182,6 +2183,7 @@ async fn w3_2c_r1_regressions_protocol_squat_keep_readonly_taint_rollback_pagina
     let agent = Caller::new("agent:w1");
     let default_base = build_oss_policy_bundle();
     assert!(!default_base.graph_schema.enforce_registered_schemas);
+    store.seed_owner("human:alice").unwrap();
     let seeder = StorePolicyAndStoreSeeder::for_paths(store.clone(), owner.clone(), &paths);
     let agent_seeder = StorePolicyAndStoreSeeder::for_paths(store.clone(), agent.clone(), &paths);
 
@@ -2543,6 +2545,7 @@ spec_ref = "ui/aux_legacy.json"
     let store2 = in_memory_store();
     let mut strict_base = build_oss_policy_bundle();
     strict_base.graph_schema.enforce_registered_schemas = true;
+    store2.seed_owner("human:alice").unwrap();
     let seeder2 = StorePolicyAndStoreSeeder::for_paths(store2.clone(), owner.clone(), &paths2)
         .with_base_policy(strict_base.clone());
     let alpha_ov = json!({
@@ -2652,6 +2655,7 @@ async fn protocol_snapshot_ids_preserve_chronological_order_and_extends() {
         let paths = PkgPaths::resolve(Some(&tmp.path().join("cfg/config.toml")));
         let store = in_memory_store();
         let owner = Caller::new("human:alice");
+        store.seed_owner("human:alice").unwrap();
         let seeder = StorePolicyAndStoreSeeder::for_paths(store.clone(), owner, &paths)
             .with_base_policy(build_oss_policy_bundle());
 
@@ -2796,6 +2800,7 @@ async fn protocol_snapshot_ids_preserve_chronological_order_and_extends() {
     };
     install_package(&paths, &opts, Some(&ImpUiManifestValidator), None).await.unwrap();
     let store = in_memory_store();
+    store.seed_owner("human:alice").unwrap();
     let seeder = StorePolicyAndStoreSeeder::for_paths(store.clone(), Caller::new("human:alice"), &paths);
     opts.force = true;
     install_package(&paths, &opts, Some(&ImpUiManifestValidator), Some(&seeder)).await.unwrap();

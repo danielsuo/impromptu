@@ -659,7 +659,8 @@ async fn imp_pair_list_and_revoke_work_live_with_running_ui_server() {
     // Start a real in-process `StoreHttpServer` with device_auth enabled on an ephemeral port.
     impromptu::register_oss_builtins();
     fs::create_dir_all(&auth_dir).unwrap();
-    let store = impromptu_store::open_store_path(&store_path).expect("open store");
+    let store = impromptu::supervise::open_sqlite_store_at(&store_path, false).await.expect("open store");
+    store.seed_owner("human:owner").expect("seed owner");
     let dev_store =
         impromptu_store_http::DeviceAuthStore::open(&auth_dir).expect("open device auth");
     let sh = impromptu_store_http::StoreHttpServer::from_store(store)
@@ -1133,6 +1134,10 @@ async fn imp_pair_colocated_imp_ui_preserves_instance_id_and_rejects_replay_and_
 
     let imp = common::find_imp_binary();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    {
+        let st = impromptu::supervise::open_sqlite_store_at(&store_path, false).await.expect("open store");
+        st.seed_owner("human:owner").expect("seed owner");
+    }
     let (ui1, port1) = spawn_imp_ui(&imp, &home, &xdg_cfg, &xdg_state, &cfg_path, &store_path).await;
     let base1 = format!("http://127.0.0.1:{port1}");
 

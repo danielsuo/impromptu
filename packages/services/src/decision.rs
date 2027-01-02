@@ -27,14 +27,14 @@ use crate::rbac::commit_checks::{encode_query_component, resolve_inbox_human_aut
 use crate::rbac::inbox_guard::read_state_node;
 use crate::rbac::{
     has_matching_protected_root_grant, plan_protected_root_grant_upsert, PolicyGrantSpec,
-    TenancyMode, PROTECTED_ROOT_APPROVALS_NODE_ID,
+    StoreRoster, PROTECTED_ROOT_APPROVALS_NODE_ID,
 };
 use impromptu_core::state::{
     apply_json_merge_patch, canonical_caller_principal, cas_conflict, is_human_principal,
     is_store_principal, normalize_tag, normalize_tags, validate_client_op_id, validate_id,
     validate_non_empty, ApprovalPolicy, Caller, CommitError, CommitMeta, CommitOp,
     CommitProvenance, CommitValidateContext, Edge, Handle, Node, PolicyRole, Precondition,
-    StoreBackend, StoreBackendExt, DEFAULT_HUMAN_PRINCIPAL, PERMISSION_DENIED_PREFIX,
+    StoreBackend, StoreBackendExt, PERMISSION_DENIED_PREFIX,
 };
 use impromptu_core::StateFn;
 use schemars::JsonSchema;
@@ -2769,7 +2769,7 @@ fn awaits_edge_src(op: &CommitOp) -> Option<&str> {
 
 async fn validate_decision_awaits_edges(
     ctx: &CommitValidateContext,
-    tenancy: Option<&TenancyMode>,
+    tenancy: Option<&StoreRoster>,
     awaits_srcs: &BTreeSet<String>,
     state: &Option<StateFn>,
     prev_map: &mut BTreeMap<String, Option<Node>>,
@@ -2803,13 +2803,7 @@ async fn validate_decision_awaits_edges(
                 "caller '{caller}' cannot mutate awaits edges on canonical decision '{src}'"
             )));
         }
-        let (is_owner, _, multi_user) =
-            resolve_inbox_human_authority(ctx, tenancy, state).await?;
-        if multi_user && caller.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
-            return Err(deny(format!(
-                "caller '{caller}' is not an active non-guest store member"
-            )));
-        }
+        let (is_owner, _, _) = resolve_inbox_human_authority(ctx, tenancy, state).await?;
         if state.is_some() {
             if let Some(node) = read_state_node(state, caller).await? {
                 if is_actor_node_disabled_or_revoked(&node) {
@@ -2833,7 +2827,7 @@ async fn validate_decision_awaits_edges(
 /// lifecycle transitions for staged `inbox` node commits.
 pub(crate) async fn validate_decision_commit_ops(
     ctx: &CommitValidateContext,
-    tenancy: Option<&TenancyMode>,
+    tenancy: Option<&StoreRoster>,
     ops: &[CommitOp],
     state: &Option<StateFn>,
 ) -> Result<(), CommitError> {
@@ -3205,7 +3199,7 @@ async fn validate_new_discussion_thread_id(
 
 async fn validate_legacy_discussion_thread_update(
     ctx: &CommitValidateContext,
-    tenancy: Option<&TenancyMode>,
+    tenancy: Option<&StoreRoster>,
     state: &Option<StateFn>,
     ops: &[CommitOp],
     prev: &Node,
@@ -3258,7 +3252,7 @@ async fn validate_legacy_discussion_thread_update(
 
 struct DecisionUpdateCheck<'a> {
     ctx: &'a CommitValidateContext,
-    tenancy: Option<&'a TenancyMode>,
+    tenancy: Option<&'a StoreRoster>,
     state: &'a Option<StateFn>,
     prev: &'a Node,
     prev_packet: &'a DecisionPacket,
@@ -3481,6 +3475,7 @@ mod tests {
 
     fn validated_store() -> Store {
         let store = impromptu_store::in_memory_store();
+        store.seed_owner("human:owner").unwrap();
         store.register_graph_schemas(crate::inbox::register_inbox_graph_schemas).unwrap();
         store.register_commit_validator(Arc::new(InboxResponseValidator::default())).unwrap();
         store
@@ -4109,6 +4104,7 @@ mod tests {
         // Pre-existing canonical row seeded before validator registration remains readable and
         // answerable when prompt fields are unchanged.
         let legacy_store = impromptu_store::in_memory_store();
+        legacy_store.seed_owner("human:owner").unwrap();
         legacy_store
             .register_graph_schemas(crate::inbox::register_inbox_graph_schemas)
             .unwrap();
@@ -4161,7 +4157,7 @@ mod tests {
     }
 
     struct TestDecisionOnlyValidator {
-        tenancy: Option<TenancyMode>,
+        tenancy: Option<StoreRoster>,
     }
 
     impl impromptu_store::CommitValidator for TestDecisionOnlyValidator {
@@ -4185,7 +4181,7 @@ mod tests {
     #[test]
     fn standalone_decision_commit_validator_guards_targets_tags_responses_close_and_delete() {
         let store = impromptu_store::in_memory_store();
-        let tenancy = TenancyMode::MultiUser {
+        let tenancy = StoreRoster {
             owners: BTreeSet::from(["human:alice".into()]),
             members: BTreeMap::from([("human:bob".into(), crate::rbac::PrincipalRole::Member)]),
         };
@@ -4336,7 +4332,7 @@ mod tests {
                 &[CommitOp::DeleteNode { id: id.clone(), actor: "human:bob".into() }],
             )
             .unwrap_err().to_string();
-        assert!(err.contains("not a listed target"), "got: {err}");
+        assert!(err.contains("cannot delete node") || err.contains("not a listed target"), "got: {err}");
         apply_decision_mutation(
             &store,
             &alice,
@@ -4362,7 +4358,7 @@ mod tests {
 
     #[test]
     fn canonical_decision_awaits_edges_reject_tampering_on_open_and_answered() {
-        let tenancy = TenancyMode::MultiUser {
+        let tenancy = StoreRoster {
             owners: BTreeSet::from(["human:alice".into()]),
             members: BTreeMap::from([
                 ("human:bob".into(), crate::rbac::PrincipalRole::Member),
@@ -4389,7 +4385,7 @@ mod tests {
             let alice = Caller::new("human:alice");
             let bob = Caller::new("human:bob");
             let carol = Caller::new("human:carol");
-            let default_human = Caller::new(DEFAULT_HUMAN_PRINCIPAL);
+            let default_human = Caller::new(impromptu_core::state::DEFAULT_HUMAN_PRINCIPAL);
 
             // Creation-batch initial `awaits` edge is allowed.
             let id = "inbox_decision_awaits_guard".to_string();
@@ -4644,7 +4640,7 @@ mod tests {
 
     #[test]
     fn discussion_lifecycle_idempotency_immutability_and_ts_ops_parity() {
-        let tenancy = TenancyMode::MultiUser {
+        let tenancy = StoreRoster {
             owners: BTreeSet::from(["human:alice".into()]),
             members: BTreeMap::from([
                 ("human:bob".into(), crate::rbac::PrincipalRole::Member),

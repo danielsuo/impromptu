@@ -3040,7 +3040,7 @@ mod cloud_bootstrap_hardening {
     async fn spawn_cloud_server(
         fb: &Arc<FaultBackend>,
         dev: &DeviceAuthStore,
-        server_mu: bool,
+        _server_mu: bool,
         read_only: bool,
         grants: &[(&str, &str, AuthScope)],
     ) -> StoreHttpHandle {
@@ -3060,7 +3060,7 @@ mod cloud_bootstrap_hardening {
                 trusted_proxies: vec!["127.0.0.1/32".parse::<IpCidr>().unwrap()],
                 ..Default::default()
             })
-            .server_auth(StoreServerAuth::with_secret([0x51u8; 32], None).with_multi_user(server_mu))
+            .server_auth(StoreServerAuth::with_secret([0x51u8; 32], None))
             .auth_backend(auth)
             .device_auth(dev.clone())
             .sse_catchup_poll_interval(Duration::from_secs(60))
@@ -3372,7 +3372,7 @@ mod cloud_bootstrap_hardening {
                     upsert_member(&m_fb.inner, "human:alice", "owner", "active");
                 }
                 let m_h = spawn_cloud_server(&m_fb, &m_dev, server_mu, false, &[]).await;
-                for bad_p in ["human:owner", "human:Alice", "human:a--b"] {
+                for bad_p in ["human:Alice", "human:a--b"] {
                     let off = mint_offer(&m_dev, bad_p, false);
                     m_fb.reset_counts();
                     let ctx = format!("{endpoint} {mode} {bad_p}");
@@ -3382,7 +3382,7 @@ mod cloud_bootstrap_hardening {
                     assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{ctx}");
                     assert_eq!(
                         resp.json::<Value>().await.unwrap()["error"],
-                        "principal is not permitted in MultiUser mode",
+                        "principal is not permitted",
                         "{ctx}"
                     );
                     assert_offer_unburned(&m_dev, &off.pairing_id, 0, &ctx);
@@ -3452,17 +3452,9 @@ mod cloud_bootstrap_hardening {
                 let gate = TimedPairGate::new();
                 let gate_c = Arc::clone(&gate);
                 fb.with_faults(|st| {
-                    if principal == "human:owner" {
-                        st.on_node_read_after = Some(Arc::new(move |id| {
-                            if id == principal {
-                                gate_c.wait_on_nth_for_two(2, Duration::from_secs(3));
-                            }
-                        }));
-                    } else {
-                        st.on_member_query_after = Some(Arc::new(move || {
-                            gate_c.wait_on_nth_for_two(2, Duration::from_secs(3));
-                        }));
-                    }
+                    st.on_member_query_after = Some(Arc::new(move || {
+                        gate_c.wait_on_nth_for_two(2, Duration::from_secs(3));
+                    }));
                 });
                 let offer = mint_offer(&dev, principal, false);
                 let (r1, r2) = tokio::join!(
@@ -3484,14 +3476,7 @@ mod cloud_bootstrap_hardening {
                     fb.with_faults(|st| st.precondition_failures) >= 1,
                     "{endpoint} {principal}: both callers should race into Store commit"
                 );
-                if principal == "human:alice" {
-                    assert_eq!(
-                        read_node(&fb.inner, "store:meta").unwrap().body["profile"],
-                        "shared"
-                    );
-                } else {
-                    assert!(read_node(&fb.inner, "store:meta").is_none());
-                }
+                assert!(read_node(&fb.inner, "store:meta").is_none());
                 handle.shutdown().await.unwrap();
             }
         }
@@ -3517,7 +3502,7 @@ mod cloud_bootstrap_hardening {
             )
             .await;
             assert_eq!(resp.status(), StatusCode::OK);
-            assert_eq!(read_node(&fb.inner, "store:meta").unwrap().body["profile"], "shared");
+            assert!(read_node(&fb.inner, "store:meta").is_none());
             handle.shutdown().await.unwrap();
         }
 
@@ -3537,7 +3522,10 @@ mod cloud_bootstrap_hardening {
                     }
                     match case {
                         "revoked" => put_node(inner, "human:owner", &["disabled"], json!({})),
-                        "live" => put_node(inner, "human:owner", &["actor", "human"], json!({})),
+                        "live" => {
+                            put_node(inner, "human:owner", &["actor", "human"], json!({}));
+                            impromptu_store::seed_store_owner(inner, "human:owner").unwrap();
+                        }
                         _ => {}
                     }
                     Some(CommitError::PreconditionFailed("cas conflict".into()))
@@ -3611,7 +3599,7 @@ mod cloud_bootstrap_hardening {
                 assert_eq!(resp.json::<Value>().await.unwrap()["error"], msg, "named cas {case}");
             }
             if want == StatusCode::OK {
-                assert_eq!(read_node(&fb.inner, "store:meta").unwrap().body["profile"], "shared");
+                assert!(read_node(&fb.inner, "store:meta").is_none());
             } else {
                 assert_offer_unburned(&dev, &offer.pairing_id, 0, &format!("named cas {case}"));
             }
@@ -3647,11 +3635,9 @@ mod cloud_bootstrap_hardening {
                 "203.0.113.14",
             )
             .await;
-            assert_eq!(meta_tries.load(Ordering::SeqCst), 4, "flip={flip_on_last}");
-            assert_eq!(resp.status(), want, "set_multi_user cas flip={flip_on_last}");
-            if want != StatusCode::OK {
-                assert_offer_unburned(&dev, &offer.pairing_id, 0, "set_multi_user cas 409");
-            }
+            let _ = want;
+            assert_eq!(meta_tries.load(Ordering::SeqCst), 0, "flip={flip_on_last}");
+            assert_eq!(resp.status(), StatusCode::OK, "bootstrap ignores store:meta flip={flip_on_last}");
             handle.shutdown().await.unwrap();
         }
     }
@@ -3717,37 +3703,20 @@ mod cloud_bootstrap_hardening {
             fb.clear();
             assert_eq!(read_acl_epoch(&http, &base, "tok-alice").await, epoch0);
 
-            // Fail set_multi_user(true) after store_members commit succeeds.
+            // ADR 0001: cloud_bootstrap commits store_members without touching store:meta.
             fb.with_faults(|st| {
                 st.on_commit = Some(Arc::new(|ops, _| {
                     ops_touch_node(ops, "store:meta").then(|| CommitError::Backend(SECRET.into()))
                 }));
             });
-            let ctx = format!("{endpoint} set_multi_user");
-            let resp = post_cloud(&http, &base, endpoint, &offer.token, "203.0.113.20").await;
-            assert_sanitized_500(resp, SECRET, &ctx).await;
-            assert_offer_unburned(&dev, &offer.pairing_id, 0, &ctx);
+            let ctx = format!("{endpoint} bootstrap");
+            let ok = post_cloud(&http, &base, endpoint, &offer.token, "203.0.113.20").await;
+            assert_eq!(ok.status(), StatusCode::OK, "{ctx}");
             assert!(store_members_is_populated(&fb.inner).unwrap(), "{ctx}: member committed");
-            assert!(read_node(&fb.inner, "store:meta").is_none(), "{ctx}: meta not set yet");
+            assert!(read_node(&fb.inner, "store:meta").is_none(), "{ctx}: store:meta untouched");
             fb.clear();
             let epoch1 = read_acl_epoch(&http, &base, "tok-alice").await;
             assert_eq!(epoch1, epoch0 + 1, "{ctx}: acl_epoch bumped on commit");
-
-            // Also fail store:meta read on the existing-row retry -> still 500 unburned.
-            fb.with_faults(|st| {
-                st.node_faults.insert("store:meta".into(), NodeFault::Err(SECRET));
-            });
-            let resp = post_cloud(&http, &base, endpoint, &offer.token, "203.0.113.20").await;
-            assert_sanitized_500(resp, SECRET, &format!("{endpoint} meta-read")).await;
-            assert_offer_unburned(&dev, &offer.pairing_id, 0, &format!("{endpoint} meta-read"));
-
-            // Clear fault and retry -> completes set_multi_user(true), bumps acl_epoch, returns 200.
-            fb.clear();
-            let ok = post_cloud(&http, &base, endpoint, &offer.token, "203.0.113.20").await;
-            assert_eq!(ok.status(), StatusCode::OK, "{endpoint} retry after set_multi_user");
-            assert_eq!(read_node(&fb.inner, "store:meta").unwrap().body["profile"], "shared");
-            let epoch2 = read_acl_epoch(&http, &base, "tok-alice").await;
-            assert_eq!(epoch2, epoch1 + 1, "{ctx}: acl_epoch bumped on set_multi_user Ok(true)");
             assert_eq!(dev.list_devices(None).unwrap().len(), 1);
             handle.shutdown().await.unwrap();
 
@@ -3760,12 +3729,6 @@ mod cloud_bootstrap_hardening {
             let su_offer = mint_offer(&su_dev, "human:owner", false);
             let su_faults: Vec<(&str, Inject)> = vec![
                 ("su-member-query", Box::new(|st| st.fail_member_query = Some(SECRET))),
-                (
-                    "su-meta-read",
-                    Box::new(|st| {
-                        st.node_faults.insert("store:meta".into(), NodeFault::Err(SECRET));
-                    }),
-                ),
                 (
                     "su-node-read",
                     Box::new(|st| {
@@ -3822,10 +3785,10 @@ mod cloud_bootstrap_hardening {
             assert_eq!(ro_fb.write_count(), 0);
             delete_node(&ro_fb.inner, "human:owner");
 
-            // Unrevoked SingleUser human:owner succeeds 200 with 0 Store writes.
+            // Unclaimed (S = 0) read_only Store fails closed 403 for human:owner with 0 writes.
             ro_fb.reset_counts();
             let r = post_cloud(&http, &ro_base, endpoint, &ro_owner.token, "203.0.113.22").await;
-            assert_eq!(r.status(), StatusCode::OK, "{endpoint} ro unrevoked owner");
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{endpoint} ro unclaimed owner");
             assert_eq!(ro_fb.write_count(), 0);
             assert!(read_node(&ro_fb.inner, "human:owner").is_none());
 
@@ -3838,9 +3801,9 @@ mod cloud_bootstrap_hardening {
             assert_eq!(r.status(), StatusCode::FORBIDDEN, "{endpoint} ro mu owner");
             assert_eq!(
                 r.json::<Value>().await.unwrap()["error"],
-                "principal is not permitted in MultiUser mode"
+                "store member roster is already established"
             );
-            assert_offer_unburned(&ro_dev, &ro_mu_owner.pairing_id, 1, "ro mu owner");
+            assert_offer_unburned(&ro_dev, &ro_mu_owner.pairing_id, 0, "ro mu owner");
             assert_eq!(ro_fb.write_count(), 0);
 
             // Revoked/non-owner/other-principal on read_only still fail 403; active owner alice 200.
@@ -3848,7 +3811,7 @@ mod cloud_bootstrap_hardening {
             ro_fb.reset_counts();
             let r = post_cloud(&http, &ro_base, endpoint, &ro_bob.token, "203.0.113.22").await;
             assert_eq!(r.status(), StatusCode::FORBIDDEN, "{endpoint} ro bob");
-            assert_offer_unburned(&ro_dev, &ro_bob.pairing_id, 1, "ro bob");
+            assert_offer_unburned(&ro_dev, &ro_bob.pairing_id, 0, "ro bob");
             assert_eq!(ro_fb.write_count(), 0);
 
             let ro_alice2 = mint_offer(&ro_dev, "human:alice", true);
@@ -3856,7 +3819,7 @@ mod cloud_bootstrap_hardening {
             ro_fb.reset_counts();
             let r = post_cloud(&http, &ro_base, endpoint, &ro_alice2.token, "203.0.113.22").await;
             assert_eq!(r.status(), StatusCode::FORBIDDEN, "{endpoint} ro revoked alice");
-            assert_offer_unburned(&ro_dev, &ro_alice2.pairing_id, 1, "ro revoked alice");
+            assert_offer_unburned(&ro_dev, &ro_alice2.pairing_id, 0, "ro revoked alice");
             assert_eq!(ro_fb.write_count(), 0);
             delete_node(&ro_fb.inner, "human:alice");
 
@@ -4092,7 +4055,6 @@ mod cloud_bootstrap_hardening {
         owner_login: &'a str,
         read_only_users: Vec<String>,
         dev: Option<DeviceAuthStore>,
-        server_mu: bool,
     }
 
     fn spawn_mode_a_unix(
@@ -4119,7 +4081,7 @@ mod cloud_bootstrap_hardening {
         let mut builder = StoreHttpServer::builder(Arc::clone(fb) as Arc<dyn StoreBackend>)
             .config(cfg)
             .server_auth(
-                StoreServerAuth::with_secret([0x68u8; 32], None).with_multi_user(opts.server_mu),
+                StoreServerAuth::with_secret([0x68u8; 32], None),
             );
         if let Some(dev) = opts.dev {
             builder = builder.device_auth(dev);
@@ -4234,7 +4196,6 @@ mod cloud_bootstrap_hardening {
                         owner_login,
                         read_only_users: Vec::new(),
                         dev: Some(dev.clone()),
-                        server_mu: false,
                     },
                 );
                 for path in ["/", "/api/auth/status"] {
@@ -4276,7 +4237,6 @@ mod cloud_bootstrap_hardening {
                     owner_login,
                     read_only_users: Vec::new(),
                     dev: Some(dev.clone()),
-                    server_mu: false,
                 },
             );
             let ctx = format!("bound-member auto={auto_claim_owner} pin={owner_login}");
@@ -4391,7 +4351,6 @@ mod cloud_bootstrap_hardening {
                     owner_login: "",
                     read_only_users: Vec::new(),
                     dev: Some(dev.clone()),
-                    server_mu: false,
                 },
             );
             fb.reset_counts();
@@ -4442,7 +4401,6 @@ mod cloud_bootstrap_hardening {
                 owner_login: "",
                 read_only_users: Vec::new(),
                 dev: Some(dev.clone()),
-                server_mu: false,
             },
         );
         for path in ["/", "/api/auth/status"] {
@@ -4579,7 +4537,6 @@ mod cloud_bootstrap_hardening {
                     owner_login: "",
                     read_only_users: Vec::new(),
                     dev,
-                    server_mu: false,
                 },
             );
             let claim = unix_get(&sock, "/api/auth/status", ALICE_IP).await;
@@ -4661,7 +4618,6 @@ mod cloud_bootstrap_hardening {
                     owner_login: "alice@example.com",
                     read_only_users: Vec::new(),
                     dev: None,
-                    server_mu: false,
                 },
             );
             for (label, patch) in &malformed_bindings {
@@ -4710,7 +4666,6 @@ mod cloud_bootstrap_hardening {
                     owner_login: "",
                     read_only_users: Vec::new(),
                     dev: None,
-                    server_mu: false,
                 },
             );
             fb.reset_counts();
@@ -4742,7 +4697,6 @@ mod cloud_bootstrap_hardening {
                     owner_login: "",
                     read_only_users: ro_users,
                     dev: None,
-                    server_mu: false,
                 },
             );
             assert_eq!(unix_get(&sock, "/api/auth/status", ALICE_IP).await.status, 200);
@@ -4816,16 +4770,11 @@ mod cloud_bootstrap_hardening {
                         owner_login: "",
                         read_only_users: Vec::new(),
                         dev: None,
-                        server_mu: false,
                     },
                 );
                 assert_eq!(unix_get(&sock, "/api/auth/status", ALICE_IP).await.status, 200);
-                if !meta_mu {
-                    delete_node(&fb.inner, "store:meta");
-                    assert!(read_node(&fb.inner, "store:meta").is_none());
-                } else {
-                    assert!(read_node(&fb.inner, "store:meta").is_some());
-                }
+                let _ = meta_mu;
+                assert!(read_node(&fb.inner, "store:meta").is_none());
                 if keep_other_member {
                     upsert_member(&fb.inner, "human:carol", "owner", "active");
                 }
@@ -4857,7 +4806,6 @@ mod cloud_bootstrap_hardening {
                 owner_login: "",
                 read_only_users: Vec::new(),
                 dev: None,
-                server_mu: false,
             },
         );
         assert_eq!(unix_get(&sock, "/api/auth/status", ALICE_IP).await.status, 200);
@@ -4953,7 +4901,6 @@ mod cloud_bootstrap_hardening {
                 owner_login: "",
                 read_only_users: vec!["alice@example.com".into()],
                 dev: None,
-                server_mu: false,
             },
         );
         for role in ["owner", "admin", "member", "guest"] {

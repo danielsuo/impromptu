@@ -917,12 +917,12 @@ async fn before_commit_hook_enforces_reaction_and_catalog_guards() {
     check("human:alice", vec![rx_put("m1", "human:bob", "👍", &bob_pk, "ext", "ext-1", "")])
         .await
         .unwrap();
-    check(
+    assert!(check(
         "human:alice",
         vec![cat_put("acme", "custom:acme:ship", &cat_pk, "/api/blobs/ship1")],
     )
     .await
-    .unwrap();
+    .is_err());
     check("store", vec![cat_put("acme", "custom:acme:ship", &cat_pk, "/api/blobs/ship1")])
         .await
         .unwrap();

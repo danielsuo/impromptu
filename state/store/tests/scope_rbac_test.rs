@@ -129,7 +129,7 @@ fn hierarchical_scope_upward_cap_guest_deny_and_isolation() {
                     "scope_node_id_prefix": "scope:",
                     "enforce_scope_acls": true,
                     "scope_acl_manage_party": { "human": "admin", "agent": null },
-                    "tenancy": { "mode": "single_user", "owner": "human:carol" }
+                    "roster": { "owners": ["human:carol"] }
                 }),
             },
             row_put("store_members", "human:carol", &[("principal", Text("human:carol".into())), ("role", Text("owner".into())), ("status", Text("active".into()))]),
@@ -191,7 +191,6 @@ fn hierarchical_scope_upward_cap_guest_deny_and_isolation() {
         bound: principal.into(),
         is_human: true,
         restricted_tables: Default::default(),
-        multi_user: true,
         authorizer: Some(impromptu_store::ReadAuthorizerHandle::new(authz.clone())),
     };
 
@@ -310,7 +309,7 @@ fn party_thresholds_and_sender_assignee_isolation() {
                 body: json!({
                     "enabled": true,
                     "members_table": "store_members",
-                    "tenancy": { "mode": "single_user", "owner": "human:carol" },
+                    "roster": { "owners": ["human:carol"] },
                     "table_rules": {
                         "store_members": {
                             "write_party": { "human": "admin", "agent": null }
@@ -365,7 +364,6 @@ fn party_thresholds_and_sender_assignee_isolation() {
         bound: principal.into(),
         is_human,
         restricted_tables: Default::default(),
-        multi_user: true,
         authorizer: Some(impromptu_store::ReadAuthorizerHandle::new(authz.clone())),
     };
     assert!(policy_for("human:alice", true)
@@ -408,7 +406,7 @@ fn uniform_no_existence_oracle_on_reads_and_preconditions() {
                     "scope_tag_prefix": "scope:",
                     "scope_node_id_prefix": "secret:",
                     "enforce_scope_acls": true,
-                    "tenancy": { "mode": "single_user", "owner": "human:carol" }
+                    "roster": { "owners": ["human:carol"] }
                 }),
             },
             row_put("store_members", "human:carol", &[("principal", Text("human:carol".into())), ("role", Text("owner".into())), ("status", Text("active".into()))]),
@@ -444,7 +442,6 @@ fn uniform_no_existence_oracle_on_reads_and_preconditions() {
         bound: "human:alice".into(),
         is_human: true,
         restricted_tables: Default::default(),
-        multi_user: true,
         authorizer: Some(impromptu_store::ReadAuthorizerHandle::new(authz)),
     };
 
@@ -628,7 +625,7 @@ fn deep_and_cyclic_scope_inheritance_is_bounded() {
                 "scope_acl_table": "scope_acls",
                 "scope_tag_prefix": "scope:",
                 "enforce_scope_acls": true,
-                "tenancy": { "mode": "single_user", "owner": "human:carol" }
+                "roster": { "owners": ["human:carol"] }
             }),
         },
         row_put("store_members", "human:carol", &[("principal", Text("human:carol".into())), ("role", Text("owner".into())), ("status", Text("active".into()))]),
@@ -701,7 +698,6 @@ fn deep_and_cyclic_scope_inheritance_is_bounded() {
         bound: "human:alice".into(),
         is_human: true,
         restricted_tables: Default::default(),
-        multi_user: true,
         authorizer: Some(impromptu_store::ReadAuthorizerHandle::new(authz)),
     };
     // Hop 17 exceeds MAX_SCOPE_INHERITANCE_HOPS (16), and cycle terminates deterministically -> both deny cleanly.
@@ -823,23 +819,23 @@ fn check_backend_targeted_read_controller_revocation_and_error_propagation() {
     // Empty principal stays Ok(false); store principal stays Ok(true) even on private/human-only.
     for empty in ["", "   "] {
         assert_eq!(
-            check_backend_targeted_read(mem.as_ref(), &rbac, empty, false, true, &pub_req),
+            check_backend_targeted_read(mem.as_ref(), &rbac, empty, false, &pub_req),
             Ok(false)
         );
     }
     assert_eq!(
-        check_backend_targeted_read(mem.as_ref(), &rbac, "store", false, true, &priv_req),
+        check_backend_targeted_read(mem.as_ref(), &rbac, "store", false, &priv_req),
         Ok(true)
     );
     assert_eq!(
-        check_backend_targeted_read(mem.as_ref(), &rbac, "store", false, true, &owner_tbl_req),
+        check_backend_targeted_read(mem.as_ref(), &rbac, "store", false, &owner_tbl_req),
         Ok(true)
     );
 
     // Active controller allows canonical `--` handles (including mixed-case owner segment).
     for agent in ["agent:alice--w1", "agent:Alice--w1"] {
         assert_eq!(
-            check_backend_targeted_read(mem.as_ref(), &rbac, agent, false, true, &pub_req),
+            check_backend_targeted_read(mem.as_ref(), &rbac, agent, false, &pub_req),
             Ok(true),
             "{agent} with active controller"
         );
@@ -856,13 +852,7 @@ fn check_backend_targeted_read_controller_revocation_and_error_propagation() {
             inner: Arc::clone(&mem),
             fail_node_id: fail_id.to_string(),
         };
-        let err = check_backend_targeted_read(
-            &failing,
-            &rbac,
-            principal,
-            principal.starts_with("human:"),
-            true,
-            &pub_req,
+        let err = check_backend_targeted_read(&failing, &rbac, principal, principal.starts_with("human:"), &pub_req,
         )
         .expect_err("node read failure must propagate");
         assert!(err.contains(fail_id), "unexpected error: {err}");
@@ -885,13 +875,13 @@ fn check_backend_targeted_read_controller_revocation_and_error_propagation() {
     .expect("tag controller");
     for agent in ["agent:alice--w1", "agent:Alice--w1"] {
         assert_eq!(
-            check_backend_targeted_read(mem.as_ref(), &rbac, agent, false, true, &pub_req),
+            check_backend_targeted_read(mem.as_ref(), &rbac, agent, false, &pub_req),
             Ok(false),
             "{agent} must be revoked when node:human:alice is tagged"
         );
     }
     assert_eq!(
-        check_backend_targeted_read(mem.as_ref(), &rbac, "agent:alice/w1", false, true, &pub_req),
+        check_backend_targeted_read(mem.as_ref(), &rbac, "agent:alice/w1", false, &pub_req),
         Ok(true),
         "legacy slash handle must not inherit human:alice controller"
     );
@@ -932,19 +922,13 @@ fn check_backend_targeted_read_controller_revocation_and_error_propagation() {
         .expect("update alice");
         for agent in ["agent:alice--w1", "agent:Alice--w1"] {
             assert_eq!(
-                check_backend_targeted_read(mem.as_ref(), &rbac, agent, false, false, &pub_req),
+                check_backend_targeted_read(mem.as_ref(), &rbac, agent, false, &pub_req),
                 Ok(false),
                 "{agent} with {role}/{status}"
             );
         }
         assert_eq!(
-            check_backend_targeted_read(
-                mem.as_ref(),
-                &rbac,
-                "agent:alice/w1",
-                false,
-                false,
-                &pub_req
+            check_backend_targeted_read(mem.as_ref(), &rbac, "agent:alice/w1", false, &pub_req
             ),
             Ok(true),
             "legacy slash handle with {role}/{status}"
@@ -966,13 +950,13 @@ fn check_backend_targeted_read_controller_revocation_and_error_propagation() {
     .expect("delete alice");
     for agent in ["agent:alice--w1", "agent:Alice--w1"] {
         assert_eq!(
-            check_backend_targeted_read(mem.as_ref(), &rbac, agent, false, false, &pub_req),
+            check_backend_targeted_read(mem.as_ref(), &rbac, agent, false, &pub_req),
             Ok(false),
             "{agent} with unlisted controller"
         );
     }
     assert_eq!(
-        check_backend_targeted_read(mem.as_ref(), &rbac, "agent:alice/w1", false, false, &pub_req),
+        check_backend_targeted_read(mem.as_ref(), &rbac, "agent:alice/w1", false, &pub_req),
         Ok(true),
         "legacy slash handle with unlisted human:alice"
     );
@@ -982,7 +966,6 @@ fn read_ctx(principal: &str, is_human: bool) -> impromptu_store::ReadAuthContext
     impromptu_store::ReadAuthContext {
         principal: principal.to_string(),
         is_human,
-        multi_user: true,
     }
 }
 
@@ -1043,7 +1026,7 @@ fn sync_reads_fail_closed_on_errors_and_unexpected_variants() {
         "scope_node_id_prefix": "scope:",
         "scope_parent_edge_kind": "parent_scope",
         "enforce_scope_acls": true,
-        "tenancy": { "mode": "single_user", "owner": "human:carol" }
+        "roster": { "owners": ["human:carol"] }
     });
     let rbac: PolicyRbacDoc = serde_json::from_value(rbac_json.clone()).expect("rbac doc");
 
@@ -1341,7 +1324,7 @@ fn targeted_read_single_node_lookup_invalid_ids_and_owner_scope_eval() {
         "scope_node_id_prefix": "scope:",
         "enforce_scope_acls": true,
         "guest_allow_read_own_node": true,
-        "tenancy": { "mode": "single_user", "owner": "human:carol" }
+        "roster": { "owners": ["human:carol"] }
     });
 
     commit_as(
@@ -1482,7 +1465,6 @@ fn targeted_read_single_node_lookup_invalid_ids_and_owner_scope_eval() {
         bound: "human:alice".into(),
         is_human: true,
         restricted_tables: Default::default(),
-        multi_user: true,
         authorizer: Some(impromptu_store::ReadAuthorizerHandle::new(authz.clone())),
     };
     assert!(matches!(
@@ -1526,7 +1508,7 @@ fn targeted_read_single_node_lookup_invalid_ids_and_owner_scope_eval() {
     }))
     .expect("no-own rbac");
     assert_eq!(
-        check_backend_targeted_read(mem.as_ref(), &no_own_rbac, "human:bad id", true, true, &bad_own_req),
+        check_backend_targeted_read(mem.as_ref(), &no_own_rbac, "human:bad id", true, &bad_own_req),
         Ok(false)
     );
 
@@ -1597,7 +1579,7 @@ fn guest_targeted_read_parity_and_uniform_denial() {
                 "self_owned_human_allowed": true
             }
         },
-        "tenancy": { "mode": "single_user", "owner": "human:carol" }
+        "roster": { "owners": ["human:carol"] }
     });
 
     commit_as(
@@ -1702,7 +1684,6 @@ fn guest_targeted_read_parity_and_uniform_denial() {
         bound: "human:gary".into(),
         is_human: true,
         restricted_tables: Default::default(),
-        multi_user: true,
         authorizer: Some(impromptu_store::ReadAuthorizerHandle::new(authz.clone())),
     };
 
@@ -1768,13 +1749,7 @@ fn guest_targeted_read_parity_and_uniform_denial() {
     let no_own_rbac: PolicyRbacDoc = serde_json::from_value(no_own_json).expect("no-own rbac");
     for id in ["msg-guest-owned", "human:gary"] {
         assert_eq!(
-            check_backend_targeted_read(
-                mem.as_ref(),
-                &no_own_rbac,
-                "human:gary",
-                true,
-                true,
-                &StoreRead::Node { id: id.into() },
+            check_backend_targeted_read(mem.as_ref(), &no_own_rbac, "human:gary", true, &StoreRead::Node { id: id.into() },
             ),
             Ok(false),
             "no-own {id}"
@@ -1839,7 +1814,7 @@ fn edges_party_kind_rules_guest_policy_precondition_and_empty_table() {
     let rbac_json = json!({
         "enabled": true,
         "members_table": "store_members",
-        "tenancy": { "mode": "single_user", "owner": "human:carol" },
+        "roster": { "owners": ["human:carol"] },
         "node_kind_rules": {
             "inbox": {
                 "sender_and_assignee_only": true,
@@ -1914,7 +1889,6 @@ fn edges_party_kind_rules_guest_policy_precondition_and_empty_table() {
         bound: principal.into(),
         is_human,
         restricted_tables: Default::default(),
-        multi_user: true,
         authorizer: Some(impromptu_store::ReadAuthorizerHandle::new(authz.clone())),
     };
 
@@ -2031,7 +2005,7 @@ fn edges_party_kind_rules_guest_policy_precondition_and_empty_table() {
             }
             for p in ["human:carol", "human:gary"] {
                 assert_eq!(
-                    check_backend_targeted_read(mem.as_ref(), &empty_allow_rbac, p, true, true, &req),
+                    check_backend_targeted_read(mem.as_ref(), &empty_allow_rbac, p, true, &req),
                     Ok(false),
                     "check_backend_targeted_read {p} on {req:?}"
                 );
@@ -2186,7 +2160,6 @@ fn inbox_visibility_and_ring_emit_scoping_and_fanout_cap() {
         bound: bound.into(),
         is_human,
         restricted_tables: Default::default(),
-        multi_user: true,
         authorizer: None,
     };
 
@@ -2439,12 +2412,11 @@ fn inbox_and_ring_emit_fail_closed_regressions() {
         target: target.into(),
         payload: json!({ "k": 1 }),
     };
-    let mk_pol = |bound: &str, is_human: bool, multi_user: bool, authz: Option<ReadAuthorizerHandle>| {
+    let mk_pol = |bound: &str, is_human: bool, _multi_user: bool, authz: Option<ReadAuthorizerHandle>| {
         SessionReadPolicy::Principal {
             bound: bound.into(),
             is_human,
             restricted_tables: Default::default(),
-            multi_user,
             authorizer: authz,
         }
     };
@@ -3040,7 +3012,7 @@ fn declarative_node_tag_entries_target_auth_and_unfiltered_parity() {
                 "self_owned_human_allowed": true
             }
         },
-        "tenancy": { "mode": "single_user", "owner": "human:carol" }
+        "roster": { "owners": ["human:carol"] }
     });
     let rbac: PolicyRbacDoc = serde_json::from_value(rbac_json.clone()).expect("rbac doc");
 
@@ -3144,7 +3116,6 @@ fn declarative_node_tag_entries_target_auth_and_unfiltered_parity() {
         bound: principal.into(),
         is_human: true,
         restricted_tables: Default::default(),
-        multi_user: true,
         authorizer: Some(ReadAuthorizerHandle::new(Arc::clone(&authz))),
     };
 
@@ -3220,7 +3191,7 @@ fn declarative_node_tag_entries_target_auth_and_unfiltered_parity() {
                 "{who} Snapshot(NodeTagEntries({form:?}))"
             );
             assert_eq!(
-                check_backend_targeted_read(mem.as_ref(), &rbac, who, true, true, &nte_req),
+                check_backend_targeted_read(mem.as_ref(), &rbac, who, true, &nte_req),
                 Ok(want),
                 "{who} check_backend_targeted_read({form:?})"
             );
@@ -3325,7 +3296,7 @@ fn declarative_node_tag_entries_target_auth_and_unfiltered_parity() {
         commit_as(&su_store, "store", CommitProvenance::Directive, &[], &ops).expect("seed su");
         let su_authz = su_store.declarative_policy_read_authorizer().unwrap();
         let su_read = |req: StoreRead| su_mem.read(req);
-        for (principal, is_human, multi_user) in [
+        for (principal, is_human, _multi_user) in [
             ("human:owner", true, false),
             ("agent:w1", false, false),
             ("human:gary", true, true),
@@ -3333,7 +3304,6 @@ fn declarative_node_tag_entries_target_auth_and_unfiltered_parity() {
             let ctx = ReadAuthContext {
                 principal: principal.into(),
                 is_human,
-                multi_user,
             };
             for id in [None, Some("   "), Some("doc:owner-only"), Some(POLICY_RBAC)] {
                 assert_eq!(
@@ -3369,7 +3339,7 @@ fn declarative_guest_owner_fallback_excludes_system_prefix_nodes() {
         "enforce_scope_acls": true,
         "guest_allow_read_own_node": true,
         "guest_read_allow_tags": ["public"],
-        "tenancy": { "mode": "single_user", "owner": "human:carol" }
+        "roster": { "owners": ["human:carol"] }
     });
 
     // Seed human:gary as an Owner first so gary legitimately owns channel-less system:* nodes,

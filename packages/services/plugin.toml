@@ -135,7 +135,7 @@ additionalProperties = false
 "x-description" = "Store-scope multi-tenant role-based access control and channel ACL enforcement."
 
 [groups.config_schema.properties]
-tenancy = { type = ["object", "null"], title = "Tenancy mode", description = "Optional single_user or multi_user tenancy boundary governing owner and member authority.", "x-reload" = "hot", "x-door" = "one-way", "x-advanced" = true }
+roster = { type = ["object", "null"], title = "Store roster", description = "Optional fallback { owners, members } roster governing owner and member authority when store_members is empty.", "x-reload" = "hot", "x-door" = "one-way", "x-advanced" = true }
 enforce_channel_acls = { type = "boolean", default = true, title = "Enforce channel ACLs", description = "Enforce per-channel membership and write ACLs on Store commits.", "x-reload" = "hot", "x-door" = "one-way" }
 protected_kinds = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Protected node kinds", description = "Additional Store node kinds requiring elevated authorization to mutate.", "x-reload" = "hot" }
 

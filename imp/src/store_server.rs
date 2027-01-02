@@ -18,8 +18,8 @@ use impromptu_core::config::is_loopback_host;
 use impromptu_core::lock_or_recover;
 use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use impromptu_core::state::{
-    is_effective_multi_user_backend, is_valid_store_uid, verify_pinned_store_uid_backend,
-    StoreAccessMode,
+    inspect_sovereign_roster, is_valid_store_uid, store_members_is_populated,
+    verify_pinned_store_uid_backend, SovereignRosterSummary, StoreAccessMode,
 };
 use impromptu_postgres_store::{
     is_postgres_url, validate_argv_url_no_password, validate_scope, PostgresConfig,
@@ -1089,9 +1089,6 @@ pub(crate) fn wrap_opened_http_store(
             pw.mutable_tag_prefixes = prefixes;
             store = store.with_protected_writes(pw);
         }
-        if server_auth.is_multi_user() && !store.is_multi_user()? {
-            return Err("remote RPC store is not configured for multi_user tenancy".into());
-        }
         return Ok(store);
     }
     let store_key = opened.path.clone().unwrap_or_else(|| opened.backend_name.clone());
@@ -1099,13 +1096,6 @@ pub(crate) fn wrap_opened_http_store(
         Some(hooks) => Store::from_backend_unhooked(opened.backend).with_hooks(hooks),
         None => Store::from_backend_unhooked(opened.backend).ensure_hooks(store_key)?,
     };
-    if !read_only && server_auth.is_multi_user() {
-        store
-            .set_multi_user(true)
-            .map_err(|e| format!("failed to enforce multi_user store mode: {e}"))?;
-    } else if server_auth.is_multi_user() && !store.is_multi_user()? {
-        return Err("read-only store is not configured for multi_user tenancy".into());
-    }
     apply_pure_store_http_substrate(&store, server_auth.auth_resolver())?;
     if !read_only {
         let seed_store = store.clone().with_caller(store_caller());
@@ -1643,20 +1633,49 @@ pub async fn start_store_http_server_with(
     let (auth_backend, auth_configured) = load_auth_backend(&opts)?;
     let bind_addrs = resolve_bind_addrs(&http_cfg.bind, auth_configured).await?;
 
-    let env_multi_user = read_non_empty_env("IMP_MULTI_USER")
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
-    let mut server_auth = StoreServerAuth::from_env()
+    let server_auth = StoreServerAuth::from_env()
         .with_config_path(cfg_path.clone())
         .with_plugin_roots(Vec::new())
-        .with_multi_user(env_multi_user)
         .with_auth_resolver(impromptu_services::rbac::build_commit_auth_resolver(None));
+
+    let fresh_loopback_token_owner = if opts.auth_token_env.is_some()
+        && !http_cfg.read_only
+        && bind_addrs.iter().all(|a| a.ip().is_loopback())
+        && !http_cfg.auth.oidc.enabled
+        && !http_cfg.auth.proxy.enabled
+        && !http_cfg.auth.tailscale.identity_auth
+        && !is_rbac_config_shared(cfg_path.as_deref())?
+        && match resolved.kind() {
+            StoreBackendKind::Memory => true,
+            StoreBackendKind::Sqlite => {
+                resolve_sqlite_http_target(&opts, cfg_path.as_deref()).is_ok_and(|t| {
+                    let s = t.trim();
+                    is_memory_target(s)
+                        || (!s.is_empty() && !Path::new(s.strip_prefix("sqlite://").unwrap_or(s)).exists())
+                })
+            }
+            _ => false,
+        } {
+        let raw = non_empty_trimmed(opts.principal).unwrap_or(DEFAULT_HUMAN_PRINCIPAL);
+        impromptu_core::state::is_human_principal(raw).then(|| raw.to_string())
+    } else {
+        None
+    };
 
     let store =
         open_store_for_opts(&resolved, &opts, cfg_path.as_deref(), &server_auth, http_cfg.read_only)
             .await?;
 
-    if store.is_multi_user().unwrap_or(false) && !server_auth.is_multi_user() {
-        server_auth = server_auth.with_multi_user(true);
+    if let Some(owner) = fresh_loopback_token_owner {
+        let st = store.clone();
+        tokio::task::spawn_blocking(move || {
+            if !st.backend().is_remote_rpc() && !store_members_is_populated(st.backend().as_ref())? {
+                st.seed_owner(&owner)?;
+            }
+            Ok::<_, String>(())
+        })
+        .await
+        .map_err(|e| format!("solo owner bootstrap task failed: {e}"))??;
     }
 
     let read_auth = store.declarative_policy_read_authorizer().unwrap_or_else(|| {
@@ -2082,6 +2101,9 @@ struct ColocatedStoreSpec {
 struct ColocatedProxyStore {
     upstream_origin: String,
     auto_bearer: Option<Zeroizing<String>>,
+    /// True when the colocated upstream `store_http` enforces live `S = 1`
+    /// `loopback_auto_bearer(true)` instead of a static injected proxy bearer.
+    upstream_loopback_auto_bearer: bool,
     pinned_store_uid: Option<String>,
     /// Lowercased `[store.http.auth.proxy].header` when `auth.proxy.enabled` is `true`.
     proxy_auth_header: Option<String>,
@@ -2606,21 +2628,72 @@ pub fn resolve_supervised_auth_mode(
     // (covering the UI-owned env alias) and passes `has_env_ui_token` into
     // `resolve_supervised_static_ui_policy`.
     let env_has_ui_token = read_non_empty_env("IMP_UI_AUTH_TOKEN").is_some();
-    let env_multi_user = read_non_empty_env("IMP_MULTI_USER")
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
-    resolve_supervised_auth_mode_with_env(
-        config_path,
-        default_config_dir,
-        env_has_ui_token,
-        env_multi_user,
-    )
+    resolve_supervised_auth_mode_with_env(config_path, default_config_dir, env_has_ui_token)
+}
+
+fn is_rbac_config_shared(config_path: Option<&Path>) -> Result<bool, String> {
+    Ok(impromptu_services::Rbac::from_config_path(config_path)?
+        .config
+        .roster
+        .as_ref()
+        .is_some_and(impromptu_services::StoreRoster::is_shared))
+}
+
+/// Returns the single configured `human:<id>` owner from `[plugins.rbac.roster]`
+/// when the roster is solo (`S = 1`), otherwise [`DEFAULT_HUMAN_PRINCIPAL`].
+pub(crate) fn configured_solo_owner_or_default(
+    config_path: Option<&Path>,
+) -> Result<String, String> {
+    let rbac = impromptu_services::Rbac::from_config_path(config_path)?;
+    if let Some(ref roster) = rbac.config.roster {
+        if !roster.is_shared() && roster.owners.len() == 1 {
+            if let Some(owner) = roster.owners.iter().next() {
+                let trimmed = owner.trim();
+                if impromptu_core::state::is_human_principal(trimmed)
+                    && impromptu_core::state::validate_id("owner", trimmed).is_ok()
+                    && !(trimmed.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+                        && trimmed != DEFAULT_HUMAN_PRINCIPAL)
+                {
+                    return Ok(trimmed.to_string());
+                }
+            }
+        }
+    }
+    Ok(DEFAULT_HUMAN_PRINCIPAL.to_string())
+}
+
+/// Returns `Some(owner)` iff `config_path` permits bootstrapping a solo (`S = 1`)
+/// `Owner` onto a brand-new local Store (no `allow_remote`, no external auth, no
+/// shared or explicitly-empty `[plugins.rbac.roster]`).
+pub(crate) fn fresh_local_solo_bootstrap_owner(
+    config_path: Option<&Path>,
+) -> Result<Option<String>, String> {
+    let (ui_sec, http_cfg) = match config_path {
+        Some(p) if p.exists() => (
+            try_load_config_section::<SupervisedUiAuthSection>(p, "ui")?,
+            try_load_config_section::<StoreHttpConfig>(p, "store.http")?,
+        ),
+        _ => (SupervisedUiAuthSection::default(), StoreHttpConfig::default()),
+    };
+    let any_external_auth = http_cfg.auth.oidc.enabled
+        || http_cfg.auth.proxy.enabled
+        || http_cfg.auth.tailscale.identity_auth;
+    if ui_sec.allow_remote.unwrap_or(false) || any_external_auth {
+        return Ok(None);
+    }
+    let rbac = impromptu_services::Rbac::from_config_path(config_path)?;
+    if let Some(ref roster) = rbac.config.roster {
+        if roster.is_shared() || roster.owners.is_empty() {
+            return Ok(None);
+        }
+    }
+    configured_solo_owner_or_default(config_path).map(Some)
 }
 
 pub(crate) fn resolve_supervised_auth_mode_with_env(
     config_path: Option<&Path>,
     default_config_dir: &Path,
     env_has_ui_token: bool,
-    env_multi_user: bool,
 ) -> Result<SupervisedAuthMode, String> {
     let (ui_sec, http_cfg) = match config_path {
         Some(p) => (
@@ -2644,11 +2717,7 @@ pub(crate) fn resolve_supervised_auth_mode_with_env(
         .proxy
         .enabled
         .then(|| http_cfg.auth.proxy.header.trim().to_ascii_lowercase());
-    let rbac_multi_user = matches!(
-        impromptu_services::Rbac::from_config_path(config_path)?.config.tenancy,
-        Some(impromptu_services::TenancyMode::MultiUser { .. })
-    );
-    let server_mu = env_multi_user || rbac_multi_user;
+    let server_shared = is_rbac_config_shared(config_path)?;
     let device_auth_dir = if device_auth {
         let dir = non_empty_trimmed(ui_sec.auth_dir.as_deref())
             .and_then(impromptu_core::config::resolve_path)
@@ -2675,7 +2744,7 @@ pub(crate) fn resolve_supervised_auth_mode_with_env(
         && !config_token_blocks_loopback
         && !remote_or_proxy_without_device_auth
         && !any_external_auth
-        && !server_mu;
+        && !server_shared;
     let tailscale_serve = if http_cfg.auth.tailscale.identity_auth {
         non_empty_trimmed(Some(&http_cfg.auth.tailscale.serve_socket)).map(|sock| {
             SupervisedTailscaleServe {
@@ -2716,16 +2785,7 @@ pub fn resolve_colocated_device_auth(
     if allow_unauthenticated || allow_remote || !is_loopback_host(bind_host.trim()) {
         return Ok(false);
     }
-    let env_multi_user = read_non_empty_env("IMP_MULTI_USER")
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
-    if env_multi_user {
-        return Ok(false);
-    }
-    let rbac_multi_user = matches!(
-        impromptu_services::Rbac::from_config_path(config_path)?.config.tenancy,
-        Some(impromptu_services::TenancyMode::MultiUser { .. })
-    );
-    Ok(!rbac_multi_user)
+    Ok(!is_rbac_config_shared(config_path)?)
 }
 
 /// Builds a [`ColocatedProxyPolicy`] for a static `imp ui` process spawned by
@@ -2972,6 +3032,7 @@ impl ColocatedProxyPolicy {
             ColocatedProxyStore {
                 upstream_origin,
                 auto_bearer,
+                upstream_loopback_auto_bearer: false,
                 pinned_store_uid: None,
                 proxy_auth_header,
                 upstream_trusts_loopback_proxy,
@@ -3208,7 +3269,7 @@ impl ColocatedProxyPolicy {
             && !req.has_access_control_request_method
             && !req.has_tailscale_funnel
             && auto_bearer_eligible
-            && entry.auto_bearer.is_some();
+            && (entry.auto_bearer.is_some() || entry.upstream_loopback_auto_bearer);
         let is_safe_method =
             req.method.eq_ignore_ascii_case("GET") || req.method.eq_ignore_ascii_case("HEAD");
         let trusted_proxy_auth =
@@ -4026,6 +4087,7 @@ fn build_owner_digest_auth(
     token: &str,
     owner_principal: &str,
     instance_id: Option<&str>,
+    solo_only: bool,
 ) -> Result<Arc<dyn AuthBackend>, String> {
     let principal = Principal::parse(owner_principal)?;
     let iid = match instance_id {
@@ -4033,22 +4095,29 @@ fn build_owner_digest_auth(
         None => generate_instance_id()?,
     };
     let backend = DigestTokenAuthBackend::new(iid);
-    backend.insert(token, TokenGrant::bearer(principal, AuthScope::Owner))?;
+    let grant = TokenGrant::bearer(principal, AuthScope::Owner);
+    backend.insert(token, if solo_only { grant.solo_only() } else { grant })?;
     Ok(Arc::new(backend))
 }
 
-fn probe_store_multi_user_and_uid(
+fn probe_store_roster_and_uid(
     store: &Store,
     alias: &str,
     pinned_uid: Option<&str>,
-    server_mu: bool,
-) -> Result<bool, String> {
+    bootstrap_solo_owner: Option<&str>,
+) -> Result<(bool, SovereignRosterSummary), String> {
     if let Some(uid) = pinned_uid {
         verify_pinned_store_uid_backend(alias, store.backend().as_ref(), uid)?;
     }
-    let store_mu = store.is_multi_user()?;
-    let backend_mu = is_effective_multi_user_backend(store.backend().as_ref())?;
-    Ok(server_mu || store_mu || backend_mu)
+    let mut has_members = store_members_is_populated(store.backend().as_ref())?;
+    if let Some(owner) = bootstrap_solo_owner {
+        if !has_members && !store.backend().is_remote_rpc() {
+            store.seed_owner(owner)?;
+            has_members = true;
+        }
+    }
+    let roster = inspect_sovereign_roster(store.backend().as_ref())?;
+    Ok((has_members, roster))
 }
 
 /// Running set of loopback-only `store_http` servers colocated behind `StaticUiHost`.
@@ -4122,7 +4191,7 @@ struct ColocatedLaunchCtx<'a> {
     ui_base_path: &'a str,
     auth_token: Option<&'a str>,
     device_store: Option<&'a DeviceAuthStore>,
-    server_mu: bool,
+    server_shared: bool,
     backends: &'a StoreBackendRegistry,
 }
 
@@ -4229,8 +4298,7 @@ fn server_auth_with_socket_secret(
     };
     let mut updated = StoreServerAuth::with_secret(secret, server_auth.scope().map(str::to_string))
         .with_config_path(server_auth.config_path().map(Path::to_path_buf))
-        .with_plugin_roots(server_auth.plugin_roots().to_vec())
-        .with_multi_user(server_auth.is_multi_user());
+        .with_plugin_roots(server_auth.plugin_roots().to_vec());
     if let Some(resolver) = server_auth.auth_resolver().cloned() {
         updated = updated.with_auth_resolver(resolver);
     }
@@ -4318,9 +4386,13 @@ async fn launch_single_colocated_store(
     let any_external_auth = http_cfg.auth.oidc.enabled
         || http_cfg.auth.proxy.enabled
         || http_cfg.auth.tailscale.identity_auth;
-    if ctx.server_mu && ctx.auth_token.is_none() && !ctx.opts.device_auth && !usable_external_auth {
+    if ctx.server_shared
+        && ctx.auth_token.is_none()
+        && !ctx.opts.device_auth
+        && !usable_external_auth
+    {
         return Err(format!(
-            "refusing to serve multi-user store '{}' without authentication; pass --auth-token-env <VAR>, set IMP_UI_TOKEN / IMP_UI_AUTH_TOKEN, set [ui].auth_token, or enable [ui].device_auth",
+            "refusing to serve shared store '{}' without authentication; pass --auth-token-env <VAR>, set IMP_UI_TOKEN / IMP_UI_AUTH_TOKEN, set [ui].auth_token, or enable [ui].device_auth",
             spec.id
         ));
     }
@@ -4328,7 +4400,6 @@ async fn launch_single_colocated_store(
     let mut server_auth = StoreServerAuth::from_env()
         .with_config_path(ctx.cfg_path.map(Path::to_path_buf))
         .with_plugin_roots(Vec::new())
-        .with_multi_user(ctx.server_mu)
         .with_auth_resolver(impromptu_services::rbac::build_commit_auth_resolver(None));
 
     let has_http_target = spec
@@ -4349,6 +4420,44 @@ async fn launch_single_colocated_store(
             )
         })
         .flatten();
+
+    let pure_loopback = !ctx.opts.allow_remote
+        && !ctx.opts.non_loopback
+        && ctx.opts.trusted_proxies.is_empty()
+        && !has_non_loopback_public_url(ctx.opts.public_url);
+    let is_fresh_local_store = matched_socket.is_none()
+        && !has_http_target
+        && !http_cfg.read_only
+        && match resolved.kind() {
+            StoreBackendKind::Memory => true,
+            StoreBackendKind::Sqlite => {
+                let raw_target = spec
+                    .cli_store_path
+                    .as_deref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .or_else(|| spec.config_target.as_ref().map(|s| s.to_string()))
+                    .or_else(|| resolve_sqlite_http_target(&cli_opts, ctx.cfg_path).ok());
+                match raw_target.as_deref().map(str::trim) {
+                    Some(t) if is_memory_target(t) => true,
+                    Some(t) if !t.is_empty() => {
+                        let fs_path = t.strip_prefix("sqlite://").unwrap_or(t);
+                        let p = spec.display_path.as_deref().unwrap_or_else(|| Path::new(fs_path));
+                        !p.exists()
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+    let bootstrap_solo_owner = if is_fresh_local_store
+        && pure_loopback
+        && !ctx.server_shared
+        && !any_external_auth
+    {
+        Some(configured_solo_owner_or_default(ctx.cfg_path)?)
+    } else {
+        None
+    };
 
     let store = if let Some(sock) = matched_socket {
         server_auth = server_auth_with_socket_secret(server_auth, sock);
@@ -4383,49 +4492,37 @@ async fn launch_single_colocated_store(
 
     let alias = spec.id.clone();
     let pinned_uid = spec.pinned_store_uid.clone();
-    let server_mu = ctx.server_mu;
-    let (store, effective_mu, solo_owner) = tokio::task::spawn_blocking(move || {
-        let mu = probe_store_multi_user_and_uid(&store, &alias, pinned_uid.as_deref(), server_mu)?;
-        let solo_owner = if !server_mu && !store.is_multi_user()? {
-            impromptu_core::state::inspect_sovereign_roster(store.backend().as_ref())?
-                .sole_active_owner()
-                .map(str::to_string)
-        } else {
-            None
-        };
-        Ok::<_, String>((store, mu, solo_owner))
+    let (store, has_members, roster) = tokio::task::spawn_blocking(move || {
+        let (has_members, roster) = probe_store_roster_and_uid(
+            &store,
+            &alias,
+            pinned_uid.as_deref(),
+            bootstrap_solo_owner.as_deref(),
+        )?;
+        Ok::<_, String>((store, has_members, roster))
     })
     .await
     .map_err(|e| format!("store probe task failed: {e}"))??;
 
-    if effective_mu && !server_auth.is_multi_user() {
-        server_auth = server_auth.with_multi_user(true);
-    }
+    // ADR 0001: pure-loopback colocated `imp ui` delegates solo `S = 1`
+    // binding to `StoreHttpServerBuilder::loopback_auto_bearer(true)` for live
+    // mid-process `S = 1 -> 2` shutoff; `StaticUiHost` stamps `Via` on any
+    // forwarded or non-loopback ingress while keeping untrusted spoofable
+    // `x-forwarded-*` values stripped.
+    let solo_owner = roster.sole_active_owner().map(str::to_string);
+    let solo_unauth_ok = solo_owner
+        .as_deref()
+        .filter(|_| (pure_loopback || ctx.opts.allow_unauthenticated) && !ctx.server_shared);
+    let requires_shared_auth =
+        ctx.server_shared || roster.is_shared() || (has_members && solo_unauth_ok.is_none());
 
-    // ADR 0001 Phase 1a solo continuity: a migrated `S = 1` Store whose sole
-    // non-revoked row is an active owner (with no shared `store:meta` or
-    // `server_mu`) keeps `server_auth.multi_user = true` for uniform roster
-    // checks while preserving zero-friction pure-loopback `imp ui` startup and
-    // explicit `--no-auth` / `[ui].allow_unauthenticated` opt-in (matching
-    // `validate_colocated_bind_auth` and `ColocatedProxyPolicy` `auto_bearer`;
-    // Phase 1b switches pure-loopback onto `.loopback_auto_bearer(true)` once
-    // `StaticUiHost` stops stripping `x-forwarded-*` before the colocated TCP
-    // hop).
-    let pure_loopback = !ctx.opts.allow_remote
-        && !ctx.opts.non_loopback
-        && ctx.opts.trusted_proxies.is_empty()
-        && !has_non_loopback_public_url(ctx.opts.public_url);
-    let solo_unauth_owner =
-        solo_owner.as_deref().filter(|_| pure_loopback || ctx.opts.allow_unauthenticated);
-    let requires_mu_auth = effective_mu && solo_unauth_owner.is_none();
-
-    if requires_mu_auth
+    if requires_shared_auth
         && ctx.auth_token.is_none()
         && !ctx.opts.device_auth
         && !usable_external_auth
     {
         return Err(format!(
-            "refusing to serve multi-user store '{}' without authentication; pass --auth-token-env <VAR>, set IMP_UI_TOKEN / IMP_UI_AUTH_TOKEN, set [ui].auth_token, or enable [ui].device_auth",
+            "refusing to serve shared store '{}' without authentication; pass --auth-token-env <VAR>, set IMP_UI_TOKEN / IMP_UI_AUTH_TOKEN, set [ui].auth_token, or enable [ui].device_auth",
             spec.id
         ));
     }
@@ -4443,23 +4540,32 @@ async fn launch_single_colocated_store(
     }
 
     let persistent_iid = ctx.device_store.map(DeviceAuthStore::instance_id);
-    let require_explicit_device_auth = ctx.opts.device_auth && (!pure_loopback || requires_mu_auth);
-    let (auth_backend, auto_bearer, auth_configured) = if let Some(tok) = ctx.auth_token {
-        // Reuse the persistent `<auth_dir>/instance_id` when `device_auth` is enabled so
-        // `CompositeAuthBackend::instance_id()` matches `imp pair` `&iid=` and survives restarts.
-        (
-            Some(build_owner_digest_auth(tok, DEFAULT_HUMAN_PRINCIPAL, persistent_iid)?),
-            None,
-            true,
-        )
-    } else if require_explicit_device_auth || any_external_auth {
-        (None, None, true)
-    } else {
-        let ephem = mint_ephemeral_bearer_token()?;
-        let owner_principal = solo_unauth_owner.unwrap_or(DEFAULT_HUMAN_PRINCIPAL);
-        let backend = build_owner_digest_auth(ephem.as_str(), owner_principal, persistent_iid)?;
-        (Some(backend), Some(ephem), true)
-    };
+    let require_explicit_device_auth =
+        ctx.opts.device_auth && (!pure_loopback || requires_shared_auth);
+    let (auth_backend, auto_bearer, upstream_loopback_auto_bearer, auth_configured) =
+        if let Some(tok) = ctx.auth_token {
+            // Reuse the persistent `<auth_dir>/instance_id` when `device_auth` is enabled so
+            // `CompositeAuthBackend::instance_id()` matches `imp pair` `&iid=` and survives
+            // restarts; bind to `solo_owner` when present (e.g. a solo Store seeded with a
+            // distinct `policy:rbac` owner).
+            let owner_principal = solo_owner.as_deref().unwrap_or(DEFAULT_HUMAN_PRINCIPAL);
+            (
+                Some(build_owner_digest_auth(tok, owner_principal, persistent_iid, false)?),
+                None,
+                false,
+                true,
+            )
+        } else if require_explicit_device_auth || any_external_auth {
+            (None, None, false, true)
+        } else if pure_loopback {
+            (None, None, true, true)
+        } else {
+            let ephem = mint_ephemeral_bearer_token()?;
+            let owner_principal = solo_owner.as_deref().unwrap_or(DEFAULT_HUMAN_PRINCIPAL);
+            let backend =
+                build_owner_digest_auth(ephem.as_str(), owner_principal, persistent_iid, true)?;
+            (Some(backend), Some(ephem), false, true)
+        };
 
     let read_auth = store.declarative_policy_read_authorizer().unwrap_or_else(|| {
         Arc::new(impromptu_store::DeclarativePolicyEngine::new()).read_authorizer()
@@ -4476,6 +4582,7 @@ async fn launch_single_colocated_store(
         .config(http_cfg)
         .server_auth(server_auth)
         .read_authorizer(read_auth)
+        .loopback_auto_bearer(upstream_loopback_auto_bearer)
         .role(ServerRole::store())
         .server_version(crate::build_version());
     if let Some(backend) = auth_backend {
@@ -4509,6 +4616,7 @@ async fn launch_single_colocated_store(
     let proxy_entry = ColocatedProxyStore {
         upstream_origin,
         auto_bearer,
+        upstream_loopback_auto_bearer,
         pinned_store_uid: spec.pinned_store_uid.clone(),
         proxy_auth_header,
         upstream_trusts_loopback_proxy,
@@ -4564,13 +4672,7 @@ pub async fn start_colocated_store_http(
         None
     };
 
-    let env_multi_user = read_non_empty_env("IMP_MULTI_USER")
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
-    let rbac_multi_user = matches!(
-        impromptu_services::Rbac::from_config_path(cfg_path.as_deref())?.config.tenancy,
-        Some(impromptu_services::TenancyMode::MultiUser { .. })
-    );
-    let server_mu = env_multi_user || rbac_multi_user;
+    let server_shared = is_rbac_config_shared(cfg_path.as_deref())?;
 
     let effective_store_socket = non_empty_socket_path(opts.store_socket)
         .or_else(|| read_non_empty_env(STORE_SOCKET_ENV).map(|s| PathBuf::from(s.as_str())));
@@ -4586,7 +4688,7 @@ pub async fn start_colocated_store_http(
         ui_base_path: &ui_base_path,
         auth_token: auth_token.as_ref().map(|s| s.as_str()),
         device_store: device_store.as_ref(),
-        server_mu,
+        server_shared,
         backends: &backends,
     };
 
@@ -4770,6 +4872,7 @@ mod colocated_tests {
         stores.insert(
             "default".into(),
             ColocatedProxyStore {
+                upstream_loopback_auto_bearer: false,
                 upstream_origin: "http://127.0.0.1:41001".into(),
                 auto_bearer: Some(Zeroizing::new("tok-default".into())),
                 pinned_store_uid: None,
@@ -4780,6 +4883,7 @@ mod colocated_tests {
         stores.insert(
             "pinned".into(),
             ColocatedProxyStore {
+                upstream_loopback_auto_bearer: false,
                 upstream_origin: "http://127.0.0.1:41002".into(),
                 auto_bearer: None,
                 pinned_store_uid: Some("0123456789abcdef0123456789abcdef".into()),
@@ -4790,6 +4894,7 @@ mod colocated_tests {
         stores.insert(
             "proxied".into(),
             ColocatedProxyStore {
+                upstream_loopback_auto_bearer: false,
                 upstream_origin: "http://127.0.0.1:41003".into(),
                 auto_bearer: None,
                 pinned_store_uid: None,
@@ -4800,6 +4905,7 @@ mod colocated_tests {
         stores.insert(
             "proxied_principal".into(),
             ColocatedProxyStore {
+                upstream_loopback_auto_bearer: false,
                 upstream_origin: "http://127.0.0.1:41004".into(),
                 auto_bearer: None,
                 pinned_store_uid: None,
@@ -5362,11 +5468,29 @@ mod colocated_tests {
         bad_auth.auth_dir = Some(&inside_auth);
         assert!(start_colocated_store_http(bad_auth).await.is_err());
 
-        // Distinct ephemeral tokens per colocated store.
+        // Pure-loopback delegates solo S = 1 auth to upstream `loopback_auto_bearer(true)`
+        // (no static proxy bearer injected) and bootstraps fresh local stores; explicit
+        // `allow_remote + allow_unauthenticated` mints distinct ephemeral tokens per store.
+        let lo = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let mut ok_lo = base_opts(&auth_dir);
+        ok_lo.config_path = Some(&cfg);
+        let running_lo = start_colocated_store_http(ok_lo).await.unwrap();
+        for path in ["/stores/default/api/auth/status", "/stores/sec/api/auth/status"] {
+            assert!(running_lo.policy().evaluate(&ColocatedProxyReq {
+                method: "GET",
+                path,
+                peer_ip: lo,
+                hosts: &[Some("127.0.0.1:7700")],
+                ..Default::default()
+            }).unwrap().inject_bearer().is_none());
+        }
+        running_lo.shutdown().await;
+
         let mut ok = base_opts(&auth_dir);
         ok.config_path = Some(&cfg);
+        ok.allow_remote = true;
+        ok.allow_unauthenticated = true;
         let running = start_colocated_store_http(ok).await.unwrap();
-        let lo = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
         let pol = running.policy();
         let t1 = pol.evaluate(&ColocatedProxyReq {
             method: "GET",
@@ -5408,24 +5532,43 @@ mod colocated_tests {
                 .open(&StoreOpenParams { target: "memory://".into(), ..Default::default() })
                 .unwrap();
             let mem = Store::from_backend_unhooked(opened.backend);
-            assert!(!probe_store_multi_user_and_uid(&mem, "mem", None, false).unwrap());
-            let op = impromptu_store::CommitOp::PutNode {
-                id: Some(impromptu_core::state::STORE_META_NODE_ID.into()),
-                tags: Vec::new(),
-                owner: "store".into(),
-                body: json!({"profile": "shared"}),
+            use impromptu_services::rbac::{
+                ensure_store_members_table, StoreMember, StoreMemberRole, StoreMemberStatus,
             };
-            mem.commit_as(&store_caller(), &[], &[op]).unwrap();
-            assert!(probe_store_multi_user_and_uid(&mem, "mem", None, false).unwrap());
+            assert_eq!(
+                probe_store_roster_and_uid(&mem, "mem", None, None).unwrap(),
+                (false, SovereignRosterSummary::Empty)
+            );
+            let (has_m, r) =
+                probe_store_roster_and_uid(&mem, "mem", None, Some("human:alice")).unwrap();
+            assert!(has_m && r.sole_active_owner() == Some("human:alice"));
+            mem.table_put(
+                &store_caller(),
+                &StoreMember::new("human:bob", StoreMemberRole::Member, StoreMemberStatus::Active, 2),
+                None,
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                probe_store_roster_and_uid(&mem, "mem", None, None).unwrap(),
+                (true, SovereignRosterSummary::Multiple)
+            );
 
             let s2 = crate::builtins::open_sqlite_http_store(
                 p2.to_string_lossy().into_owned(),
                 false,
-                StoreServerAuth::from_env().with_multi_user(true),
+                StoreServerAuth::from_env(),
             )
             .await
             .unwrap();
-            assert!(s2.is_multi_user().unwrap());
+            ensure_store_members_table(&s2).unwrap();
+            s2.table_put(
+                &store_caller(),
+                &StoreMember::new("human:bob", StoreMemberRole::Member, StoreMemberStatus::Active, 2),
+                None,
+                false,
+            )
+            .unwrap();
         }
         let mut mu = base_opts(&auth_dir);
         mu.config_path = Some(&cfg);
@@ -5436,7 +5579,7 @@ mod colocated_tests {
             }
             Err(e) => e,
         };
-        assert!(err.contains("multi-user") && err.contains("sec"), "{err}");
+        assert!(err.contains("shared") && err.contains("sec"), "{err}");
 
         // `[plugins.rbac]` multi_user tenancy also fails closed before opening/creating the store.
         let uncreated = stores_dir.join("uncreated_mu.db");
@@ -5444,7 +5587,7 @@ mod colocated_tests {
         std::fs::write(
             &rbac_cfg,
             format!(
-                "[store]\npath = \"{}\"\n\n[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = [\"human:alice\"]\n",
+                "[store]\npath = \"{}\"\n\n[plugins.rbac.roster]\nowners = [\"human:alice\", \"human:bob\"]\n",
                 uncreated.display()
             ),
         )
@@ -5458,7 +5601,7 @@ mod colocated_tests {
             }
             Err(e) => e,
         };
-        assert!(err.contains("multi-user"), "{err}");
+        assert!(err.contains("shared"), "{err}");
         assert!(!uncreated.exists(), "rejected multi-user boot must not create store on disk");
 
         // P2.4: unusable external_auth (`x-forwarded-*` proxy header or Unix-only tailscale)
@@ -5477,7 +5620,7 @@ mod colocated_tests {
             std::fs::write(
                 &c,
                 format!(
-                    "[store]\npath = \"{}\"\n\n[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = [\"human:alice\"]\n\n{extra}",
+                    "[store]\npath = \"{}\"\n\n[plugins.rbac.roster]\nowners = [\"human:alice\", \"human:bob\"]\n\n{extra}",
                     uncreated.display()
                 ),
             )
@@ -5861,22 +6004,6 @@ mod colocated_tests {
         assert!(ro_store.backend().is_remote_rpc());
         drop(ro_store);
 
-        // `server_mu` mismatch fails closed (remote store is single-user, server_auth requires multi_user).
-        let mu_auth = armed_auth.clone().with_multi_user(true);
-        let mu_err = open_colocated_socket_store(
-            &sock,
-            &pg_kind,
-            StoreOpenParams {
-                target: DEFAULT_STORE_ALIAS.into(),
-                ..Default::default()
-            },
-            &mu_auth,
-            false,
-        )
-        .await
-        .expect_err("server_mu mismatch must fail closed");
-        assert!(mu_err.contains("multi_user"), "{mu_err}");
-
         // Error password redaction on server-side error.
         let bad_target_err = open_colocated_socket_store(
             &sock,
@@ -5947,7 +6074,7 @@ mod colocated_tests {
             ui_base_path: "",
             auth_token: None,
             device_store: None,
-            server_mu: false,
+            server_shared: false,
             backends: &backends,
         };
         let (running, _static_cfg, proxy_entry, _setup_store) =
@@ -5978,13 +6105,12 @@ mod colocated_tests {
         std::fs::create_dir_all(&cfg_dir).unwrap();
 
         // Zero-config single-user loopback permits auto_bearer and mounts default DeviceAuthStore.
-        let base = resolve_supervised_auth_mode_with_env(None, &cfg_dir, false, false).unwrap();
+        let base = resolve_supervised_auth_mode_with_env(None, &cfg_dir, false).unwrap();
         assert!(base.allow_auto_bearer);
         assert_eq!(base.device_auth_dir, Some(cfg_dir.join("auth")));
 
         // Env-level UI token or multi-user disables auto_bearer.
-        assert!(!resolve_supervised_auth_mode_with_env(None, &cfg_dir, true, false).unwrap().allow_auto_bearer);
-        assert!(!resolve_supervised_auth_mode_with_env(None, &cfg_dir, false, true).unwrap().allow_auto_bearer);
+        assert!(!resolve_supervised_auth_mode_with_env(None, &cfg_dir, true).unwrap().allow_auto_bearer);
 
         // Pure loopback `device_auth = true` (matching omitted default) keeps auto_bearer while
         // mounting DeviceAuthStore; explicit `device_auth = false` or `allow_unauthenticated = true`
@@ -5993,21 +6119,21 @@ mod colocated_tests {
         let dev_default = cfg_dir.join("device_auth_default.toml");
         std::fs::write(&dev_default, "[ui]\ndevice_auth = true\n").unwrap();
         let dev_default_mode =
-            resolve_supervised_auth_mode_with_env(Some(&dev_default), &cfg_dir, false, false).unwrap();
+            resolve_supervised_auth_mode_with_env(Some(&dev_default), &cfg_dir, false).unwrap();
         assert!(dev_default_mode.allow_auto_bearer);
         assert_eq!(dev_default_mode.device_auth_dir, Some(cfg_dir.join("auth")));
 
         let dev_off = cfg_dir.join("device_auth_off.toml");
         std::fs::write(&dev_off, "[ui]\ndevice_auth = false\n").unwrap();
         let dev_off_mode =
-            resolve_supervised_auth_mode_with_env(Some(&dev_off), &cfg_dir, false, false).unwrap();
+            resolve_supervised_auth_mode_with_env(Some(&dev_off), &cfg_dir, false).unwrap();
         assert!(dev_off_mode.allow_auto_bearer);
         assert!(dev_off_mode.device_auth_dir.is_none());
 
         let unauth_cfg = cfg_dir.join("allow_unauth.toml");
         std::fs::write(&unauth_cfg, "[ui]\nallow_unauthenticated = true\n").unwrap();
         let unauth_mode =
-            resolve_supervised_auth_mode_with_env(Some(&unauth_cfg), &cfg_dir, false, false).unwrap();
+            resolve_supervised_auth_mode_with_env(Some(&unauth_cfg), &cfg_dir, false).unwrap();
         assert!(unauth_mode.device_auth_dir.is_none());
 
         // Single-user `device_auth = true` configs hardened by Tailscale / `imp up --setup`
@@ -6040,7 +6166,7 @@ mod colocated_tests {
         for (label, body, expected_dir) in loopback_allowed_cases {
             let p = cfg_dir.join(format!("{label}.toml"));
             std::fs::write(&p, body).unwrap();
-            let mode = resolve_supervised_auth_mode_with_env(Some(&p), &cfg_dir, false, false)
+            let mode = resolve_supervised_auth_mode_with_env(Some(&p), &cfg_dir, false)
                 .unwrap_or_else(|e| panic!("{label}: {e}"));
             assert!(mode.allow_auto_bearer, "{label} must keep direct-loopback auto_bearer");
             assert_eq!(mode.device_auth_dir, Some(expected_dir), "{label}");
@@ -6070,7 +6196,7 @@ mod colocated_tests {
         for (label, body) in cases {
             let p = cfg_dir.join(format!("{label}.toml"));
             std::fs::write(&p, body).unwrap();
-            let mode = resolve_supervised_auth_mode_with_env(Some(&p), &cfg_dir, false, false)
+            let mode = resolve_supervised_auth_mode_with_env(Some(&p), &cfg_dir, false)
                 .unwrap_or_else(|e| panic!("{label}: {e}"));
             assert!(!mode.allow_auto_bearer, "{label} must disable auto_bearer");
             if label == "proxy" {
@@ -6086,7 +6212,7 @@ mod colocated_tests {
         )
         .unwrap();
         let starter_mode =
-            resolve_supervised_auth_mode_with_env(Some(&starter), &cfg_dir, false, false).unwrap();
+            resolve_supervised_auth_mode_with_env(Some(&starter), &cfg_dir, false).unwrap();
         assert!(starter_mode.allow_auto_bearer);
         assert_eq!(starter_mode.device_auth_dir, Some(cfg_dir.join("auth")));
 
@@ -6998,11 +7124,11 @@ mod colocated_tests {
             opts
         }
 
-        async fn seed_store(path: &Path, members: &[MemberSpec], shared_meta: bool) {
+        async fn seed_store(path: &Path, members: &[MemberSpec]) {
             let store = crate::builtins::open_sqlite_http_store(
                 path.to_string_lossy().into_owned(),
                 false,
-                StoreServerAuth::from_env().with_multi_user(shared_meta),
+                StoreServerAuth::from_env(),
             )
             .await
             .unwrap();
@@ -7012,7 +7138,9 @@ mod colocated_tests {
                 let member = StoreMember::new(principal, role, status, now_ms);
                 store.table_put(&store_caller(), &member, None, false).unwrap();
             }
-            assert!(probe_store_multi_user_and_uid(&store, "default", None, false).unwrap());
+            let (has_members, _) =
+                probe_store_roster_and_uid(&store, "default", None, None).unwrap();
+            assert!(has_members);
         }
 
         let tmp = tempfile::tempdir().unwrap();
@@ -7032,8 +7160,7 @@ mod colocated_tests {
         for (label, owner) in [("default_owner", DEFAULT_HUMAN_PRINCIPAL), ("alice", "human:alice")]
         {
             let db = stores_dir.join(format!("{label}.db"));
-            seed_store(&db, &[(owner, StoreMemberRole::Owner, StoreMemberStatus::Active)], false)
-                .await;
+            seed_store(&db, &[(owner, StoreMemberRole::Owner, StoreMemberStatus::Active)]).await;
             let cfg = write_cfg(&format!("{label}.toml"), &db, "");
             let running = start_colocated_store_http(remote_unauth_opts(&auth_dir, &cfg))
                 .await
@@ -7095,7 +7222,7 @@ mod colocated_tests {
             }
             Err(e) => e,
         };
-        assert!(proxied_err.contains("multi-user"), "{proxied_err}");
+        assert!(proxied_err.contains("shared store"), "{proxied_err}");
 
         let mut public_url_no_flag = base_opts(&auth_dir);
         public_url_no_flag.config_path = Some(&solo_cfg);
@@ -7107,28 +7234,21 @@ mod colocated_tests {
             }
             Err(e) => e,
         };
-        assert!(pub_err.contains("multi-user"), "{pub_err}");
+        assert!(pub_err.contains("shared store"), "{pub_err}");
 
-        // Shared (S > 1), shared `store:meta`, and non-owner/suspended/revoked-only rosters
-        // still fail closed even when `allow_unauthenticated = true`.
-        let rejected_cases: &[(&str, &[MemberSpec], bool)] = &[
+        // Shared (S > 1) and non-owner/suspended/revoked-only rosters still fail closed
+        // even when `allow_unauthenticated = true`.
+        let rejected_cases: &[(&str, &[MemberSpec])] = &[
             (
                 "two_active",
                 &[
                     (DEFAULT_HUMAN_PRINCIPAL, StoreMemberRole::Owner, StoreMemberStatus::Active),
                     ("human:bob", StoreMemberRole::Member, StoreMemberStatus::Active),
                 ],
-                false,
-            ),
-            (
-                "shared_meta",
-                &[(DEFAULT_HUMAN_PRINCIPAL, StoreMemberRole::Owner, StoreMemberStatus::Active)],
-                true,
             ),
             (
                 "sole_member",
                 &[("human:bob", StoreMemberRole::Member, StoreMemberStatus::Active)],
-                false,
             ),
             (
                 "suspended_owner",
@@ -7137,17 +7257,15 @@ mod colocated_tests {
                     StoreMemberRole::Owner,
                     StoreMemberStatus::Suspended,
                 )],
-                false,
             ),
             (
                 "revoked_owner",
                 &[(DEFAULT_HUMAN_PRINCIPAL, StoreMemberRole::Owner, StoreMemberStatus::Revoked)],
-                false,
             ),
         ];
-        for &(label, members, shared_meta) in rejected_cases {
+        for &(label, members) in rejected_cases {
             let db = stores_dir.join(format!("{label}.db"));
-            seed_store(&db, members, shared_meta).await;
+            seed_store(&db, members).await;
             let cfg = write_cfg(&format!("{label}.toml"), &db, "");
             let err = match start_colocated_store_http(remote_unauth_opts(&auth_dir, &cfg)).await {
                 Ok(r) => {
@@ -7156,23 +7274,24 @@ mod colocated_tests {
                 }
                 Err(e) => e,
             };
-            assert!(err.contains("multi-user"), "{label}: {err}");
+            assert!(err.contains("shared store"), "{label}: {err}");
         }
 
-        // `server_mu` via `[plugins.rbac.tenancy]` also fails closed with `allow_unauthenticated`.
+        // `server_shared` via `[plugins.rbac.roster]` (S > 1) also fails closed with
+        // `allow_unauthenticated`.
         let rbac_cfg = write_cfg(
-            "solo_rbac_mu.toml",
+            "solo_rbac_shared.toml",
             &stores_dir.join("alice.db"),
-            "\n[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = [\"human:alice\"]\n",
+            "\n[plugins.rbac.roster]\nowners = [\"human:alice\", \"human:bob\"]\n",
         );
         let rbac_err =
             match start_colocated_store_http(remote_unauth_opts(&auth_dir, &rbac_cfg)).await {
                 Ok(r) => {
                     r.shutdown().await;
-                    panic!("expected server_mu to fail closed even with allow_unauthenticated");
+                    panic!("expected server_shared to fail closed even with allow_unauthenticated");
                 }
                 Err(e) => e,
             };
-        assert!(rbac_err.contains("refusing to serve multi-user store"), "{rbac_err}");
+        assert!(rbac_err.contains("refusing to serve shared store"), "{rbac_err}");
     }
 }

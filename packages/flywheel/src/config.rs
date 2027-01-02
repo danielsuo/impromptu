@@ -842,12 +842,12 @@ impl FlywheelSourceConfig {
         self.effective_trusted_authors_with_mode(instance_owner, false)
     }
 
-    /// Mode-aware variant of [`Self::effective_trusted_authors`]: on `MultiUser` Stores, never
+    /// Strict variant of [`Self::effective_trusted_authors`]: when `strict` is `true`, never
     /// synthesizes an implicit `DEFAULT_HUMAN_PRINCIPAL` (`"human:owner"`) fallback.
     pub fn effective_trusted_authors_with_mode(
         &self,
         instance_owner: Option<&str>,
-        multi_user: bool,
+        strict: bool,
     ) -> Vec<String> {
         let is_store_ch = self
             .effective_kind()
@@ -861,7 +861,7 @@ impl FlywheelSourceConfig {
             return self.trusted_authors.clone();
         }
         let mut out = if self.trusted_authors.is_empty() {
-            if multi_user {
+            if strict {
                 normalize_instance_owner_principal(instance_owner).into_iter().collect()
             } else {
                 vec![DEFAULT_HUMAN_PRINCIPAL.to_string()]
@@ -869,7 +869,7 @@ impl FlywheelSourceConfig {
         } else {
             self.trusted_authors.clone()
         };
-        let includes_default_owner = !multi_user
+        let includes_default_owner = !strict
             && out
                 .iter()
                 .any(|a| crate::triage::normalize_author(a) == "owner");

@@ -35,7 +35,7 @@ use impromptu_cos::{
 use impromptu_store::policy::{
     apply_bundle_overlay_strict, commit_policy_bundle_cas, parse_policy_overlay_value,
     register_declarative_policy_pipeline, register_lease_commit_pipeline, PolicyDocBundle,
-    PolicyTenancyMode,
+    StoreRoster,
 };
 use impromptu_store::{
     scope_id_tag, Caller, ClockFn, ColSpec, ColType, MemoryBackend, SqlVal, Store, TableSpec,
@@ -158,7 +158,7 @@ fn make_policy_store() -> (Arc<Store>, Arc<AtomicI64>) {
     );
     bundle.rbac.enabled = true;
     bundle.rbac.members_table = Some("store_members".into());
-    bundle.rbac.tenancy = Some(PolicyTenancyMode::MultiUser {
+    bundle.rbac.roster = Some(StoreRoster {
         owners: BTreeSet::from([OWNER.into()]),
         members: BTreeMap::new(),
     });

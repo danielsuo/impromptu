@@ -2529,12 +2529,12 @@ pub fn is_plugin_host_policy_key(key: &str) -> bool {
 #[cfg(test)]
 mod m23_policy_overlay_tests {
     use super::*;
-    use crate::rbac::{ensure_store_members_table, upsert_store_member, StoreMember, StoreMemberRole, StoreMemberStatus, TenancyMode, TrustedContext};
+    use crate::rbac::{ensure_store_members_table, upsert_store_member, StoreMember, StoreMemberRole, StoreMemberStatus, StoreRoster, TrustedContext};
     use impromptu_store::policy::CompiledPolicyBundle;
     use impromptu_core::state::{Caller, CommitOp, OMITTED_ACTOR, STORE_PRINCIPAL};
     use impromptu_store::in_memory_store;
 
-    const POLICY_OVERLAY_JSON: &str = r#"{"policy:rbac":{"enabled":true,"members_table":"store_members","reject_untrusted_writes":true,"enforce_owner_only_in_multi_user":true,"node_id_prefix_rules":{"state:human:":{"min_read_role":"member","min_write_role":"member","self_owned_human_allowed":true},"policy:store.settings":{"min_read_role":"guest","min_write_role":"admin"},"state:store.settings":{"min_read_role":"guest","min_write_role":"admin"}}},"policy:node_rules":{"rules":[{"selector":{"id_prefixes":["state:human:"]},"reject_provenance":["untrusted_data"],"forbid_tags":["kind:policy","role:owner","role:admin"]},{"selector":{"id_prefixes":["policy:store.settings","state:store.settings"]},"human_only_fields":["display_name","description","accent","icon","default_channels","updated_by","updated_at_ms"],"role_gated_fields":{"display_name":"admin","description":"admin","accent":"admin","icon":"admin","default_channels":"admin"},"reject_provenance":["untrusted_data"],"role_gated_tags":{"visibility:owner_only":"owner","kind:policy":"admin"},"forbid_tag_prefixes":["visibility:self","visibility:private"],"immutable_fields_for_non_human":["display_name","description","accent","icon","default_channels","updated_by","updated_at_ms"],"json_schema":{"type":"object","additionalProperties":false,"properties":{"display_name":{"type":"string","minLength":1,"maxLength":128},"description":{"type":"string","minLength":1,"maxLength":1024},"accent":{"type":"string","minLength":1,"maxLength":64},"icon":{"type":"string","minLength":1,"maxLength":64},"default_channels":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1}},"updated_by":{"type":"string","minLength":1},"updated_at_ms":{"type":"integer"}}}}]}}"#;
+    const POLICY_OVERLAY_JSON: &str = r#"{"policy:rbac":{"enabled":true,"members_table":"store_members","reject_untrusted_writes":true,"node_id_prefix_rules":{"state:human:":{"min_read_role":"member","min_write_role":"member","self_owned_human_allowed":true},"policy:store.settings":{"min_read_role":"guest","min_write_role":"admin"},"state:store.settings":{"min_read_role":"guest","min_write_role":"admin"}}},"policy:node_rules":{"rules":[{"selector":{"id_prefixes":["state:human:"]},"reject_provenance":["untrusted_data"],"forbid_tags":["kind:policy","role:owner","role:admin"]},{"selector":{"id_prefixes":["policy:store.settings","state:store.settings"]},"human_only_fields":["display_name","description","accent","icon","default_channels","updated_by","updated_at_ms"],"role_gated_fields":{"display_name":"admin","description":"admin","accent":"admin","icon":"admin","default_channels":"admin"},"reject_provenance":["untrusted_data"],"role_gated_tags":{"visibility:owner_only":"owner","kind:policy":"admin"},"forbid_tag_prefixes":["visibility:self","visibility:private"],"immutable_fields_for_non_human":["display_name","description","accent","icon","default_channels","updated_by","updated_at_ms"],"json_schema":{"type":"object","additionalProperties":false,"properties":{"display_name":{"type":"string","minLength":1,"maxLength":128},"description":{"type":"string","minLength":1,"maxLength":1024},"accent":{"type":"string","minLength":1,"maxLength":64},"icon":{"type":"string","minLength":1,"maxLength":64},"default_channels":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1}},"updated_by":{"type":"string","minLength":1},"updated_at_ms":{"type":"integer"}}}}]}}"#;
 
     #[test]
     fn policy_overlay_settings_scopes_compiles_and_enforces() {
@@ -2544,13 +2544,14 @@ mod m23_policy_overlay_tests {
         assert!(bundle.has_any && bundle.rbac.is_some() && bundle.node_rules.len() == 2);
 
         let store = in_memory_store();
+        store.seed_owner("human:alice").unwrap();
         ensure_store_members_table(&store).unwrap();
         let now = store.now_ms();
-        let alice_ctx = TrustedContext::for_turn("human:alice", "human:alice", None, false, TenancyMode::multi_user(["human:alice"], BTreeMap::new()));
+        let alice_ctx = TrustedContext::for_turn("human:alice", "human:alice", None, false, StoreRoster::new(["human:alice"], BTreeMap::new()));
         for (p, role) in [("human:alice", StoreMemberRole::Owner), ("human:carol", StoreMemberRole::Admin), ("human:bob", StoreMemberRole::Member), ("human:dave", StoreMemberRole::Guest)] {
             upsert_store_member(&store, &alice_ctx, StoreMember::new(p, role, StoreMemberStatus::Active, now), None, now).unwrap();
         }
-        let store = store.with_multi_user(true).unwrap();
+        let store = store;
         let ops: Vec<CommitOp> = docs.into_iter().map(|(id, body)| CommitOp::PutNode {
             id: Some(id), tags: vec!["kind:policy".into()], owner: OMITTED_ACTOR.into(), body,
         }).collect();

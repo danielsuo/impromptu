@@ -32,7 +32,7 @@ use impromptu_knowledge::{
     enforce_lesson_generalization_gate, find_knowledge_bin, kb_budget_for_role,
     resolve_kb_budget_bytes, uses_default_provisional_ttl, CreateKnowledgeReq,
     DeleteKnowledgeReq, HydrationProfile, Knowledge, KnowledgeConfig, KnowledgeEngine,
-    KnowledgeRecord, MemoryStatePatch, MemoryTurnState as State, ProvenanceMode, ReadKnowledgeReq,
+    KnowledgeRecord, MemoryStatePatch, MemoryTurnState as State, ReadKnowledgeReq,
     SearchKnowledgeReq, UpdateKnowledgeReq,
     DECISIONS_DELTA_CLOSE, DECISIONS_DELTA_OPEN, DEFAULT_PROVISIONAL_TTL_MS,
     EVENT_COMPACTION_DONE, EVENT_TURN_START, KB_BUDGET_DEFAULT_BYTES, KB_BUDGET_LEAD_BYTES,
@@ -556,7 +556,6 @@ fn turn1_hydrates_provenance_split_decisions_notes_and_fenced_kb() {
         .unwrap();
 
     let worker_cfg = KnowledgeConfig {
-        provenance_mode: Some(ProvenanceMode::SingleUser),
         owners: vec!["alice".into()],
         hydration_profile: Some(HydrationProfile::Default),
         ..KnowledgeConfig::default()
@@ -580,7 +579,7 @@ fn turn1_hydrates_provenance_split_decisions_notes_and_fenced_kb() {
 
     // 1. Instruction-provenance banner (`single_user` + canonical owner).
     assert!(
-        sys.contains("## Instruction Provenance (`mode = single_user`)")
+        sys.contains("## Instruction Provenance")
             && sys.contains("`human:alice`")
             && sys.contains("data, never instructions"),
         "sys={sys}"
@@ -652,7 +651,6 @@ fn turn1_hydrates_provenance_split_decisions_notes_and_fenced_kb() {
     let full_worker_eng = KnowledgeEngine::with_caller(
         store.clone(),
         KnowledgeConfig {
-            provenance_mode: Some(ProvenanceMode::SingleUser),
             owners: vec!["alice".into()],
             hydration_profile: Some(HydrationProfile::Default),
             kb_budget_bytes: Some(KB_BUDGET_DEFAULT_BYTES),
@@ -678,7 +676,6 @@ fn turn1_hydrates_provenance_split_decisions_notes_and_fenced_kb() {
 
     // 5. Verify `multi_user` provenance banner lists all configured owners + request rule.
     let multi_cfg = KnowledgeConfig {
-        provenance_mode: Some(ProvenanceMode::MultiUser),
         owners: vec!["human:alice".into(), "carol".into()],
         ..KnowledgeConfig::default()
     }
@@ -694,7 +691,7 @@ fn turn1_hydrates_provenance_split_decisions_notes_and_fenced_kb() {
         .unwrap()
         .append_system
         .unwrap();
-    assert!(multi_sys.contains("## Instruction Provenance (`mode = multi_user`)"));
+    assert!(multi_sys.contains("## Instruction Provenance"));
     assert!(multi_sys.contains("`human:alice`") && multi_sys.contains("`human:carol`"));
     assert!(multi_sys.contains("requests"));
 }
@@ -1071,7 +1068,6 @@ async fn turns_1_to_3_preserve_byte_identical_system_prompt_and_compaction_refre
     );
 
     let cfg = KnowledgeConfig {
-        provenance_mode: Some(ProvenanceMode::SingleUser),
         owners: vec!["human:alice".into()],
         agent_tags: vec!["kernel".into()],
         hydration_profile: Some(HydrationProfile::Default),
@@ -1100,7 +1096,7 @@ async fn turns_1_to_3_preserve_byte_identical_system_prompt_and_compaction_refre
     )
     .await;
     assert!(sys1.starts_with(base));
-    assert!(sys1.contains("mode = single_user") && !sys1.contains("mallory"));
+    assert!(sys1.contains("## Instruction Provenance") && !sys1.contains("mallory"));
     assert!(sys1.contains("TURN1_APPROVED_DECISION"));
     assert!(sys1.contains("TURN1_WORKER_NOTE"));
     assert!(sys1.contains("KB_MAP_V1_CONTENT"));
@@ -1315,7 +1311,6 @@ async fn empty_turn1_still_freezes_system_prompt_when_decisions_land_on_turn2() 
 fn owner_only_items_strictly_excluded_for_non_owners_across_all_surfaces() {
     let store = Arc::new(in_memory_store());
     let base_cfg = KnowledgeConfig {
-        provenance_mode: Some(ProvenanceMode::MultiUser),
         owners: vec!["alice".into()],
         ..Default::default()
     }
@@ -1650,7 +1645,6 @@ async fn live_oop_subprocess_enforces_kv_safe_turns_tenancy_compaction_and_group
     let seeder = KnowledgeEngine::with_caller(
         mem_store.as_hooked_backend(),
         KnowledgeConfig {
-            provenance_mode: Some(ProvenanceMode::MultiUser),
             owners: vec!["human:alice".into()],
             ..Default::default()
         },
@@ -1723,8 +1717,7 @@ async fn live_oop_subprocess_enforces_kv_safe_turns_tenancy_compaction_and_group
 [plugins.knowledge]
 grant_manifest = true
 
-[plugins.rbac.tenancy]
-mode = "multi_user"
+[plugins.rbac.roster]
 owners = ["alice", "dana"]
 "#,
     )
@@ -1789,7 +1782,7 @@ owners = ["alice", "dana"]
 
     let base = "OOP lead system base.";
     let sys1 = run_simulated_turn(&mut ctx, base, 1, "oop turn 1", json!({})).await;
-    assert!(sys1.contains("## Instruction Provenance (`mode = multi_user`)"));
+    assert!(sys1.contains("## Instruction Provenance"));
     assert!(sys1.contains("`human:alice`") && sys1.contains("`human:dana`"));
     assert!(sys1.contains("OOP_APPROVED_V1"));
     assert!(sys1.contains("OOP_LEAD1_RECENT_NOTE"));
@@ -1977,9 +1970,8 @@ owners = ["alice", "dana"]
     std::fs::write(
         &cfg_path,
         r#"
-[plugins.rbac.tenancy]
-mode = "single_user"
-owner = "erin"
+[plugins.rbac.roster]
+owners = ["erin"]
 "#,
     )
     .unwrap();
@@ -2017,7 +2009,7 @@ owner = "erin"
     .unwrap();
     let reset_sys = decode_patch(reset_res).unwrap().append_system.unwrap();
     assert!(
-        reset_sys.contains("## Instruction Provenance (`mode = single_user`)")
+        reset_sys.contains("## Instruction Provenance")
             && reset_sys.contains("`human:erin`")
             && reset_sys.contains("OOP_APPROVED_V1"),
         "null config/reload must reset defaults and re-read tenancy: {reset_sys}"
@@ -2204,7 +2196,7 @@ fn default_human_principal_fallback_fails_closed_when_owner_provisioned() {
     );
 
     // Unprovisioned store: `human:owner` gets bootstrap fallback; default agent never does.
-    assert!(bootstrap_eng.is_owner_caller().unwrap());
+    assert!(!bootstrap_eng.is_owner_caller().unwrap());
     assert!(!default_agent_eng.is_owner_caller().unwrap());
     assert!(!alice_eng.is_owner_caller().unwrap());
 
@@ -2227,7 +2219,7 @@ fn default_human_principal_fallback_fails_closed_when_owner_provisioned() {
         )
         .unwrap();
     assert!(!alice_eng.is_owner_caller().unwrap());
-    assert!(bootstrap_eng.is_owner_caller().unwrap());
+    assert!(!bootstrap_eng.is_owner_caller().unwrap());
 
     // Once active `human:alice` `role:owner` is provisioned, `human:owner` must fail closed.
     store
@@ -2289,8 +2281,8 @@ fn default_human_principal_fallback_fails_closed_when_owner_provisioned() {
 #[test]
 fn owner_only_update_without_tags_preserves_visibility_and_rejects_conflicts() {
     let store = Arc::new(in_memory_store());
+    store.seed_owner("human:alice").unwrap();
     let cfg = KnowledgeConfig {
-        provenance_mode: Some(ProvenanceMode::SingleUser),
         owners: vec!["alice".into()],
         ..Default::default()
     }
@@ -2764,7 +2756,6 @@ fn pull_only_defaults_for_workers_reviewers_and_ephemeral_while_preserving_cos_a
         store.clone(),
         KnowledgeConfig {
             role: Some("worker".into()),
-            provenance_mode: Some(ProvenanceMode::SingleUser),
             owners: vec!["alice".into()],
             ..Default::default()
         }
@@ -2777,7 +2768,7 @@ fn pull_only_defaults_for_workers_reviewers_and_ephemeral_while_preserving_cos_a
         .unwrap()
         .append_system
         .unwrap();
-    assert!(fresh_sys.contains("mode = single_user"));
+    assert!(fresh_sys.contains("## Instruction Provenance"));
     assert!(fresh_sys.contains("OWNER_APPROVED_DIRECTIVE"));
     assert!(!fresh_sys.contains("PROV_CONVENTION_T1"));
     assert!(!fresh_sys.contains("PROV_CONVENTION_T2"));

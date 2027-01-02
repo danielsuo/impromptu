@@ -14,7 +14,7 @@ use impromptu_services::{
     approve_elevation, consume_one_shot_elevation, effective_self_serve_groups,
     has_active_elevation, has_active_one_shot_elevation, list_elevations, rbac_runtime_allow,
     set_self_serve_groups, Elevation, ElevationStatus, Elevations, ElevationsConfig, PowerGroup,
-    PrincipalRole, Rbac, RbacConfig, RuntimeGrantQuery, TenancyMode, TrustedContext,
+    PrincipalRole, Rbac, RbacConfig, RuntimeGrantQuery, StoreRoster, TrustedContext,
     DEFAULT_ELEVATION_TTL_MS, DEFAULT_ONE_SHOT_ELEVATION_TTL_MS, DEFAULT_ONE_SHOT_POWER_GROUP,
     ELEVATIONS_NAME, ELEVATIONS_POLICY_NODE_ID, ELEVATIONS_TABLE, ELEVATION_APPROVED_EVENT,
     ELEVATION_CONSUMED_EVENT, ELEVATION_DROPPED_EVENT, ELEVATION_DROP_TOOL,
@@ -103,7 +103,7 @@ async fn ttl_bounds_and_cited_request_message_enforcement() {
 
     let store = in_memory_store();
     let clock = Arc::new(AtomicI64::new(BASE_NOW_MS));
-    let tenancy = TenancyMode::single_user("human:owner");
+    let tenancy = StoreRoster::solo("human:owner");
     let lead_tctx = TrustedContext::for_turn("agent:lead", "human:owner", None, false, tenancy);
 
     let msg_id = seed_message(&store, "agent:lead", "msg-101", "requesting kanban_writes for sync");
@@ -262,7 +262,7 @@ async fn self_serve_for_lead_and_human_owner_only_approve_elevation() {
         ("human:admin_bob".into(), PrincipalRole::Admin),
         ("human:member_cara".into(), PrincipalRole::Member),
     ]);
-    let tenancy = TenancyMode::multi_user(["human:alice"], members);
+    let tenancy = StoreRoster::new(["human:alice"], members);
 
     let owner = TrustedContext::for_turn("human:alice", "human:alice", None, false, tenancy.clone());
     let untrusted_owner =
@@ -433,7 +433,7 @@ async fn self_serve_for_lead_and_human_owner_only_approve_elevation() {
         "agent:lead",
         None,
         false,
-        TenancyMode::single_user("agent:lead"),
+        StoreRoster::solo("agent:lead"),
     );
     assert!(approve_elevation(&store, &agent_owner_tctx, &pending_lead.id, BASE_NOW_MS + 500).is_err());
 
@@ -492,7 +492,7 @@ async fn one_shot_delegation_bounds_single_use_consumption_and_isolation() {
     let store = in_memory_store();
     let clock = Arc::new(AtomicI64::new(BASE_NOW_MS));
     let members = BTreeMap::from([("human:bob".into(), PrincipalRole::Member)]);
-    let tenancy = TenancyMode::multi_user(["human:owner"], members);
+    let tenancy = StoreRoster::new(["human:owner"], members);
 
     let lead = TrustedContext::for_turn("agent:lead", "human:owner", None, false, tenancy.clone());
     let lead_bob = TrustedContext::for_turn("agent:lead", "human:bob", None, false, tenancy.clone());
@@ -687,14 +687,15 @@ async fn one_shot_delegation_bounds_single_use_consumption_and_isolation() {
 #[tokio::test]
 async fn self_serve_groups_tamper_resistance_and_rbac_composition() {
     let store = in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     let members = BTreeMap::from([
         ("human:admin".into(), PrincipalRole::Admin),
         ("human:member".into(), PrincipalRole::Member),
     ]);
-    let tenancy = TenancyMode::multi_user(["human:owner"], members);
+    let tenancy = StoreRoster::new(["human:owner"], members);
     let rbac = Rbac::new(RbacConfig {
         enabled: true,
-        tenancy: Some(tenancy.clone()),
+        roster: Some(tenancy.clone()),
         enforce_channel_acls: true,
         protected_kinds: Vec::new(),
         ..RbacConfig::default()
@@ -1037,7 +1038,7 @@ async fn self_serve_groups_tamper_resistance_and_rbac_composition() {
 async fn cron_tick_expiry_sweep_idempotency_config_validation_and_group_modularity() {
     let store = in_memory_store();
     let clock = Arc::new(AtomicI64::new(BASE_NOW_MS));
-    let tenancy = TenancyMode::single_user("human:owner");
+    let tenancy = StoreRoster::solo("human:owner");
     let owner = TrustedContext::for_turn("human:owner", "human:owner", None, false, tenancy.clone());
     let lead = TrustedContext::for_turn("agent:lead", "human:owner", None, false, tenancy);
     let msg_id = seed_message(&store, "agent:lead", "msg-400", "sweep test requests");
@@ -1303,6 +1304,7 @@ async fn default_rbac_owner_checks_issuer_drop_principal_forms_and_config_parity
     //    and `initiating_principal`, honors Store-tagged `role:owner` (until suspended), and blocks
     //    non-owner schemes (`role:*`, `plugin:*`, `service:*`, `human:role:*`, `agent:role:*`).
     let store = in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     let now_ms = store.now_ms();
     store
         .node_put(
@@ -1333,7 +1335,7 @@ async fn default_rbac_owner_checks_issuer_drop_principal_forms_and_config_parity
         .mutate_hook_context(|hctx| Plugin::register(&Rbac::default(), hctx))
         .unwrap();
 
-    let default_tenancy = TenancyMode::single_user("human:owner");
+    let default_tenancy = StoreRoster::solo("human:owner");
     let owner =
         TrustedContext::for_turn("human:owner", "human:owner", None, false, default_tenancy.clone());
     let lead =
@@ -1450,6 +1452,7 @@ async fn default_rbac_owner_checks_issuer_drop_principal_forms_and_config_parity
     let mut co_init = raw_tampered.clone();
     co_init.id = "el-co-ok".into();
     co_init.initiating_principal = "human:co_owner".into();
+    store.seed_owner("human:co_owner").unwrap();
     store
         .commit_as(
             &Caller::new("agent:lead"),
@@ -1484,7 +1487,7 @@ async fn default_rbac_owner_checks_issuer_drop_principal_forms_and_config_parity
             bad_scheme,
             None,
             false,
-            TenancyMode::single_user(bad_scheme),
+            StoreRoster::solo(bad_scheme),
         );
         assert!(!impromptu_services::is_human_owner_directive(&bogus_owner));
         assert!(set_self_serve_groups(&store, &bogus_owner, false, ["kanban_writes"], now_ms).is_err());
@@ -1582,7 +1585,7 @@ async fn default_rbac_owner_checks_issuer_drop_principal_forms_and_config_parity
     )
     .await
     .unwrap();
-    let bare_tenancy = TenancyMode::multi_user(
+    let bare_tenancy = StoreRoster::new(
         ["owner"],
         BTreeMap::from([("bob".into(), PrincipalRole::Member)]),
     );
@@ -1656,6 +1659,7 @@ async fn default_rbac_owner_checks_issuer_drop_principal_forms_and_config_parity
     cfg_store
         .mutate_hook_context(|hctx| Plugin::register(&cfg_rbac, hctx))
         .unwrap();
+    cfg_store.seed_owner("human:owner").unwrap();
     for (id, role) in [("agent:coordinator", "role:coordinator"), ("agent:lead", "role:lead")] {
         cfg_store
             .node_put(
@@ -1670,7 +1674,7 @@ async fn default_rbac_owner_checks_issuer_drop_principal_forms_and_config_parity
             .unwrap();
     }
     let cfg_msg = seed_message(&cfg_store, "agent:coordinator", "msg-cfg", "config parity");
-    let cfg_ten = TenancyMode::single_user("human:owner");
+    let cfg_ten = StoreRoster::solo("human:owner");
     let cfg_owner =
         TrustedContext::for_turn("human:owner", "human:owner", None, false, cfg_ten.clone());
     let coord_ctx = make_agent_ctx(
@@ -1775,7 +1779,7 @@ async fn default_rbac_owner_checks_issuer_drop_principal_forms_and_config_parity
     // Explicit tenancy also honors an active Store-tagged `role:owner` co-owner consistently
     // between `validate_commit` and elevation policy/initiator checks.
     let explicit_rbac = Rbac::new(RbacConfig {
-        tenancy: Some(TenancyMode::single_user("human:primary")),
+        roster: Some(StoreRoster::solo("human:primary")),
         ..RbacConfig::default()
     });
     let explicit_store = in_memory_store();
@@ -1899,7 +1903,7 @@ async fn elevations_enforce_turn_store_scope_and_isolate_per_store() {
     let msg_p = seed_message(&personal, "human:alice", "msg-p", "need shell in personal");
     let msg_b = seed_message(&team_b, "human:alice", "msg-b", "need shell in team-b");
 
-    let tenancy = TenancyMode::single_user("human:alice");
+    let tenancy = StoreRoster::solo("human:alice");
     let owner = TrustedContext::for_turn("human:alice", "human:alice", None, false, tenancy.clone());
     let lead = TrustedContext::for_turn("agent:lead", "human:alice", None, false, tenancy.clone());
     let lead_a =

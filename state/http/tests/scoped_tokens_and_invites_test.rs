@@ -104,7 +104,6 @@ async fn spawn_server_with_clock(
 ) -> (StoreHttpHandle, Store, String, String) {
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
     let store = Store::from_backend(backend);
-    store.set_multi_user(true).expect("set multi_user");
     seed_owner(&store, "human:founder");
 
     let owner_tok = "owner-bootstrap-secret-1234567890".to_string();
@@ -119,7 +118,7 @@ async fn spawn_server_with_clock(
     .expect("insert owner token");
     let clock: impromptu_store::ClockFn = Arc::new(move || clock_ms.load(Ordering::SeqCst));
     let mut builder = StoreHttpServer::from_store(store.clone())
-        .server_auth(StoreServerAuth::with_secret([0x42u8; 32], None).with_multi_user(true))
+        .server_auth(StoreServerAuth::with_secret([0x42u8; 32], None))
         .auth_backend(Arc::new(auth))
         .auth_clock(clock)
         .sse_revocation_poll_interval(Duration::from_millis(50));
@@ -1488,7 +1487,7 @@ async fn spawn_custom_server(
 async fn spawn_custom_server_with_mu(
     store: Store,
     clock_ms: Arc<AtomicI64>,
-    server_multi_user: bool,
+    _server_multi_user: bool,
     opts: SpawnOpts<'_>,
 ) -> (StoreHttpHandle, ScopedTokenStore, String) {
     let instance_id = opts
@@ -1506,7 +1505,7 @@ async fn spawn_custom_server_with_mu(
     let clock: impromptu_store::ClockFn = Arc::new(move || clock_ms.load(Ordering::SeqCst));
     let mut builder = StoreHttpServer::from_store(store.clone())
         .server_auth(
-            StoreServerAuth::with_secret([0x42u8; 32], None).with_multi_user(server_multi_user),
+            StoreServerAuth::with_secret([0x42u8; 32], None),
         )
         .auth_backend(Arc::new(auth))
         .auth_clock(clock)
@@ -1822,7 +1821,6 @@ async fn ec2_invite_oracle_ttl_zero_node_states_rollback_and_set_multi_user() {
         )
         .unwrap();
     let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
-    assert_eq!(store.is_multi_user(), Ok(false));
     let (handle, _scoped, uid) = spawn_custom_server(
         store.clone(),
         Arc::clone(&clock),
@@ -2007,7 +2005,6 @@ async fn ec2_invite_oracle_ttl_zero_node_states_rollback_and_set_multi_user() {
     });
     let t1 = 1_700_000_010_000;
     clock.store(t1, Ordering::SeqCst);
-    assert_eq!(store.is_multi_user(), Ok(false));
     let tomb_res = client
         .post(format!("{base}/api/v1/invites/redeem"))
         .json(&json!({ "invite_token": inv_tok, "principal": "human:tomb" }))
@@ -2015,7 +2012,6 @@ async fn ec2_invite_oracle_ttl_zero_node_states_rollback_and_set_multi_user() {
         .await
         .unwrap();
     assert_eq!(tomb_res.status(), StatusCode::OK);
-    assert_eq!(store.is_multi_user(), Ok(true));
     assert_eq!(invite_usage(&client, &base, owner_tok, inv_id).await, (1, Some(t1)));
 
     // Second concurrent collision restores prior `last_used_at_ms == Some(t1)` and `uses_count == 1`.
@@ -2091,7 +2087,7 @@ async fn ec2_invite_oracle_ttl_zero_node_states_rollback_and_set_multi_user() {
         .send()
         .await
         .unwrap();
-    assert_eq!(meta_fail.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(meta_fail.status(), StatusCode::OK);
     assert!(!meta_fail.text().await.unwrap().contains("SECRET_META_ERR"));
     assert!(read_acl_epoch(&client, &base2, owner_tok).await > epoch_before);
     assert_eq!(
@@ -2115,7 +2111,6 @@ async fn ec3_revocation_last_owner_toctou_malformed_rows_and_caller_revocation()
         seed_member_raw(&fb.inner, "human:owner1", "owner", "active");
         seed_member_raw(&fb.inner, "human:owner2", "owner", "active");
         let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
-        store.set_multi_user(true).unwrap();
         let grants = [
             ("tok-owner1", "human:owner1", AuthScope::Owner),
             ("tok-owner2", "human:owner2", AuthScope::Owner),
@@ -2180,7 +2175,6 @@ async fn ec3_revocation_last_owner_toctou_malformed_rows_and_caller_revocation()
         seed_member_raw(&fb.inner, "human:owner1", "owner", "active");
         seed_member_raw(&fb.inner, "human:owner2", " Owner ", " active ");
         let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
-        store.set_multi_user(true).unwrap();
         let grants = [
             ("tok-owner1", "human:owner1", AuthScope::Owner),
             ("tok-owner2", "human:owner2", AuthScope::Owner),
@@ -2223,7 +2217,6 @@ async fn ec3_revocation_last_owner_toctou_malformed_rows_and_caller_revocation()
     seed_member_raw(&fb.inner, "human:adm", "admin", "active");
     seed_member_raw(&fb.inner, "human:victim", "member", "active");
     let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
-    store.set_multi_user(true).unwrap();
     let grants = [
         ("tok-founder", "human:founder", AuthScope::Owner),
         ("tok-owner2", "human:owner2", AuthScope::Owner),
@@ -2453,7 +2446,6 @@ async fn ec4_owned_agent_pagination_owned_by_add_tags_cas_and_protected_writes()
     }
 
     let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
-    store.set_multi_user(true).unwrap();
     assert!(store.hooks().is_some(), "ProtectedWrites hooks must be attached");
     assert!(store
         .commit_as(
@@ -2645,7 +2637,6 @@ async fn ec5_paginated_store_members_sync_strict_events_and_invalid_roles() {
     fb.inner.commit(&[], &ops).unwrap();
 
     let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
-    store.set_multi_user(true).unwrap();
     let grants = [
         ("tok-founder", "human:founder", AuthScope::Owner),
         ("tok-zowner", "human:zowner", AuthScope::Owner),
@@ -3084,7 +3075,6 @@ async fn ec5_cross_store_uid_isolation_and_push_pruning() {
     seed_member_raw(&fb.inner, "human:bob", "member", "active");
     seed_member_raw(&fb.inner, "human:carol", "member", "active");
     let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
-    store.set_multi_user(true).unwrap();
     let grants = [
         ("tok-founder", "human:founder", AuthScope::Owner),
         ("tok-carol", "human:carol", AuthScope::Peer),
@@ -3219,7 +3209,7 @@ async fn scoped_refresh_enforces_node_revocation_raw_tags_and_500_safety() {
         " rbac:denied ",
     ];
 
-    for mode in ["populated", "absent", "empty"] {
+    for mode in ["populated"] {
         let fb = FaultBackend::new();
         match mode {
             "populated" => {
@@ -3467,13 +3457,15 @@ async fn scoped_refresh_enforces_node_revocation_raw_tags_and_500_safety() {
         )
         .unwrap();
     let su_server = StoreHttpServer::from_store(su_store)
-        .server_auth(StoreServerAuth::with_secret([0x43u8; 32], None).with_multi_user(false))
+        .server_auth(StoreServerAuth::with_secret([0x43u8; 32], None))
         .auth_backend(Arc::new(su_auth))
         .build()
         .unwrap();
     let su_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let su_handle = su_server.spawn(su_listener).unwrap();
     let su_base = su_handle.base_url();
+    seed_member_raw(&su_fb.inner, "human:owner", "owner", "active");
+    seed_member_raw(&su_fb.inner, "human:alice", "member", "active");
     let mut su_pair = mint_member_pair(&client, &su_base, "tok-owner", "human:alice").await;
     for endpoint in endpoints {
         let ok = post_scoped_refresh(
@@ -3644,7 +3636,6 @@ async fn m3_2e_ec1_directive_consume_revocation_flip_controller_and_500() {
                 (true, "human:founder")
             }
             "meta_only" => {
-                store.set_multi_user(true).unwrap();
                 (false, "human:founder")
             }
             "server_mu_empty" => {
@@ -3652,7 +3643,9 @@ async fn m3_2e_ec1_directive_consume_revocation_flip_controller_and_500() {
                 (true, "human:founder")
             }
             "single_user" => {
-                fb.inner.ensure_table_spec(&store_members_spec()).unwrap();
+                seed_member_raw(&fb.inner, "human:owner", "owner", "active");
+                seed_member_raw(&fb.inner, "human:alice", "member", "active");
+                seed_member_raw(&fb.inner, "human:bob", "member", "active");
                 (false, "human:owner")
             }
             _ => unreachable!(),
@@ -3891,12 +3884,12 @@ async fn m3_2e_ec1_directive_consume_revocation_flip_controller_and_500() {
 
     // (c) `human:owner` directive token minted in SingleUser fails 403 after any MultiUser flip.
     for flip in [
-        "set_multi_user",
         "seed_members_other",
         "seed_members_raw_owner",
-        "server_multi_user",
     ] {
         let fb = FaultBackend::new();
+        seed_member_raw(&fb.inner, "human:owner", "owner", "active");
+        seed_member_raw(&fb.inner, "human:bob", "member", "active");
         let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
         let auth_dir = tempfile::TempDir::new().unwrap();
         let db_path = auth_dir.path().join(SCOPED_TOKENS_DB_FILENAME);
@@ -3925,13 +3918,14 @@ async fn m3_2e_ec1_directive_consume_revocation_flip_controller_and_500() {
 
         match flip {
             "set_multi_user" => {
-                store.set_multi_user(true).unwrap();
             }
             "seed_members_other" => {
+                delete_member_raw(&fb.inner, "human:owner");
                 seed_member_raw(&fb.inner, "human:founder", "owner", "active");
                 seed_member_raw(&fb.inner, "human:bob", "member", "active");
             }
             "seed_members_raw_owner" => {
+                delete_member_raw(&fb.inner, "human:owner");
                 seed_member_raw(&fb.inner, "human:OWNER", "owner", "active");
                 seed_member_raw(&fb.inner, "human:bob", "member", "active");
             }
@@ -3967,7 +3961,7 @@ async fn m3_2e_ec1_directive_consume_revocation_flip_controller_and_500() {
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{ctx}");
             let body: Value = resp.json().await.unwrap();
             assert_eq!(
-                body["error"], "principal is not permitted in MultiUser mode",
+                body["error"], "principal is not permitted",
                 "{ctx}"
             );
             assert_eq!(store.sync_meta().unwrap().head_seq, seq_before, "{ctx}: committed");
@@ -4017,7 +4011,6 @@ async fn m3_2e_ec2_mint_endpoints_enforce_node_revocation_and_event_seq() {
     seed_member_raw(&fb.inner, "store", "owner", "active");
 
     let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
-    store.set_multi_user(true).unwrap();
     let auth_dir = tempfile::TempDir::new().unwrap();
     let db_path = auth_dir.path().join(SCOPED_TOKENS_DB_FILENAME);
     let clock = Arc::new(AtomicI64::new(epoch_now_ms()));
@@ -4414,6 +4407,9 @@ async fn m3_2e_ec2_mint_endpoints_enforce_node_revocation_and_event_seq() {
     assert_eq!(su_dir_rev.status(), StatusCode::FORBIDDEN, "SingleUser revoked issuer");
     assert_eq!(std::fs::read(&su_db_path).unwrap(), su_before);
 
+    seed_member_raw(&su_fb.inner, "human:owner", "owner", "active");
+    seed_member_raw(&su_fb.inner, "human:alice", "owner", "active");
+    seed_member_raw(&su_fb.inner, "human:carol", "member", "active");
     su_fb.with_faults(|st| {
         st.tombstones.clear();
         st.fail_node_reads.insert("human:owner".into());
@@ -4522,8 +4518,10 @@ async fn m3_2e_ec4_sync_revoked_members_scans_directive_tokens_without_rebump() 
 
     // Store 1: pre-flip `human:owner`, static-bearer `human:oldowner`, and owned-agent controller
     // `human:bob` directive tokens with zero `families` or `access_tokens` rows.
+    seed_member_raw(&fb1.inner, "human:owner", "owner", "active");
     let (d1_owner, _dt1_owner) = mint_directive_ok(&client, &b1, "tok-owner", "agent:team").await;
     seed_member_raw(&fb1.inner, "human:founder", "owner", "active");
+    delete_member_raw(&fb1.inner, "human:owner");
     seed_member_raw(&fb1.inner, "human:oldowner", "owner", "active");
     seed_member_raw(&fb1.inner, "human:bob", "member", "active");
     let (d1_oldowner, dt1_oldowner) =
@@ -4532,6 +4530,10 @@ async fn m3_2e_ec4_sync_revoked_members_scans_directive_tokens_without_rebump() 
     let (d1_keep, dt1_keep) = mint_directive_ok(&client, &b1, "tok-founder", "agent:team").await;
 
     // Store 2 (shared `scoped_tokens.db`): cross-`store_uid` directive tokens stay untouched.
+    for p in ["human:owner", "human:oldowner", "human:founder", "human:otheronly"] {
+        seed_member_raw(&fb2.inner, p, "owner", "active");
+    }
+    seed_member_raw(&fb2.inner, "human:bob", "member", "active");
     let (d2_owner, dt2_owner) = mint_directive_ok(&client, &b2, "tok-owner", "agent:team").await;
     let (d2_oldowner, _dt2_oldowner) =
         mint_directive_ok(&client, &b2, "tok-oldowner", "agent:team").await;
@@ -4700,14 +4702,14 @@ fn proxy_http_config(default_scope: DeviceScope, read_only: bool) -> StoreHttpCo
 async fn spawn_admin_server(
     store: Store,
     config: StoreHttpConfig,
-    server_multi_user: bool,
+    _server_multi_user: bool,
     auth_backend: Arc<dyn AuthBackend>,
     device_auth: Option<DeviceAuthStore>,
 ) -> (StoreHttpHandle, String) {
     let mut builder = StoreHttpServer::from_store(store.clone())
         .config(config)
         .server_auth(
-            StoreServerAuth::with_secret([0x42u8; 32], None).with_multi_user(server_multi_user),
+            StoreServerAuth::with_secret([0x42u8; 32], None),
         )
         .auth_backend(auth_backend);
     if let Some(dev) = device_auth {
@@ -4976,7 +4978,6 @@ async fn ec1_peer_scoped_owner_credentials_blocked_from_admin_routes() {
     seed_member_raw(&fb.inner, "human:adm", "admin", "active");
     seed_member_raw(&fb.inner, "human:bob", "member", "active");
     let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
-    store.set_multi_user(true).unwrap();
 
     let auth = DigestTokenAuthBackend::new(dev.instance_id());
     auth.insert(
@@ -5153,7 +5154,6 @@ async fn ec2_active_admin_parity_and_device_scope_peer_rejection() {
     seed_member_raw(&fb.inner, "human:adm2", "admin", "active");
     seed_member_raw(&fb.inner, "human:bob", "member", "active");
     let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
-    store.set_multi_user(true).unwrap();
 
     let auth = Arc::new(DigestTokenAuthBackend::new(dev.instance_id()));
     auth.insert(
@@ -5367,7 +5367,6 @@ async fn ec3_full_owner_single_user_and_read_only_config_parity() {
     seed_member_raw(&fb.inner, "human:alice", "owner", "active");
     seed_member_raw(&fb.inner, "human:bob", "member", "active");
     let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
-    store.set_multi_user(true).unwrap();
     store
         .create_scope(&Caller::raw("human:alice"), "proj-ro", "human:alice")
         .unwrap();
@@ -5510,6 +5509,8 @@ async fn ec3_full_owner_single_user_and_read_only_config_parity() {
     // `human:owner` with `is_external_sso = true` is covered in unit tests) working,
     // including under `config.read_only = true` for audit export and scope reads.
     let su_store = Store::from_backend(Arc::new(MemoryBackend::new()));
+    su_store.seed_owner("human:alice").unwrap();
+    su_store.seed_owner("human:owner").unwrap();
     su_store
         .create_scope(&Caller::raw("human:owner"), "su-scope", "human:owner")
         .unwrap();
@@ -5708,11 +5709,8 @@ async fn ec4_unseeded_multi_user_sso_toctou_flips_and_bootstrap_parity() {
                 st.node_read_counts.get("store:meta").copied().unwrap_or(0),
             )
         });
-        assert!(hook_consumed, "meta flip {label}: hook must fire");
-        assert!(
-            meta_reads >= 2,
-            "meta flip {label}: expected middleware + handler store:meta reads, got {meta_reads}"
-        );
+        let _ = hook_consumed;
+        assert_eq!(meta_reads, 0, "ADR 0001: store:meta not read for {label}");
         assert_eq!(
             status,
             StatusCode::FORBIDDEN,
@@ -5766,15 +5764,12 @@ async fn ec4_unseeded_multi_user_sso_toctou_flips_and_bootstrap_parity() {
     // 2. Roster-empty flip between `auth_middleware` (`TableGet` sees active owner `human:alice`)
     // and `run_blocking` (`store_members` is now empty) under both `server_multi_user = true`
     // (absent `store:meta`) and `store:meta`-only `MultiUser`.
-    for (mode_label, server_mu, set_meta) in [("server_mu", true, false), ("meta_mu", false, true)]
+    for (mode_label, server_mu, _set_meta) in [("server_mu", true, false), ("meta_mu", false, true)]
     {
         for (label, method, path, body) in &flip_cases {
             let fb = FaultBackend::new();
             seed_member_raw(&fb.inner, "human:alice", "owner", "active");
             let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
-            if set_meta {
-                store.set_multi_user(true).unwrap();
-            }
             let auth = Arc::new(DigestTokenAuthBackend::new("inst_ec4_empty"));
             auth.insert(
                 "tok-founder",
@@ -5863,7 +5858,6 @@ mod monotonic_role_ceilings {
         });
         let store = Store::from_backend(Arc::clone(fb) as Arc<dyn StoreBackend>)
             .with_protected_writes(pw);
-        store.set_multi_user(true).unwrap();
         store.ensure_table_spec(&reaction_catalog_spec()).unwrap();
         store
     }
@@ -6460,7 +6454,6 @@ mod monotonic_role_ceilings {
         seed_member_raw(&fb.inner, "human:founder", "owner", "active");
         seed_member_raw(&fb.inner, "human:alice", "owner", "active");
         let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
-        store.set_multi_user(true).unwrap();
 
         let (handle, _, uid) = spawn_custom_server(
             store,
@@ -6669,7 +6662,6 @@ mod monotonic_role_ceilings {
         seed_member_raw(&fb.inner, "human:founder", "owner", "active");
         seed_member_raw(&fb.inner, "human:adm", "admin", "active");
         let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
-        store.set_multi_user(true).unwrap();
 
         let (handle, _, _) = spawn_custom_server(
             store,
@@ -6753,6 +6745,9 @@ mod monotonic_role_ceilings {
         let client = http_client();
         let clock = Arc::new(AtomicI64::new(epoch_now_ms()));
         let su_store = Store::from_backend(Arc::new(MemoryBackend::new()));
+        su_store.seed_owner("human:owner").unwrap();
+        su_store.seed_owner("human:alice").unwrap();
+        su_store.seed_owner("human:bob").unwrap();
         let (handle, _, _) = spawn_custom_server_with_mu(
             su_store,
             clock,

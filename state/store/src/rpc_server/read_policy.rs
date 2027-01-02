@@ -3,7 +3,7 @@
 
 use super::auth::DEFAULT_ALLOWED_SIBLING_DB;
 use crate::backend::{
-    is_actor_principal, is_agent_principal, is_human_principal, is_multi_user_backend,
+    is_actor_principal, is_agent_principal, is_human_principal,
     node_is_active_owner, node_is_revoked, resolve_store_members_caller_auth, validate_id,
     validate_store_relative_path, validate_table_revs_request, CommitAuthResolver, CommitError,
     CommitOp, CommitPrivilege, CommitProvenance, Edge, EventQuery, EventsPageQuery,
@@ -55,7 +55,6 @@ pub enum SessionReadPolicy {
         bound: String,
         is_human: bool,
         restricted_tables: BTreeSet<String>,
-        multi_user: bool,
         authorizer: Option<ReadAuthorizerHandle>,
     },
 }
@@ -170,7 +169,6 @@ fn visit_event_parent_ids<'a>(ev: &'a StoreEvent, mut f: impl FnMut(&'a str)) {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PrincipalAccess {
-    SingleUser,
     Owner,
     Admin,
     Member,
@@ -874,9 +872,7 @@ impl SessionReadPolicy {
                 if *is_human {
                     return Ok(matches!(
                         self.resolve_principal_access(backend, None, false, sm_memo)?,
-                        PrincipalAccess::SingleUser
-                            | PrincipalAccess::Owner
-                            | PrincipalAccess::Admin
+                        PrincipalAccess::Owner | PrincipalAccess::Admin
                     ));
                 }
                 let who = bound.trim();
@@ -886,26 +882,8 @@ impl SessionReadPolicy {
                 if let Some(ok) = sm_memo.and_then(Cell::get) {
                     return Ok(ok);
                 }
-                match self.resolve_principal_access_inner(backend, None, false, sm_memo, false)? {
-                    PrincipalAccess::Restricted => Ok(false),
-                    PrincipalAccess::SingleUser => {
-                        if read_active_node(backend, who)?.is_some_and(|n| node_is_revoked(&n)) {
-                            return Ok(false);
-                        }
-                        if let Some(ctrl) = owned_agent_namespace_owner(who) {
-                            if ctrl.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
-                                || read_active_node(backend, &ctrl)?.is_some_and(|n| {
-                                    node_is_revoked(&n)
-                                        || crate::backend::node_has_tag_ci(&n, "role:guest")
-                                })
-                            {
-                                return Ok(false);
-                            }
-                        }
-                        Ok(true)
-                    }
-                    _ => Ok(true),
-                }
+                Ok(self.resolve_principal_access_inner(backend, None, false, sm_memo, false)?
+                    != PrincipalAccess::Restricted)
             }
         }
     }
@@ -1155,19 +1133,17 @@ impl SessionReadPolicy {
             || matches!(classify_inbox_target(&node.id), InboxTargetKind::Valid { .. })
             || (matches!(
                 self,
-                Self::Principal { is_human: true, multi_user: false, authorizer: None, .. }
+                Self::Principal { is_human: true, authorizer: None, .. }
             ) && is_owner_only_node(node))
     }
 
     fn auth_ctx(&self) -> Option<(ReadAuthContext, &ReadAuthorizerHandle)> {
-        let Self::Principal { bound, is_human, multi_user, authorizer: Some(authz), .. } = self
-        else {
+        let Self::Principal { bound, is_human, authorizer: Some(authz), .. } = self else {
             return None;
         };
         let ctx = ReadAuthContext {
             principal: bound.clone(),
             is_human: *is_human,
-            multi_user: *multi_user,
         };
         Some((ctx, authz))
     }
@@ -1182,7 +1158,7 @@ impl SessionReadPolicy {
                         && event_touches_owner_auth(ev, bound)
                         && !matches!(authz.enforces_rbac(None), Ok(true)))
             }
-            Self::Principal { bound, is_human: true, multi_user: false, authorizer: None, .. } => {
+            Self::Principal { bound, is_human: true, authorizer: None, .. } => {
                 event_touches_owner_auth(ev, bound)
             }
             _ => false,
@@ -1193,9 +1169,7 @@ impl SessionReadPolicy {
         match self {
             Self::AllowAll => true,
             Self::DenyAll => false,
-            Self::Principal { is_human, multi_user, authorizer, .. } => {
-                *is_human && (!*multi_user || authorizer.is_some())
-            }
+            Self::Principal { is_human, .. } => *is_human,
         }
     }
 
@@ -1204,7 +1178,7 @@ impl SessionReadPolicy {
         backend: &dyn StoreBackend,
         memo: &OwnerMemo,
     ) -> Result<bool, RpcError> {
-        let Self::Principal { bound, is_human, multi_user, .. } = self else {
+        let Self::Principal { bound, is_human, .. } = self else {
             return Ok(matches!(self, Self::AllowAll));
         };
         if !*is_human {
@@ -1231,11 +1205,7 @@ impl SessionReadPolicy {
                     && a.provenance == Some(CommitProvenance::Directive)
                     && !read_active_node(backend, who)?.is_some_and(|n| node_is_revoked(&n))
             }
-            None => {
-                active_rbac
-                    || (!*multi_user
-                        && !is_multi_user_backend(backend).map_err(|e| internal_err(e.to_string()))?)
-            }
+            None => active_rbac,
         };
         memo.set(Some((active_rbac, allowed)));
         Ok(allowed)
@@ -1246,7 +1216,7 @@ impl SessionReadPolicy {
         node: &Node,
         ctx: Option<(&dyn StoreBackend, &OwnerMemo)>,
     ) -> Result<bool, RpcError> {
-        let Self::Principal { bound, is_human, multi_user, .. } = self else {
+        let Self::Principal { bound, is_human, .. } = self else {
             return Ok(matches!(self, Self::AllowAll));
         };
         match classify_inbox_target(&node.id) {
@@ -1257,7 +1227,7 @@ impl SessionReadPolicy {
                         return Ok(false);
                     }
                 } else if (!*is_human && bound.trim().strip_prefix("agent:") != Some(agent_id))
-                    || (*is_human && *multi_user && !self.has_authorizer())
+                    || (*is_human && !self.has_authorizer())
                 {
                     return Ok(false);
                 }
@@ -1277,10 +1247,10 @@ impl SessionReadPolicy {
             let ok = match (ctx, &auth) {
                 (Some((b, memo)), _) => self.allows_owner_only_cached(b, memo)?,
                 (None, Some((actx, authz))) => {
-                    (!*multi_user || authz.enforces_rbac(None).map_err(internal_err)?)
+                    authz.enforces_rbac(None).map_err(internal_err)?
                         && authz.allows_owner_only(actx, None).map_err(internal_err)?
                 }
-                (None, None) => !*multi_user,
+                (None, None) => false,
             };
             if !ok {
                 return Ok(false);
@@ -1339,9 +1309,9 @@ impl SessionReadPolicy {
         sm_memo: Option<&Cell<Option<bool>>>,
         check_sm_authz: bool,
     ) -> Result<PrincipalAccess, RpcError> {
-        let Self::Principal { bound, is_human, multi_user, .. } = self else {
+        let Self::Principal { bound, is_human, .. } = self else {
             return Ok(if matches!(self, Self::AllowAll) {
-                PrincipalAccess::SingleUser
+                PrincipalAccess::Owner
             } else {
                 PrincipalAccess::Restricted
             });
@@ -1351,28 +1321,20 @@ impl SessionReadPolicy {
             .transpose()?
             .flatten();
         let bound_trim = bound.trim();
-        let res_is_mu = res_auth.as_ref().is_some_and(|a| a.multi_user);
         let needs_default_sm_probe = bound_trim == DEFAULT_HUMAN_PRINCIPAL
             || (is_agent_principal(bound)
                 && owned_agent_namespace_owner(bound).as_deref() == Some(DEFAULT_HUMAN_PRINCIPAL));
-        let sm_auth = if res_is_mu && !needs_default_sm_probe {
+        let sm_auth = if res_auth.is_some() && !needs_default_sm_probe {
             None
         } else {
             resolve_store_members_caller_auth(backend, bound).map_err(internal_err)?
         };
-        let is_mu = *multi_user
-            || res_is_mu
-            || sm_auth.is_some()
-            || is_multi_user_backend(backend).map_err(|e| internal_err(e.to_string()))?;
-        if !is_mu {
-            return Ok(PrincipalAccess::SingleUser);
-        }
         let default_sm_trusted = sm_auth.as_ref().is_some_and(|a| {
             a.provenance
                 .is_some_and(|p| p != CommitProvenance::UntrustedData)
         });
         let cache_sm = resolver.is_none() && sm_auth.is_some();
-        let auth = res_auth.filter(|a| a.multi_user).or(sm_auth);
+        let auth = res_auth.or(sm_auth);
         let unrostered_default_human = bound_trim.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
             && (bound_trim != DEFAULT_HUMAN_PRINCIPAL || !default_sm_trusted);
         let untrusted_human = *is_human
@@ -1417,7 +1379,6 @@ impl SessionReadPolicy {
                                 .map(|r| r.resolve(backend, &ctrl).map_err(internal_err))
                                 .transpose()?
                                 .flatten()
-                                .filter(|a| a.multi_user)
                                 .and_then(|a| a.provenance);
                             match from_res {
                                 Some(p) => Some(p),
@@ -1452,8 +1413,7 @@ impl SessionReadPolicy {
             m.set(Some(access != PrincipalAccess::Restricted));
         }
         if check_sm_authz && access != PrincipalAccess::Restricted {
-            if let Some((mut ctx, authz)) = self.auth_ctx() {
-                ctx.multi_user = true;
+            if let Some((ctx, authz)) = self.auth_ctx() {
                 let read_fn = |r| backend.read(r);
                 if !authz
                     .can_read_table(&ctx, STORE_MEMBERS_TABLE, Some(&read_fn))
@@ -1481,10 +1441,10 @@ impl SessionReadPolicy {
             return Ok(false);
         }
         let clean = table.trim();
-        let mu_sm = matches!(self, Self::Principal { multi_user: true, .. })
+        let is_sm = matches!(self, Self::Principal { .. })
             && clean.eq_ignore_ascii_case(STORE_MEMBERS_TABLE);
-        let Some((ctx, authz)) = self.auth_ctx() else { return Ok(!mu_sm) };
-        if mu_sm
+        let Some((ctx, authz)) = self.auth_ctx() else { return Ok(!is_sm) };
+        if is_sm
             && (ctx.principal.trim().eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
                 || !authz.enforces_rbac(read).map_err(internal_err)?)
         {
@@ -1525,10 +1485,7 @@ impl SessionReadPolicy {
             return Ok(true);
         }
         if let Some(ok) = sm_memo.filter(|_| !for_ensure).and_then(Cell::get) {
-            if let Some((mut ctx, authz)) =
-                auth.filter(|(c, _)| ok && (!c.multi_user || clean != STORE_MEMBERS_TABLE))
-            {
-                ctx.multi_user = true;
+            if let Some((ctx, authz)) = auth.filter(|_| ok && clean != STORE_MEMBERS_TABLE) {
                 return authz
                     .can_read_table(&ctx, STORE_MEMBERS_TABLE, Some(&rf))
                     .map_err(internal_err);
@@ -1537,7 +1494,7 @@ impl SessionReadPolicy {
         }
         use PrincipalAccess as PA;
         Ok(match (for_ensure, self.resolve_principal_access(backend, None, false, sm_memo)?) {
-            (true, PA::SingleUser | PA::Owner | PA::Admin) => true,
+            (true, PA::Owner | PA::Admin) => true,
             (false, a) => a != PA::Restricted,
             _ => false,
         })
@@ -1877,8 +1834,7 @@ impl SessionReadPolicy {
             return Ok(());
         }
         match self.resolve_principal_access(backend, resolver, true, None)? {
-            PrincipalAccess::SingleUser
-            | PrincipalAccess::Owner
+            PrincipalAccess::Owner
             | PrincipalAccess::Admin
             | PrincipalAccess::TeamAgent => Ok(()),
             _ => Err(RpcError::new(
@@ -1943,14 +1899,12 @@ impl SessionReadPolicy {
             // Raw file_action carries no channel to verify write_roles=[Guest], so fail closed.
             return deny();
         }
-        let is_mu = access != PrincipalAccess::SingleUser;
         let Ok(clean) = validate_store_relative_path(rel) else { return deny() };
         if let Some(blob_id) = clean.strip_prefix("blobs/") {
             let nid = format!("blob:{blob_id}");
             if validate_id("node id", &nid).is_ok() {
                 if let Some(node) = read_active_node(backend, &nid)? {
-                    let denied_oo = is_mu
-                        && is_owner_only_node(&node)
+                    let denied_oo = is_owner_only_node(&node)
                         && access != PrincipalAccess::Owner
                         && !self.enforces_rbac_for_backend(backend)?;
                     if denied_oo || !self.is_node_visible_for_backend(backend, &node)? {

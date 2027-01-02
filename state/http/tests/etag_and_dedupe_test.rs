@@ -37,6 +37,7 @@ async fn spawn(server: StoreHttpServer) -> StoreHttpHandle {
 #[tokio::test]
 async fn weak_etag_304_read_viewer_isolation_and_silent_table_revs() {
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let auth = Arc::new(DigestTokenAuthBackend::new("inst_etag"));
     auth.insert(
         "owner",
@@ -476,6 +477,7 @@ async fn weak_etag_304_read_viewer_isolation_and_silent_table_revs() {
 #[tokio::test]
 async fn client_op_id_dedupe_and_mismatch_and_ignored_request_hash() {
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let auth = Arc::new(DigestTokenAuthBackend::new("inst_dedupe"));
     auth.insert(
         "a1",
@@ -610,6 +612,7 @@ fn owner_auth(inst: &str) -> Arc<DigestTokenAuthBackend> {
 #[tokio::test]
 async fn scoped_table_and_node_etags_ignore_unrelated_writes_and_invalidate_on_matches() {
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let server = StoreHttpServer::builder(Arc::clone(&backend))
         .auth_backend(owner_auth("inst_scoped_1"))
         .rev_epoch("epoch-scoped-1")
@@ -1039,7 +1042,7 @@ async fn scoped_table_and_node_etags_ignore_unrelated_writes_and_invalidate_on_m
     .await;
     let noop_tq = http
         .post(format!("{}/api/v1/read", noop_handle.base_url()))
-        .bearer_auth("owner")
+        .bearer_auth("peer")
         .json(&tq_req)
         .send()
         .await
@@ -1048,7 +1051,7 @@ async fn scoped_table_and_node_etags_ignore_unrelated_writes_and_invalidate_on_m
     assert!(noop_tq.headers().get("etag").is_none());
     let noop_try = http
         .post(format!("{}/api/v1/read", noop_handle.base_url()))
-        .bearer_auth("owner")
+        .bearer_auth("peer")
         .json(&try_req)
         .send()
         .await
@@ -1061,6 +1064,7 @@ async fn scoped_table_and_node_etags_ignore_unrelated_writes_and_invalidate_on_m
 #[tokio::test]
 async fn incoming_tree_and_tagged_page_summary_invalidate_on_descendant_edge_and_exclusion_changes() {
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let server = StoreHttpServer::builder(Arc::clone(&backend))
         .auth_backend(owner_auth("inst_tree"))
         .rev_epoch("epoch-tree")
@@ -1509,6 +1513,7 @@ impl ReadAuthorizer for AclMarkerAuthorizer {
 async fn durable_rev_epoch_checkpoint_survives_restart_replays_offline_and_rotates_fail_closed() {
     let state_dir = TempDir::new().unwrap();
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let acl = Arc::new(AclMarkerAuthorizer::new());
     let http = client();
 
@@ -1571,7 +1576,7 @@ async fn durable_rev_epoch_checkpoint_survives_restart_replays_offline_and_rotat
             &[CommitOp::PutNode {
                 id: Some("n:offline_other".into()),
                 tags: vec!["other".into()],
-                owner: OMITTED_ACTOR.into(),
+                owner: "human:alice".into(),
                 body: json!({ "v": 1 }),
             }],
         )
@@ -1606,7 +1611,7 @@ async fn durable_rev_epoch_checkpoint_survives_restart_replays_offline_and_rotat
             &[CommitOp::PutNode {
                 id: Some("acl:policy-1".into()),
                 tags: vec!["acl".into()],
-                owner: OMITTED_ACTOR.into(),
+                owner: "human:alice".into(),
                 body: json!({ "v": 1 }),
             }],
         )
@@ -1671,7 +1676,7 @@ async fn durable_rev_epoch_checkpoint_survives_restart_replays_offline_and_rotat
             &[CommitOp::PutNode {
                 id: Some("n:guarded".into()),
                 tags: vec!["guarded".into()],
-                owner: OMITTED_ACTOR.into(),
+                owner: "human:alice".into(),
                 body: json!({ "ok": true }),
             }],
         )
@@ -1713,6 +1718,7 @@ async fn durable_rev_epoch_checkpoint_survives_restart_replays_offline_and_rotat
 #[tokio::test]
 async fn gzip_negotiation_on_read_and_query_respects_q0_threshold_and_304() {
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let server = StoreHttpServer::builder(Arc::clone(&backend))
         .auth_backend(owner_auth("inst_gz_read"))
         .rev_epoch("gz-read-1")
@@ -2055,6 +2061,7 @@ async fn post_read_with_inm(
 #[tokio::test]
 async fn forged_etag_304_enforces_target_auth_try_read_validation_and_snapshot_order() {
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let items_spec = make_kv_table("items");
     let other_spec = make_kv_table("other");
     let secret_spec = make_kv_table("secret_tbl");
@@ -2190,7 +2197,7 @@ async fn forged_etag_304_enforces_target_auth_try_read_validation_and_snapshot_o
     let forge = ForgeEtagCtx {
         rev_epoch: "epoch-forge-1".into(),
         meta: meta.clone(),
-        viewer: ForgeEtagCtx::viewer_tag("agent:w1", "peer", "", ""),
+        viewer: ForgeEtagCtx::viewer_tag("agent:w1", "peer", "mu:team-agent:Peer", ""),
         acl_epoch: prime_parsed.viewer_rev,
     };
 
@@ -3297,6 +3304,7 @@ async fn declarative_policy_node_tag_entries_blocks_node_rev_etag_oracle() {
     // with per-node filtering still hiding owner_only entries from an agent).
     for seed_disabled in [false, true] {
         let su_mem = Arc::new(MemoryBackend::new());
+        impromptu_store::seed_store_owner(su_mem.as_ref(), "human:owner").unwrap();
         let su_store = Store::from_backend(Arc::clone(&su_mem) as Arc<dyn StoreBackend>);
         register_declarative_policy_pipeline(&su_store).expect("register su pipeline");
         let mut ops = vec![

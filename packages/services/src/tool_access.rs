@@ -32,8 +32,8 @@ use impromptu_core::tool::{
     tool_decl_from_func, unquote_word, ContextToolExt, DoorClass, FuncToolExt, TurnStoreTrust,
 };
 use impromptu_core::state::{
-    check_turn_store_access, is_effective_multi_user_backend, is_human_principal,
-    is_multi_user_backend, is_store_principal, next_numbered_id, turn_store_scope_from_trusted,
+    check_turn_store_access, is_human_principal,
+    is_store_principal, next_numbered_id, turn_store_scope_from_trusted,
     validate_id, validate_non_empty, Caller, CommitError, CommitOp, Filter, Node, NodeQuery,
     NodeTagEntry, OrderBy, Precondition, SqlVal, StoreAccessKind, StoreBackend, StoreBackendExt,
     StoreRead, StoreReadResult, TableQuery, VersionedRow, DEFAULT_STORE_ALIAS, MAX_SNAPSHOT_READS,
@@ -394,7 +394,6 @@ pub fn sync_tools_into_store(
         ));
     }
     if !caller.is_store()
-        && is_effective_multi_user_backend(store)?
         && !crate::rbac::members::is_store_owner_caller(store, &caller.principal)?
     {
         return Err(format!(
@@ -992,10 +991,7 @@ impl ToolAccessRuntime {
                 Ok((rt, refreshed)) => rt.live_trusted_context(refreshed),
                 Err(_) => {
                     let act = self.effective_principal();
-                    let empty = crate::rbac::TenancyMode::MultiUser {
-                        owners: BTreeSet::new(),
-                        members: BTreeMap::new(),
-                    };
+                    let empty = crate::rbac::StoreRoster::default();
                     Some(TrustedContext::for_turn(act, act, None, true, empty))
                 }
             };
@@ -1052,13 +1048,7 @@ impl ToolAccessRuntime {
             return false;
         }
         match self.store.as_ref() {
-            Some(s) => match is_multi_user_backend(s.as_ref()) {
-                Ok(false) => true,
-                Ok(true) => {
-                    crate::rbac::members::is_store_owner_caller(s.as_ref(), p).unwrap_or(false)
-                }
-                Err(_) => false,
-            },
+            Some(s) => crate::rbac::members::is_store_owner_caller(s.as_ref(), p).unwrap_or(false),
             None => true,
         }
     }

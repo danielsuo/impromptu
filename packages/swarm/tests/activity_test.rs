@@ -48,6 +48,7 @@ fn clocked_store(with_hooks: bool, window_ms: i64, deliver_leading_edge: bool) -
     let c = Arc::clone(&clk);
     let backend = Arc::new(MemoryBackend::new().with_clock(Arc::new(move || c.load(Ordering::SeqCst))));
     let st = Store::from_backend(backend);
+    st.seed_owner("human:admin").unwrap();
     configure_swarm_store(&st);
     if with_hooks {
         st.install_hook_plugin(&WakeRouter::default()).unwrap();
@@ -67,7 +68,7 @@ fn register_agent(st: &Store, id: &str, roles: &[&str], extra_tags: &[&str]) {
     handles.extend(extra_tags.iter().map(|t| (*t).to_string()));
     actor_upsert(
         st,
-        &human("admin"),
+        &Caller::store(),
         ActorUpsertReq { id: Some(id.into()), handles, ..Default::default() },
     )
     .unwrap();
@@ -1621,6 +1622,7 @@ async fn rpc_safe_pruning_attention_cap_cron_sweep_and_cas_concurrency() {
         conflict_target: wake_nid.clone(),
     });
     let st = Store::from_backend(backend);
+    impromptu_store::seed_store_owner(inner.as_ref(), "human:admin").unwrap();
     configure_swarm_store(&st);
     st.install_hook_plugin(&WakeRouter::default()).unwrap();
     st.install_hook_plugin(&AttentionCap { enabled: true, window_ms: 0, deliver_leading_edge: true })
@@ -2153,7 +2155,9 @@ fn m1_3d2_store_matches_turn_origin_and_isolated_activity_updates() {
     assert!(!store_matches_turn_origin("team-a", false, None));
 
     let personal = Store::from_backend(Arc::new(MemoryBackend::new()));
+    personal.seed_owner("human:alice").unwrap();
     let team_a = Store::from_backend(Arc::new(MemoryBackend::new()));
+    team_a.seed_owner("human:alice").unwrap();
     configure_swarm_store(&personal);
     configure_swarm_store(&team_a);
     actor_upsert(
@@ -2242,6 +2246,7 @@ async fn retired_and_deleted_agent_after_hooks_prune_all_three_keys_and_indexes_
     let pw = ProtectedWrites::default().with_rules(swarm_protected_writes_rules());
     let hooks = StoreHooks::with_default_policy("prune-test", Arc::clone(&backend), pw).unwrap();
     let st = Store::from_backend_unhooked(backend).with_hooks(hooks);
+    st.seed_owner("human:admin").unwrap();
     configure_swarm_store(&st);
     st.install_hook_plugin(&WakeRouter::default()).unwrap();
     st.install_hook_plugin(&AttentionCap {

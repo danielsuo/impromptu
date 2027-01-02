@@ -1177,9 +1177,18 @@ mod profile_gate_support {
             req: StoreRead,
         ) -> Result<Option<StoreReadResult>, String> {
             if spec.name == "store_members" {
+                // ADR 0001 Phase 1b: `store_members` is the sole profile probe (no `store:meta` read).
                 self.member_reads.fetch_add(1, Ordering::SeqCst);
+                self.meta_reads.fetch_add(1, Ordering::SeqCst);
+                self.meta_entered.notify_waiters();
+                self.meta_notify.notify_waiters();
                 self.member_notify.notify_waiters();
-                if self.fail_members.load(Ordering::SeqCst) {
+                let (lock, cv) = &self.block_meta;
+                let guard = lock.lock().unwrap();
+                let _ = cv
+                    .wait_timeout_while(guard, Duration::from_secs(10), |b| *b)
+                    .unwrap();
+                if self.fail_meta.load(Ordering::SeqCst) || self.fail_members.load(Ordering::SeqCst) {
                     return Err(self.fail_msg.lock().unwrap().clone());
                 }
             }
@@ -1214,6 +1223,10 @@ mod profile_gate_support {
     }
 
     pub fn put_store_meta(store: &Store, body: Value) {
+        if body.get("multi_user").and_then(Value::as_bool) == Some(true) {
+            seed_store_member(store, "human:alice", "owner", "active");
+            seed_store_member(store, "human:bob", "member", "active");
+        }
         let op = CommitOp::PutNode {
             id: Some(STORE_META_NODE_ID.into()),
             tags: vec!["kind:policy".into()],
@@ -1514,6 +1527,7 @@ async fn shared_primary_blocks_cmd_execution_from_preexisting_node_put_and_node_
     let case_members = async {
         let (spy, store) = spy_store(None, false);
         seed_store_member(&store, "human:alice", "owner", "active");
+        seed_store_member(&store, "human:bob", "member", "active");
         let marker = base.join("members_cmd");
         put_raw_trigger(
             &store,
@@ -1610,6 +1624,7 @@ async fn live_personal_to_shared_transition_blocks_next_cmd_fire() {
             // Flip Personal -> Shared without touching any cron_trigger node.
             if flip_via_members {
                 seed_store_member(&store, "human:alice", "owner", "active");
+                seed_store_member(&store, "human:bob", "member", "active");
             } else {
                 put_store_meta(&store, json!({ "multi_user": true }));
             }
@@ -1912,6 +1927,7 @@ async fn seed_and_sync_skips_cmd_on_shared_and_attach_store_clears_stale_metadat
 
     let (_s2, st_mem) = spy_store(None, false);
     seed_store_member(&st_mem, "human:alice", "owner", "active");
+    seed_store_member(&st_mem, "human:bob", "member", "active");
     let rt_mem_default = CronRuntime::with_store(seeded(), 5, st_mem.as_hooked_backend()).unwrap();
     assert!(names_of(&rt_mem_default).is_empty(), "default shared must write 0 seeds");
     let rt_mem = rt_mem_default.with_client_only(false);
@@ -2464,6 +2480,7 @@ async fn m4_1b_client_only_default_suppression_live_flip_crud_and_signal_parity(
                 1 => {
                     let pair = spy_store(None, false);
                     seed_store_member(&pair.1, "human:alice", "owner", "active");
+                    seed_store_member(&pair.1, "human:bob", "member", "active");
                     pair
                 }
                 2 => spy_store(Some("https://team.example.com:7710"), true),

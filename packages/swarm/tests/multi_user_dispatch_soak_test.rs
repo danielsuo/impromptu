@@ -17,7 +17,7 @@ use impromptu_services::rbac::{
     ensure_store_members_table, upsert_store_member, StoreMember, StoreMemberRole,
     StoreMemberStatus,
 };
-use impromptu_services::{PrincipalRole, Rbac, RbacConfig, TenancyMode, TrustedContext};
+use impromptu_services::{PrincipalRole, Rbac, RbacConfig, StoreRoster, TrustedContext};
 use impromptu_store::policy::EDGE_KIND_OWNED_BY;
 use impromptu_store::{
     in_memory_store, register_lease_commit_pipeline, Caller, CommitOp, Handle, LeaseGraphNode,
@@ -219,17 +219,19 @@ async fn th_swarm_security_invariants_promotion_review_gate_fencing_and_attentio
     //              and store_save_to_personal (team -> personal provenance tag)
     // =========================================================================
     let personal = in_memory_store();
-    let team = in_memory_store().with_multi_user(true).unwrap();
+    personal.seed_owner("human:alice").unwrap();
+    let team = in_memory_store();
+    team.seed_owner("human:alice").unwrap();
     let p_uid = personal.sync_meta().unwrap().store_uid;
     let t_uid = team.sync_meta().unwrap().store_uid;
 
-    let tenancy = TenancyMode::multi_user(
+    let tenancy = StoreRoster::new(
         ["human:alice"],
         BTreeMap::from([("human:bob".into(), PrincipalRole::Member)]),
     );
     let rbac = Rbac::new(RbacConfig {
         enabled: true,
-        tenancy: Some(tenancy),
+        roster: Some(tenancy),
         ..RbacConfig::default()
     });
     team.install_hook_plugin(&rbac).unwrap();
@@ -243,7 +245,7 @@ async fn th_swarm_security_invariants_promotion_review_gate_fencing_and_attentio
         "human:alice",
         None,
         false,
-        rbac.config.tenancy.clone().unwrap(),
+        rbac.config.roster.clone().unwrap(),
     );
     let t_now = team.now_ms();
     upsert_store_member(
@@ -391,6 +393,7 @@ async fn th_swarm_security_invariants_promotion_review_gate_fencing_and_attentio
         client_op_id: Some("save-soak-1".into()),
         ..Default::default()
     };
+    personal.seed_owner("human:bob").unwrap();
     let sprev = preview_store_promote(&save_pctx, &save_req).unwrap();
     save_req.preview_digest = Some(sprev.preview_digest);
     let sres = execute_store_promote(&save_pctx, &save_req).unwrap();
@@ -412,7 +415,7 @@ async fn th_swarm_security_invariants_promotion_review_gate_fencing_and_attentio
     // =========================================================================
     // TH-6: ReviewGate O(1) owned_by controller self-approval & 2/2 collusion veto
     // =========================================================================
-    let rg_store = in_memory_store().with_multi_user(true).unwrap();
+    let rg_store = in_memory_store();
     rg_store.install_hook_plugin(&ReviewGate::default()).unwrap();
     register_swarm_schemas_on_store(&rg_store).unwrap();
     let rg_alice = Caller::human("alice").unwrap();
@@ -565,7 +568,7 @@ async fn th_swarm_security_invariants_promotion_review_gate_fencing_and_attentio
     // =========================================================================
     // TH-8: WakeRouter multi-user isolation + AttentionCap burst coalescing + human wake priority
     // =========================================================================
-    let att_store = in_memory_store().with_multi_user(true).unwrap();
+    let att_store = in_memory_store();
     att_store.install_hook_plugin(&WakeRouter::default()).unwrap();
     att_store
         .install_hook_plugin(&AttentionCap {

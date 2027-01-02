@@ -14,11 +14,10 @@ use crate::edges::{
     TAG_TASK,
 };
 use impromptu_core::state::{
-    is_store_principal, normalize_tags, validate_multi_user_principal, Caller, CommitError,
+    is_store_principal, normalize_tags, validate_caller_principal, Caller, CommitError,
     CommitOp, Handle, Node, Precondition, StoreRead, StoreReadResult, MAX_SNAPSHOT_READS,
 };
-use impromptu_core::state::is_effective_multi_user_backend;
-use impromptu_core::state::{human_caller, list_tag_summaries_backend, StoreBackend, StoreBackendExt};
+use impromptu_core::state::{inspect_sovereign_roster, list_tag_summaries_backend, StoreBackend, StoreBackendExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -181,32 +180,28 @@ pub fn consolidate_main_channel(
             return consolidate_main_channel_as(store, ec);
         }
     }
-    let caller = if is_effective_multi_user_backend(store).map_err(CommitError::Backend)? {
-        let Some(ref ec) = explicit else {
-            return Err(CommitError::PermissionDenied(
-                "permission denied: consolidate_main_channel requires an explicit canonical caller \
-                 on multi-user store"
-                    .into(),
-            ));
-        };
-        let canon = validate_multi_user_principal("caller", &ec.principal)?;
-        Caller::raw(canon)
+    let caller = if let Some(ref ec) = explicit {
+        Caller::raw(validate_caller_principal("caller", &ec.principal)?)
+    } else if let Some(sole) = inspect_sovereign_roster(store)
+        .map_err(CommitError::Backend)?
+        .sole_active_owner()
+    {
+        Caller::raw(sole.to_string())
     } else {
-        human_caller()
+        return Err(CommitError::PermissionDenied(
+            "permission denied: consolidate_main_channel requires an explicit canonical caller"
+                .into(),
+        ));
     };
     consolidate_main_channel_with_caller(store, &caller)
 }
 
-/// Caller-explicit variant of [`consolidate_main_channel`] for multi-user/shared Stores.
+/// Caller-explicit variant of [`consolidate_main_channel`].
 pub fn consolidate_main_channel_as(
     store: &dyn StoreBackend,
     caller: &Caller,
 ) -> Result<ConsolidateMainChannelReport, CommitError> {
-    let effective = if is_effective_multi_user_backend(store).map_err(CommitError::Backend)? {
-        Caller::raw(validate_multi_user_principal("caller", &caller.principal)?)
-    } else {
-        caller.clone()
-    };
+    let effective = Caller::raw(validate_caller_principal("caller", &caller.principal)?);
     consolidate_main_channel_with_caller(store, &effective)
 }
 

@@ -19,7 +19,7 @@ use crate::types::{
     DiffSubmitReviewReq, DraftCommentInput, PublishState, SubmitGrouping, MAX_INLINE_BLOB_BYTES,
 };
 use impromptu_core::state::{
-    is_human_principal, is_multi_user_backend, resolve_command_backend,
+    is_human_principal, resolve_command_backend,
     resolve_store_members_caller_auth, sha256_hex_json, store_members_is_populated,
     verify_one_way_approval_backend, AgentCommandError, AgentCommandNode, AgentCommandResult,
     Caller, CommandContext, CommandHandler, CommandHandlerRegistry, CommitPrivilege,
@@ -232,33 +232,25 @@ fn verify_active_human_owner(
     }
     let has_members = store_members_is_populated(store)
         .map_err(|e| err_approval(format!("tenancy lookup failed: {e}")))?;
-    let multi_user = has_members
-        || is_multi_user_backend(store)
-            .map_err(|e| err_approval(format!("tenancy lookup failed: {e}")))?;
-    if multi_user {
-        if p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
-            return Err(err_approval(
-                "multi-user Store forbids implicit human:owner principal",
-            ));
-        }
-        if let Some(auth) = resolve_store_members_caller_auth(store, p)
-            .map_err(|e| err_approval(format!("owner authorization failed: {e}")))?
-        {
-            let ok = auth.multi_user
-                && auth.privilege == CommitPrivilege::Owner
-                && auth.provenance == Some(CommitProvenance::Directive);
-            if !ok {
-                return Err(err_approval(format!(
-                    "human principal '{p}' is not an active Store Owner"
-                )));
-            }
-            return Ok(());
-        }
-        if has_members || !actor_node.is_some_and(|n| n.has_tag("role:owner")) {
+    if let Some(auth) = resolve_store_members_caller_auth(store, p)
+        .map_err(|e| err_approval(format!("owner authorization failed: {e}")))?
+    {
+        let ok = auth.privilege == CommitPrivilege::Owner
+            && auth.provenance == Some(CommitProvenance::Directive);
+        if !ok {
             return Err(err_approval(format!(
                 "human principal '{p}' is not an active Store Owner"
             )));
         }
+        return Ok(());
+    }
+    if has_members
+        || p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+        || !actor_node.is_some_and(|n| n.has_tag("role:owner"))
+    {
+        return Err(err_approval(format!(
+            "human principal '{p}' is not an active Store Owner"
+        )));
     }
     Ok(())
 }

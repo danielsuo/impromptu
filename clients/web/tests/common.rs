@@ -43,8 +43,6 @@ impl FrameStateStore for TestFrameStore<'_> {
             return None;
         }
         let backend = self.0.backend();
-        let multi_user = self.0.is_multi_user().ok()?
-            || impromptu_store::backend::store_members_is_populated(backend.as_ref()).ok()?;
         let decl_authz = self.0.declarative_policy_read_authorizer().unwrap_or_else(|| {
             Arc::new(impromptu_store::DeclarativePolicyEngine::new()).read_authorizer()
         });
@@ -57,7 +55,6 @@ impl FrameStateStore for TestFrameStore<'_> {
             bound: principal.to_string(),
             is_human: impromptu_store::is_human_principal(principal),
             restricted_tables: BTreeSet::new(),
-            multi_user,
             authorizer: Some(impromptu_store::ReadAuthorizerHandle::new(
                 impromptu_store::pipeline::compose_read_authorizers(ext_authz, decl_authz),
             )),

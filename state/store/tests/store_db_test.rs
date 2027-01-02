@@ -1322,6 +1322,7 @@ fn wal_reader_pool_empty_db_read_your_writes_schema_ddl_and_mode_ro() {
     let backend = Arc::new(SqliteBackend::open(&db).unwrap());
     assert!((4..=8).contains(&backend.read_pool_capacity()));
     let st = Store::from_backend(Arc::clone(&backend) as Arc<dyn StoreBackend>);
+    st.seed_owner("human:owner").unwrap();
     let owner = Caller::new("human:owner");
 
     let spec_v1 = TableSpec::from(&TableSchema {

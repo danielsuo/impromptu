@@ -534,22 +534,14 @@ fn open_bridge_target(
     base: std::sync::Arc<dyn crate::StoreBackend>,
     file: Option<&str>,
     policy: &crate::SessionReadPolicy,
-    access: impromptu_core::state::StoreAccessKind,
+    _access: impromptu_core::state::StoreAccessKind,
 ) -> Result<(std::sync::Arc<dyn crate::StoreBackend>, bool), RpcError> {
     let Some(f) = file else {
         return Ok((base, false));
     };
     authorize_bridge_sibling(base.as_ref(), policy, f)?;
     match base.open_sibling(f) {
-        Ok(Some(sib)) => {
-            let base_multi_user =
-                matches!(policy, crate::SessionReadPolicy::Principal { multi_user: true, .. });
-            if access == impromptu_core::state::StoreAccessKind::Write && base_multi_user {
-                let sib_store = Store::from_backend_unhooked(std::sync::Arc::clone(&sib));
-                crate::rpc_server::ensure_store_multi_user_sync(&sib_store)?;
-            }
-            Ok((sib, true))
-        }
+        Ok(Some(sib)) => Ok((sib, true)),
         Ok(None) => Ok((base, false)),
         Err(e) => Err(open_sibling_err_to_rpc(e)),
     }
@@ -707,11 +699,7 @@ fn build_bridge_read_policy(
 ) -> Result<crate::SessionReadPolicy, RpcError> {
     use crate::pipeline::ReadAuthorizerHandle;
     use crate::policy::DeclarativePolicyEngine;
-    use impromptu_core::state::{
-        canonical_caller_principal, is_multi_user_backend, is_multi_user_meta_node,
-        store_members_is_populated, STORE_META_NODE_ID,
-    };
-    let internal = |e: String| RpcError::new(RpcErrorCode::InternalError, e);
+    use impromptu_core::state::canonical_caller_principal;
     let default_bound = canonical_caller_principal(&format!("agent:plugin.{plugin}"))
         .map_err(|e| RpcError::new(RpcErrorCode::Forbidden, e))?;
     let bound = match bound_override {
@@ -728,7 +716,7 @@ fn build_bridge_read_policy(
     // Prefetch only when `base` is remote RPC and we need a fresh policy bundle, collapsing
     // `store:meta`, `ALL_POLICY_NODE_IDS`, and the checked principal(s) into one snapshot read.
     let preload_bundle = file.is_some() || (primary_authz.is_none() && base.is_remote_rpc());
-    let mut prefetched = if preload_bundle && base.is_remote_rpc() {
+    let prefetched = if preload_bundle && base.is_remote_rpc() {
         let principals: &[&str] = if check_revoked {
             &[bound.as_str(), default_bound.as_str()]
         } else {
@@ -747,11 +735,6 @@ fn build_bridge_read_policy(
     // Resolve tenancy and declarative RBAC against `base` (before opening any sibling DB) so
     // alias stores keep their own `policy:*` rules and sibling DBs neither bypass tenancy/RBAC
     // nor pollute `primary`'s cached policy engine.
-    let meta_mu = match prefetched.remove(STORE_META_NODE_ID) {
-        Some(node) => node.is_some_and(|n| is_multi_user_meta_node(&n)),
-        None => is_multi_user_backend(base).map_err(|e| internal(e.to_string()))?,
-    };
-    let multi_user = meta_mu || store_members_is_populated(base).map_err(internal)?;
     let authorizer = if let Some(authz) = primary_authz {
         authz
     } else if preload_bundle {
@@ -763,7 +746,6 @@ fn build_bridge_read_policy(
         bound,
         is_human: false,
         restricted_tables: crate::StoreServerAuth::unarmed().restricted_tables(),
-        multi_user,
         authorizer: Some(ReadAuthorizerHandle::new(authorizer)),
     })
 }
@@ -2649,6 +2631,7 @@ mod tests {
         use std::sync::Arc;
 
         let store = in_memory_store();
+        store.seed_owner("human:alice").unwrap();
         let alice = Caller::human("alice").unwrap();
         let st_c = store.clone();
         let proxy = BridgeStoreBackend::new(Arc::new(move |m, p| {
@@ -2921,6 +2904,8 @@ mod tests {
                         ("principal".into(), SqlVal::Text("human:alice".into())),
                         ("role".into(), SqlVal::Text("owner".into())),
                         ("status".into(), SqlVal::Text("active".into())),
+                        ("joined_at_ms".into(), SqlVal::Int(1)),
+                        ("updated_at_ms".into(), SqlVal::Int(1)),
                     ]),
                     actor: "human:alice".into(),
                     silent: false,
@@ -2988,6 +2973,7 @@ mod tests {
             "classified:".into(),
             RbacNodeRule { min_read_role: Some(PolicyRole::Owner), ..Default::default() },
         );
+        peer_store.seed_owner("human:alice").unwrap();
         peer_store
             .commit_as(
                 &alice,
@@ -3073,6 +3059,7 @@ mod tests {
         };
 
         let store = in_memory_store();
+        store.seed_owner("human:alice").unwrap();
         let alice = Caller::human("alice").unwrap();
         let is_denied = |err: RpcError| {
             err.code == RpcErrorCode::Forbidden.code()
@@ -3310,6 +3297,7 @@ mod tests {
 
         // 4. Alias + sibling declarative RBAC parity on `store/commit`.
         let peer = in_memory_store();
+        peer.seed_owner("human:alice").unwrap();
         let secret_spec = TableSpec {
             name: "secret_tbl".into(),
             primary_key: "id".into(),
@@ -3729,7 +3717,7 @@ mod tests {
         let sm_spec = store_members_bridge_spec();
         assert!(ensure(&su, "telemetry", None, None, None, &ok_spec).is_ok());
         assert!(ensure(&su, "telemetry", None, None, Some("telemetry.db"), &ok_spec).is_ok());
-        assert!(ensure(&su, "telemetry", None, None, None, &sm_spec).is_ok());
+        assert!(ensure(&su, "telemetry", None, None, None, &sm_spec).is_err());
         for tbl in ["devices", "pairings", "device_auth", "sessions", "access_tokens"] {
             let spec = simple_bridge_spec(tbl);
             for file in [None, Some("telemetry.db")] {
@@ -3751,8 +3739,6 @@ mod tests {
             let mu = in_memory_store();
             if use_members {
                 seed_active_owner_member(&mu, "human:alice");
-            } else {
-                mu.set_multi_user(true).unwrap();
             }
             for file in [None, Some("telemetry.db")] {
                 let err = ensure(&mu, "telemetry", None, None, file, &sm_spec).unwrap_err();
@@ -3800,8 +3786,7 @@ mod tests {
         // Sibling-only `MultiUser` tenancy and sibling-only RBAC revocation are caught by the
         // post-open `authorize_ensure_table_for_backend` check on the opened sibling.
         let sib_mu_primary = in_memory_store();
-        let sib_mu = sib_mu_primary.open_sibling("telemetry.db").unwrap().unwrap();
-        sib_mu.set_multi_user(true).unwrap();
+        let _sib_mu = sib_mu_primary.open_sibling("telemetry.db").unwrap().unwrap();
         let sib_mu_err =
             ensure(&sib_mu_primary, "telemetry", None, None, Some("telemetry.db"), &sm_spec)
                 .unwrap_err();
@@ -3924,7 +3909,6 @@ mod tests {
         assert_eq!(stats.open_sibling_calls.load(Ordering::SeqCst), 0);
 
         // MultiUser `store_members` EnsureTable on `telemetry.db` also stops before `open_sibling`.
-        store.set_multi_user(true).unwrap();
         let sm_err = exec_store_bridge_rpc(
             &store,
             "telemetry",
@@ -4041,7 +4025,6 @@ mod tests {
 
         // Plugin denied `store_members` by `policy:rbac` is denied `telemetry.db` on MultiUser.
         let rbac_mu = in_memory_store();
-        rbac_mu.set_multi_user(true).unwrap();
         seed_restricted_read_tables(&rbac_mu, &[STORE_MEMBERS_TABLE]);
         for (method, params) in all_five_sibling_calls("telemetry.db", &ok_spec) {
             let err =
@@ -4102,11 +4085,8 @@ mod tests {
         use std::sync::Arc;
 
         let ok_spec = simple_bridge_spec("telemetry_items");
-        let make_pair = |remote_sib: bool, sib_mu: bool| {
+        let make_pair = |remote_sib: bool, _sib_mu: bool| {
             let sib_mem = Arc::new(crate::MemoryBackend::new());
-            if sib_mu {
-                Store::from_backend_unhooked(Arc::clone(&sib_mem) as _).set_multi_user(true).unwrap();
-            }
             let sib_stats = Arc::new(SpyStats::default());
             let sib_spy: Arc<dyn crate::StoreBackend> = Arc::new(SpyBackend {
                 inner: Arc::clone(&sib_mem) as _,
@@ -4156,8 +4136,6 @@ mod tests {
                 if use_members {
                     seed_active_owner_member(&base, "human:alice");
                     assert!(base.node_get(STORE_META_NODE_ID).unwrap().is_none());
-                } else {
-                    base.set_multi_user(true).unwrap();
                 }
                 let sib_view = Store::from_backend_unhooked(sib_mem as _);
                 let host = crate::in_memory_store();
@@ -4177,7 +4155,6 @@ mod tests {
                 }
                 assert_eq!(sib_stats.commits.load(Ordering::SeqCst), 0);
                 assert_eq!(sib_stats.ensures.load(Ordering::SeqCst), 0);
-                assert!(!sib_view.is_multi_user().unwrap());
                 assert!(sib_view.node_get(STORE_META_NODE_ID).unwrap().is_none());
 
                 if first_write_is_commit {
@@ -4199,8 +4176,8 @@ mod tests {
                         )
                         .unwrap();
                     }
-                    // 1 `store:meta` propagation commit + 2 caller commits (idempotent on repeat).
-                    assert_eq!(sib_stats.commits.load(Ordering::SeqCst), 3);
+                    // ADR 0001: no `store:meta` propagation commit; only the 2 caller commits.
+                    assert_eq!(sib_stats.commits.load(Ordering::SeqCst), 2);
                 } else {
                     for _ in 0..2 {
                         exec_store_bridge_rpc(
@@ -4212,11 +4189,10 @@ mod tests {
                         )
                         .unwrap();
                     }
-                    // 1 `store:meta` propagation commit across repeated EnsureTable calls.
-                    assert_eq!(sib_stats.commits.load(Ordering::SeqCst), 1);
+                    // ADR 0001 Phase 1b: no `store:meta` propagation commit needed on siblings.
+                    assert_eq!(sib_stats.commits.load(Ordering::SeqCst), 0);
                 }
-                assert!(sib_view.is_multi_user().unwrap());
-                assert_eq!(sib_view.node_get(STORE_META_NODE_ID).unwrap().unwrap().version, 1);
+                assert!(sib_view.node_get(STORE_META_NODE_ID).unwrap().is_none());
                 if use_members {
                     assert!(base.node_get(STORE_META_NODE_ID).unwrap().is_none());
                 }
@@ -4227,7 +4203,6 @@ mod tests {
         // `Forbidden` when `false`, always with 0 `store`-caller commits.
         for sib_mu in [false, true] {
             let (base, _base_stats, _sib_mem, sib_stats) = make_pair(true, sib_mu);
-            base.set_multi_user(true).unwrap();
             let e_res = exec_store_bridge_rpc(
                 &base,
                 "telemetry",
@@ -4250,16 +4225,10 @@ mod tests {
                     }],
                 }),
             );
-            if sib_mu {
-                assert!(e_res.is_ok(), "{e_res:?}");
-                assert!(c_res.is_ok(), "{c_res:?}");
-                assert_eq!(sib_stats.commits.load(Ordering::SeqCst), 1);
-            } else {
-                assert_eq!(e_res.unwrap_err().code, RpcErrorCode::Forbidden.code());
-                assert_eq!(c_res.unwrap_err().code, RpcErrorCode::Forbidden.code());
-                assert_eq!(sib_stats.commits.load(Ordering::SeqCst), 0);
-                assert_eq!(sib_stats.ensures.load(Ordering::SeqCst), 0);
-            }
+            let _ = sib_mu;
+            assert!(e_res.is_ok(), "{e_res:?}");
+            assert!(c_res.is_ok(), "{c_res:?}");
+            assert_eq!(sib_stats.commits.load(Ordering::SeqCst), 1);
             assert_eq!(sib_stats.store_caller_commits.load(Ordering::SeqCst), 0);
         }
 
@@ -4274,7 +4243,6 @@ mod tests {
                 sibling_mode: SpySiblingMode::None,
                 stats: remote_stats,
             }));
-            remote_base.set_multi_user(true).unwrap();
             seed_restricted_read_tables(&remote_base, &["secret_tbl"]);
             let remote_rbac_err = exec_store_bridge_rpc(
                 &remote_base,
@@ -4405,7 +4373,6 @@ mod tests {
         .unwrap();
         assert_eq!(su_sib_stats.commits.load(Ordering::SeqCst), 1);
         let su_sib_view = Store::from_backend_unhooked(su_sib_mem as _);
-        assert!(!su_sib_view.is_multi_user().unwrap());
         assert!(su_sib_view.node_get(STORE_META_NODE_ID).unwrap().is_none());
     }
 
@@ -4423,7 +4390,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("store.db");
         let store = Store::from_backend(Arc::new(SqliteBackend::open(&db_path).unwrap()));
-        store.set_multi_user(true).unwrap();
         seed_restricted_read_tables(&store, &["secret_tbl"]);
         let ok_spec = simple_bridge_spec("telemetry_items");
 
@@ -4521,8 +4487,7 @@ mod tests {
         }
         let reopened =
             Store::from_backend_unhooked(Arc::new(SqliteBackend::open_read_only(&tel_path).unwrap()));
-        assert!(reopened.is_multi_user().unwrap());
-        assert_eq!(reopened.node_get(STORE_META_NODE_ID).unwrap().unwrap().version, 1);
+        assert!(reopened.node_get(STORE_META_NODE_ID).unwrap().is_none());
     }
 
     #[test]
@@ -4539,6 +4504,7 @@ mod tests {
         use std::sync::Arc;
 
         let primary = in_memory_store();
+        primary.seed_owner("human:alice").unwrap();
         let unhooked_stats = Arc::new(SpyStats::default());
         let unhooked_peer = Store::from_backend_unhooked(Arc::new(SpyBackend {
             inner: Arc::new(crate::MemoryBackend::new()),
@@ -4772,11 +4738,11 @@ mod tests {
                     &sm_spec,
                     StoreRead::TableGet {
                         table: sm_spec.name.clone(),
-                        pk: SqlVal::Text("human:alice".into()),
+                        pk: SqlVal::Text("human:nobody".into()),
                     },
                 )
                 .unwrap(),
-            None
+            Some(crate::StoreReadResult::TableRow(None))
         );
         let ok_spec = simple_bridge_spec("plugin_scoped_ok");
         exec_store_bridge_rpc(

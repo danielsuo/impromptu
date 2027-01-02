@@ -53,9 +53,17 @@ fn setup_store(st: Store) -> Store {
 fn register_agent(st: &Store, id: &str, roles: &[&str]) {
     let mut handles = vec![format!("agent:{id}")];
     handles.extend(roles.iter().map(|r| format!("role:{r}")));
+    let caller = if st.backend().is_remote_rpc() {
+        if let Some(p) = st.path() {
+            impromptu_store::seed_store_owner_path(p, "human:owner").unwrap();
+        }
+        Caller::new("human:owner")
+    } else {
+        Caller::store()
+    };
     actor_upsert(
         st,
-        &human("admin"),
+        &caller,
         ActorUpsertReq { id: Some(id.into()), handles, ..Default::default() },
     )
     .unwrap();
@@ -945,6 +953,7 @@ fn commit_time_validator_rejects_malformed_waiting_tags_across_callers_and_ops()
     };
 
     let st = setup_full_swarm_store(Vec::new());
+    st.seed_owner("human:owner").unwrap();
     st.node_put(
         &agent("worker1"),
         NodePutReq {
@@ -1146,7 +1155,7 @@ fn commit_time_validator_rejects_malformed_waiting_tags_across_callers_and_ops()
         &[Precondition::NodeVersion { id: "legacy-src".into(), expected: 1 }],
         &[CommitOp::PatchNode {
             id: "legacy-src".into(),
-            patch: json!({ "status": "done", "required_approvals": 0 }),
+            patch: json!({ "status": "done", "required_approvals": 0, "resolution": "already_shipped" }),
             actor: "human:owner".into(),
         }],
     )
@@ -1160,7 +1169,7 @@ fn commit_time_validator_rejects_malformed_waiting_tags_across_callers_and_ops()
         &[],
         &[CommitOp::PatchNode {
             id: "base-1".into(),
-            patch: json!({ "status": "done", "required_approvals": 0 }),
+            patch: json!({ "status": "done", "required_approvals": 0, "resolution": "already_shipped" }),
             actor: "human:owner".into(),
         }],
     )
@@ -1182,7 +1191,7 @@ async fn services_events_drive_waiting_tags_solely_through_swarm() {
     use impromptu_services::{
         approve_elevation, drop_elevation, elevation_inbox_node_id, request_elevation,
         store_get_input_handler, sweep_expired_elevations, ElevationRequest, PowerGroup,
-        PrincipalRole, TenancyMode, TrustedContext, ELEVATION_CONSUMED_EVENT,
+        PrincipalRole, StoreRoster, TrustedContext, ELEVATION_CONSUMED_EVENT,
         INPUT_REQUESTED_EVENT, INPUT_REQUEST_KIND, INPUT_RESPONDED_EVENT,
     };
     use impromptu_store::{human_caller, CommitOp, Precondition};
@@ -1211,6 +1220,7 @@ async fn services_events_drive_waiting_tags_solely_through_swarm() {
     }
 
     let st = setup_full_swarm_store(Vec::new());
+    st.seed_owner("human:owner").unwrap();
     register_human(&st, "owner");
     register_human(&st, "alice");
     register_agent(&st, "worker1", &["worker"]);
@@ -1441,7 +1451,7 @@ async fn services_events_drive_waiting_tags_solely_through_swarm() {
     let now_ms = st.now_ms();
     let mut members = BTreeMap::new();
     members.insert("human:bob".into(), PrincipalRole::Member);
-    let alice_tenancy = TenancyMode::multi_user(["human:alice"], members);
+    let alice_tenancy = StoreRoster::new(["human:alice"], members);
     let alice_ctx =
         TrustedContext::for_turn("human:alice", "human:alice", None, false, alice_tenancy.clone());
     let worker_ctx =
@@ -1668,6 +1678,7 @@ async fn services_events_drive_waiting_tags_solely_through_swarm() {
 
     // 6. Disabling `wake_router` still keeps `Swarm`'s `waiting:*` reconciliation active.
     let no_wr = setup_full_swarm_store(vec!["wake_router".into()]);
+    no_wr.seed_owner("human:owner").unwrap();
     let aod_nw = mk_aod(&no_wr, "without wake_router");
     assert!(no_wr.node_get(&aod_nw).unwrap().unwrap().has_tag("waiting:human:owner"));
     resolve_tool_access_inbox_node(&no_wr, &human_caller(), &aod_nw, AoDDecision::Deny, None, None)
@@ -1683,7 +1694,7 @@ fn oop_rpc_swarm_validates_and_persists_services_waits_across_sqlite_restart() {
     use impromptu_services::tool_access::{resolve_tool_access_inbox_node, AoDDecision};
     use impromptu_services::{
         approve_elevation, elevation_inbox_node_id, request_elevation, ElevationRequest,
-        PowerGroup, TenancyMode, TrustedContext,
+        PowerGroup, StoreRoster, TrustedContext,
     };
     use impromptu_store::{human_caller, CommitOp, RpcStoreOpener, StoreOpener, StoreTarget};
 
@@ -1705,6 +1716,7 @@ fn oop_rpc_swarm_validates_and_persists_services_waits_across_sqlite_restart() {
     .unwrap();
 
     let db = dir.path().join("oop_waiting.db");
+    impromptu_store::seed_store_owner_path(&db, "human:owner").unwrap();
     let open = || {
         RpcStoreOpener::default()
             .with_config_path(Some(cfg_path.as_path()))
@@ -1712,7 +1724,7 @@ fn oop_rpc_swarm_validates_and_persists_services_waits_across_sqlite_restart() {
             .unwrap()
     };
 
-    let tenancy = TenancyMode::single_user("human:owner");
+    let tenancy = StoreRoster::solo("human:owner");
     let owner_ctx =
         TrustedContext::for_turn("human:owner", "human:owner", None, false, tenancy.clone());
     let worker_ctx = TrustedContext::for_turn("agent:worker1", "human:owner", None, false, tenancy);
@@ -2330,6 +2342,8 @@ async fn typed_awaits_edge_and_attention_reason_lifecycle_under_strict_schema() 
     };
 
     let st = setup_store(in_memory_store());
+    st.seed_owner("human:owner").unwrap();
+    st.seed_owner("human:alice").unwrap();
     st.install_hook_plugin(&Swarm::default()).unwrap();
     register_agent(&st, "worker1", &["worker"]);
     register_agent(&st, "lead", &["lead"]);
@@ -2493,6 +2507,7 @@ async fn typed_awaits_edge_and_attention_reason_lifecycle_under_strict_schema() 
                 "title": "Typed awaits lifecycle",
                 "status": "done",
                 "required_approvals": 0,
+                "resolution": "already_shipped",
             }),
             ..Default::default()
         },
@@ -4296,6 +4311,8 @@ fn multi_user_m01_partial_wait_clearing_and_initiator_scoped_fallbacks() {
     assert!(collect_waiting_tags(&st.node_get(&ask.message.id).unwrap().unwrap().tags).is_empty());
     assert!(collect_waiting_tags(&st.node_get("task-mu-shared").unwrap().unwrap().tags).is_empty());
 
+    st.seed_owner("human:alice").unwrap();
+    st.seed_owner("human:bob").unwrap();
     // Store-wide decision with no initiating human on MultiUser store opens `waiting:role:owner`,
     // never `waiting:human:owner`.
     st.commit_as(
@@ -4511,19 +4528,19 @@ fn multi_user_m01_partial_wait_clearing_and_initiator_scoped_fallbacks() {
     // Persisted `policy:rbac` overrides actor-count heuristic even with a single human actor.
     let pol_st = in_memory_store();
     register_human(&pol_st, "alice");
-    assert!(!impromptu_swarm::waiting::is_multi_user_store(&pol_st));
+    assert!(!impromptu_swarm::waiting::is_shared_store(&pol_st));
     pol_st
         .node_put(
-            &human("alice"),
+            &Caller::store(),
             NodePutReq {
                 id: Some("policy:rbac".into()),
                 tags: vec!["kind:policy".into()],
-                body: json!({ "tenancy": { "mode": "multi_user", "owners": ["human:alice"] } }),
+                body: json!({ "roster": { "owners": ["human:alice"], "members": { "human:bob": "member" } } }),
                 expected_version: None,
             },
         )
         .unwrap();
-    assert!(impromptu_swarm::waiting::is_multi_user_store(&pol_st));
+    assert!(impromptu_swarm::waiting::is_shared_store(&pol_st));
 }
 
 #[test]
@@ -7699,6 +7716,7 @@ fn decision_v1_resolution_clears_bidirectionally_linked_message_human_waits() {
     use impromptu_swarm::EDGE_KIND_AWAITS;
 
     let st = in_memory_store();
+    st.seed_owner("human:alice").unwrap();
     configure_swarm_store(&st);
     st.install_hook_plugin(&Swarm::default()).unwrap();
     register_agent(&st, "lead", &["lead"]);
@@ -7897,6 +7915,7 @@ fn v1_linked_decision_wait_clear_guard_resolves_reviewers_and_policy_grant_step2
     };
 
     let st = setup_full_swarm_store(Vec::new());
+    st.seed_owner("human:alice").unwrap();
     register_human(&st, "alice");
     register_agent(&st, "lead", &["lead"]);
     register_agent(&st, "worker1", &["worker"]);
@@ -9249,6 +9268,7 @@ async fn store_reply_policy_grant_validation_parity_targets_and_inbox_for() {
     // 4. `store_reply` tool schema, emit-time target checks, `target_ref` / `inbox_for` wiring,
     //    and end-to-end step 1 (`decide_decision_with_policy_grant`) -> step 2 cleanup.
     let st = setup_store(in_memory_store());
+    st.seed_owner("human:alice").unwrap();
     st.install_hook_plugin(&Swarm::default()).unwrap();
     register_human(&st, "alice");
     register_agent(&st, "lead", &["lead"]);
@@ -9554,7 +9574,7 @@ async fn store_reply_policy_grant_validation_parity_targets_and_inbox_for() {
     let st_e2e = st.clone();
     let dec_a_e2e = dec_a_id.clone();
     tokio::task::spawn_blocking(move || {
-        let tenancy = impromptu_services::rbac::TenancyMode::single_user("human:alice");
+        let tenancy = impromptu_services::rbac::StoreRoster::solo("human:alice");
         decide_decision_with_policy_grant(
             &st_e2e,
             &human("alice"),

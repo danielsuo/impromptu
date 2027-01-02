@@ -4036,7 +4036,7 @@ describe('packages/views/ui — manifest, budgets, purity, domain model, and off
     // hasSnapshotViewSources matches snapshot-compiled StoreRead variants while keeping hasRpcViewSources RPC-only.
     const nodeSpec = {
       sources: {
-        verdict: { read: { Node: { id: 'state:human:owner:flywheel.promote_train.state' } } },
+        verdict: { read: { Node: { id: 'state:store:flywheel.promote_train.state' } } },
         attention: { read: { Nodes: { tags: ['flywheel_binding'], limit: 10 } } },
       },
     };

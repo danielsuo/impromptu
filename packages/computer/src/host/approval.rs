@@ -16,7 +16,7 @@ use crate::host::scope::{clean_opt_id, validate_allowed_apps};
 use crate::net_grants::NetGrantResolver;
 use impromptu_core::lock_or_recover;
 use impromptu_core::state::{
-    canonical_caller_principal, is_human_principal, is_multi_user_backend,
+    canonical_caller_principal, is_human_principal,
     resolve_store_members_caller_auth, store_members_is_populated, CommitPrivilege,
     CommitProvenance, Node, StoreBackend, StoreBackendExt, DEFAULT_HUMAN_PRINCIPAL,
     STORE_PRINCIPAL,
@@ -81,17 +81,10 @@ const REQUIRED_BODY_KEYS: &[&str] = &[
     "title",
 ];
 const OPTIONAL_HANDLES_KEY: &str = "handles";
-const ROLE_HUMAN_HANDLE: &str = "role:human";
 const ROLE_OWNER_HANDLE: &str = "role:owner";
 const TAG_ROLE_OWNER: &str = "role:owner";
 const REVOKED_ACTOR_TAGS: &[&str] =
     &["disabled", "status:suspended", "role:revoked", "rbac:denied"];
-
-#[derive(Clone, Copy)]
-pub(crate) struct ApprovalStoreTenancy {
-    pub(crate) multi_user: bool,
-    pub(crate) has_members: bool,
-}
 
 /// Parameters for [`HostApprovalVerifier::require_safety_confirmation`].
 pub struct SafetyConfirmationReq<'a> {
@@ -212,8 +205,8 @@ impl HostApprovalVerifier {
     /// when `args.approval_id` is absent.
     ///
     /// Direct `human:*` callers without an `approval_id` are already
-    /// human-initiated on `SingleUser` and storeless setups; when a Store
-    /// source is configured and the Store is `MultiUser`, the caller must be an
+    /// human-initiated on storeless setups; when a Store
+    /// source is configured, the caller must be an
     /// active Store `Owner` (failing closed on Store unavailability, error, or
     /// timeout). When `approval_id` is provided, it is always verified.
     pub async fn require_host_open_approval(
@@ -786,22 +779,13 @@ pub(crate) fn is_actor_node_revoked(node: &Node) -> bool {
     REVOKED_ACTOR_TAGS.iter().any(|tag| node.has_tag(tag))
 }
 
-pub(crate) fn read_store_tenancy(store: &dyn StoreBackend) -> Result<ApprovalStoreTenancy, String> {
-    let has_members = store_members_is_populated(store)?;
-    let multi_user = has_members || is_multi_user_backend(store).map_err(String::from)?;
-    Ok(ApprovalStoreTenancy {
-        multi_user,
-        has_members,
-    })
-}
-
-pub(crate) fn is_active_multi_user_owner(
+pub(crate) fn is_active_store_owner(
     store: &dyn StoreBackend,
-    tenancy: ApprovalStoreTenancy,
+    has_members: bool,
     principal: &str,
 ) -> Result<bool, String> {
     let p = principal.trim();
-    if !is_human_principal(p) || p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+    if !is_human_principal(p) {
         return Ok(false);
     }
     let actor_node = store.node_get(p)?.filter(|n| !n.deleted);
@@ -809,11 +793,10 @@ pub(crate) fn is_active_multi_user_owner(
         return Ok(false);
     }
     if let Some(auth) = resolve_store_members_caller_auth(store, p)? {
-        return Ok(auth.multi_user
-            && auth.privilege == CommitPrivilege::Owner
+        return Ok(auth.privilege == CommitPrivilege::Owner
             && auth.provenance == Some(CommitProvenance::Directive));
     }
-    if tenancy.has_members {
+    if has_members || p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
         return Ok(false);
     }
     Ok(actor_node.is_some_and(|n| n.has_tag(TAG_ROLE_OWNER)))
@@ -823,13 +806,10 @@ fn verify_direct_human_caller(
     store: &dyn StoreBackend,
     caller: &str,
 ) -> Result<Result<(), String>, String> {
-    let tenancy = read_store_tenancy(store)?;
-    if !tenancy.multi_user {
-        return Ok(Ok(()));
-    }
-    if !is_active_multi_user_owner(store, tenancy, caller)? {
+    let has_members = store_members_is_populated(store)?;
+    if !is_active_store_owner(store, has_members, caller)? {
         return Ok(Err(format!(
-            "direct {TOOL_COMPUTER_HOST_OPEN} on a multi-user Store requires an active Store Owner"
+            "direct {TOOL_COMPUTER_HOST_OPEN} requires an active Store Owner"
         )));
     }
     Ok(Ok(()))
@@ -843,39 +823,29 @@ fn verify_in_store(
     pending: &BTreeMap<String, ApprovalChallenge>,
 ) -> Result<Result<(String, i64, i64), String>, String> {
     let now_ms = store.now_ms();
-    let tenancy = read_store_tenancy(store)?;
+    let has_members = store_members_is_populated(store)?;
     let Some(node) = store.node_get(vctx.approval_id)?.filter(|n| !n.deleted) else {
         return Ok(Err(format!("approval node '{}' not found", vctx.approval_id)));
     };
-    let (resolved_by, challenge) =
-        match verify_approval_node(&node, vctx, pending, now_ms, tenancy.multi_user) {
-            Ok(v) => v,
-            Err(e) => return Ok(Err(e)),
-        };
-    if tenancy.multi_user {
-        if (node.owner != vctx.caller || is_human_principal(&node.owner))
-            && !is_active_multi_user_owner(store, tenancy, &node.owner)?
-        {
-            return Ok(Err(
-                "approval node owner must match caller agent or be an active Store Owner on a multi-user Store"
-                    .into(),
-            ));
-        }
-        if !is_active_multi_user_owner(store, tenancy, &resolved_by)? {
-            return Ok(Err(
-                "approval node must be resolved by an active Store Owner on a multi-user Store"
-                    .into(),
-            ));
-        }
+    let (resolved_by, challenge) = match verify_approval_node(&node, vctx, pending, now_ms) {
+        Ok(v) => v,
+        Err(e) => return Ok(Err(e)),
+    };
+    if (node.owner != vctx.caller || is_human_principal(&node.owner))
+        && !is_active_store_owner(store, has_members, &node.owner)?
+    {
+        return Ok(Err(
+            "approval node owner must match caller agent or be an active Store Owner".into(),
+        ));
     }
-    if let Err(e) = verify_approval_events(
-        store,
-        &node,
-        vctx.approval_id,
-        &resolved_by,
-        challenge,
-        tenancy.multi_user,
-    )? {
+    if !is_active_store_owner(store, has_members, &resolved_by)? {
+        return Ok(Err(
+            "approval node must be resolved by an active Store Owner".into(),
+        ));
+    }
+    if let Err(e) =
+        verify_approval_events(store, &node, vctx.approval_id, &resolved_by, challenge)?
+    {
         return Ok(Err(e));
     }
     Ok(Ok((
@@ -890,7 +860,6 @@ fn verify_approval_node<'a>(
     vctx: &VerifyCallCtx<'_>,
     pending: &'a BTreeMap<String, ApprovalChallenge>,
     now_ms: i64,
-    multi_user: bool,
 ) -> Result<(String, &'a ApprovalChallenge), String> {
     let approval_id = vctx.approval_id;
     let caller = vctx.caller;
@@ -932,11 +901,7 @@ fn verify_approval_node<'a>(
                 .into(),
         );
     }
-    let expected_role = if multi_user {
-        ROLE_OWNER_HANDLE
-    } else {
-        ROLE_HUMAN_HANDLE
-    };
+    let expected_role = ROLE_OWNER_HANDLE;
     match body.get(OPTIONAL_HANDLES_KEY) {
         Some(handles) if is_canonical_approval_handles(handles, expected_role, caller) => {}
         Some(_) => {
@@ -944,12 +909,11 @@ fn verify_approval_node<'a>(
                 "approval node field 'handles' must equal [\"{expected_role}\", \"{caller}\"]"
             ));
         }
-        None if multi_user => {
+        None => {
             return Err(format!(
-                "approval node field 'handles' is required on a multi-user Store and must equal [\"{expected_role}\", \"{caller}\"]"
+                "approval node field 'handles' is required and must equal [\"{expected_role}\", \"{caller}\"]"
             ));
         }
-        None => {}
     }
 
     require_str_eq(body, "inbox_kind", INBOX_KIND_DECISION_REQUEST)?;
@@ -1030,7 +994,6 @@ fn verify_approval_events(
     approval_id: &str,
     resolved_by: &str,
     challenge: &ApprovalChallenge,
-    multi_user: bool,
 ) -> Result<Result<(), String>, String> {
     let target_head = store.head_seq()?;
     let expected_meta = canonical_json_string(&challenge.canonical_metadata);
@@ -1087,13 +1050,11 @@ fn verify_approval_events(
                     .and_then(Value::as_i64)
                     .is_some_and(|ts| ts <= challenge.expires_at_ms)
             {
-                if multi_user
-                    && ev.payload.get("provenance").and_then(Value::as_str)
-                        != Some(CommitProvenance::Directive.as_str())
+                if ev.payload.get("provenance").and_then(Value::as_str)
+                    != Some(CommitProvenance::Directive.as_str())
                 {
                     return Ok(Err(
-                        "decision.resolved event must carry provenance 'directive' on a multi-user Store"
-                            .into(),
+                        "decision.resolved event must carry provenance 'directive'".into(),
                     ));
                 }
                 resolved_ok = true;

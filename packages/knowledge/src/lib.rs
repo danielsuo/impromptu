@@ -48,7 +48,7 @@ pub use memory::{
     effective_expires_at_ms, has_generalized_lesson_evidence, independent_evidence_ids,
     is_expired_at, is_lesson_generalized, kb_budget_for_role, render_kb_index_markdown,
     resolve_kb_budget_bytes, resolve_kb_budget_for_profile, uses_default_provisional_ttl,
-    HydrationProfile, MemoryStatePatch, MemoryTurnState, ProvenanceMode, StartupMemoryState,
+    HydrationProfile, MemoryStatePatch, MemoryTurnState, StartupMemoryState,
     StoredExpiry, APPLIES_WHEN_TAG_PREFIX,
     DECISIONS_DELTA_CLOSE, DECISIONS_DELTA_OPEN, DEFAULT_PROVISIONAL_TTL_MS,
     DREAM_DISMISSED_TAG_PREFIX, DREAM_FP_TAG_PREFIX, EVIDENCE_TAG_PREFIX, KB_BUDGET_DEFAULT_BYTES,
@@ -101,7 +101,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tools::{load_config_json, load_store_scoped_tenancy, load_trusted_tenancy, validate_trusted_role};
+use tools::{load_config_json, load_store_scoped_roster_owners, load_trusted_roster_owners, validate_trusted_role};
 
 pub const PLUGIN_NAME: &str = "knowledge";
 pub const PLUGIN_VERSION: &str = "0.1.0";
@@ -517,15 +517,10 @@ fn apply_host_fallbacks(
     if let Some(role) = host_role {
         cfg.role = Some(role.to_string());
     }
-    if cfg.provenance_mode.is_none() || cfg.owners.is_empty() {
+    if cfg.owners.is_empty() {
         if let Some(path) = cfg_path {
-            if let Some((mode, tenancy_owners)) = load_trusted_tenancy(path, store_alias)? {
-                if cfg.provenance_mode.is_none() {
-                    cfg.provenance_mode = Some(mode);
-                }
-                if cfg.owners.is_empty() {
-                    cfg.owners = tenancy_owners;
-                }
+            if let Some(roster_owners) = load_trusted_roster_owners(path, store_alias)? {
+                cfg.owners = roster_owners;
             }
         }
     }
@@ -1110,13 +1105,11 @@ impl EngineSlot {
         }
         if isolate_tenancy {
             cfg.owners.clear();
-            cfg.provenance_mode = Some(ProvenanceMode::MultiUser);
             if let (Some(path), Some(al)) = (spec.cfg_path.as_deref(), alias) {
-                if let Some((mode, tenancy_owners)) = load_store_scoped_tenancy(path, al)
+                if let Some(roster_owners) = load_store_scoped_roster_owners(path, al)
                     .map_err(|e| redact_uri_passwords_in_text(&e))?
                 {
-                    cfg.provenance_mode = Some(mode);
-                    cfg.owners = tenancy_owners;
+                    cfg.owners = roster_owners;
                 }
             }
             cfg = cfg.validated()?;

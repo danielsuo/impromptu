@@ -1778,7 +1778,6 @@ pub(crate) async fn handle_relay_events(
     let stream_shutdown = shutdown.clone();
     let stream_revoke = rev_token.clone();
     let backend = Arc::clone(state.store.backend());
-    let server_mu = state.server_auth.is_multi_user();
     let auth_backend = Arc::clone(&state.auth_backend);
     let hb_dur = Duration::from_millis(state.config.sse_heartbeat_ms);
     let rev_dur = Duration::from_millis(state.config.sse_revocation_poll_ms);
@@ -1787,7 +1786,7 @@ pub(crate) async fn handle_relay_events(
     let producer = async move {
         let _guard = guard;
         if is_identity_expired(&auth.identity, backend.as_ref())
-            || !is_store_member_active_async(&backend, server_mu, &auth.identity, false).await
+            || !is_store_member_active_async(&backend, &auth.identity, false).await
         {
             return;
         }
@@ -1808,7 +1807,6 @@ pub(crate) async fn handle_relay_events(
         rev.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let fence = WatchFenceCtx {
             backend: &backend,
-            server_mu,
             identity: &auth.identity,
             revoke_token: rev_token.as_ref(),
         };
@@ -1849,7 +1847,7 @@ pub(crate) async fn handle_relay_events(
                     ) {
                         return;
                     }
-                    if !is_store_member_active_async(&backend, server_mu, &auth.identity, false)
+                    if !is_store_member_active_async(&backend, &auth.identity, false)
                         .await
                     {
                         return;

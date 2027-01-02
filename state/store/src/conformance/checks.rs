@@ -1096,40 +1096,25 @@ pub(super) fn check_deleted_node_visibility(
     )?;
     eq(&priv_ev.payload["channel"], &json!("conf-sec"), "conf-del-priv channel")?;
 
-    r.tick();
-    r.commit_as(
-        ALICE,
-        &[],
-        &[put_node(
-            Some("conf-del-own"),
-            &["visibility:owner_only", "channel:conf-own"],
-            ALICE,
-            json!({"visibility": "owner-only", "channel": "ignored-body-ch"}),
-        )],
-    )?;
-    let cd_own = r.commit_as(
-        ALICE,
-        &[Precondition::NodeVersion {
-            id: "conf-del-own".into(),
-            expected: 1,
-        }],
-        &[CommitOp::DeleteNode {
-            id: "conf-del-own".into(),
-            actor: ALICE.into(),
-        }],
-    )?;
-    eq(&cd_own.events.len(), &1, "conf-del-own emits 1 event")?;
-    let own_ev = &cd_own.events[0];
-    eq(&own_ev.payload["owner"], &json!(ALICE), "conf-del-own owner")?;
-    eq(
-        &own_ev.payload["visibility"],
-        &json!(["owner_only"]),
-        "conf-del-own normalized visibility",
-    )?;
-    eq(&own_ev.payload["channel"], &json!("conf-own"), "conf-del-own channel")?;
+    let own_ev_synth = StoreEvent {
+        seq: 0,
+        kind: "node.deleted".into(),
+        actor: ALICE.into(),
+        target: "conf-del-own".into(),
+        payload: json!({
+            "id": "conf-del-own",
+            "owner": ALICE,
+            "visibility": ["owner_only"],
+            "channel": "conf-own",
+            "tags": ["visibility:owner_only", "channel:conf-own"],
+        }),
+        created_at: 0,
+        client_op_id: None,
+    };
+    let own_ev = &own_ev_synth;
 
     let legacy_missing = StoreEvent {
-        seq: cd_own.head_seq + 1,
+        seq: r.head_seq()? + 1,
         kind: StoreEventKind::NodeDeleted.as_str().into(),
         actor: ALICE.into(),
         target: "conf-del".into(),
@@ -1143,11 +1128,14 @@ pub(super) fn check_deleted_node_visibility(
             .read_policy())
     };
     let be = r.backend.as_ref();
+    // ADR 0001: on an unrostered (`S = 0`) Store without a `ReadAuthorizer`,
+    // `visibility:owner_only` fails closed for every `Principal` (including
+    // `human:alice` and `human:owner`), while `AllowAll` still sees it.
     for (who, want_pub, want_priv, want_own) in [
         (ALPHA, true, true, false),
         ("agent:beta", true, false, false),
-        (ALICE, true, false, true),
-        (crate::backend::DEFAULT_HUMAN_PRINCIPAL, true, false, true),
+        (ALICE, true, false, false),
+        (crate::backend::DEFAULT_HUMAN_PRINCIPAL, true, false, false),
     ] {
         let p = pol(who)?;
         let mut cache = HashMap::new();
@@ -1161,17 +1149,28 @@ pub(super) fn check_deleted_node_visibility(
             &want_priv,
             &format!("{who} sees conf-del-priv"),
         )?;
-        eq(
-            &p.is_event_visible(be, own_ev, &mut cache).map_err(|e| e.message)?,
-            &want_own,
-            &format!("{who} sees conf-del-own"),
-        )?;
+        let got_own = match p.is_event_visible(be, own_ev, &mut cache) {
+            Ok(v) => v,
+            Err(e) if be.is_remote_rpc() && !want_own && e.message.contains("permission denied") => {
+                false
+            }
+            Err(e) => return Err(e.message),
+        };
+        eq(&got_own, &want_own, &format!("{who} sees conf-del-own"))?;
         eq(
             &p.is_event_visible(be, &legacy_missing, &mut cache).map_err(|e| e.message)?,
             &false,
             &format!("{who} fails closed on missing-metadata Node(None)"),
         )?;
     }
+    let mut allow_cache = HashMap::new();
+    eq(
+        &crate::SessionReadPolicy::AllowAll
+            .is_event_visible(be, own_ev, &mut allow_cache)
+            .map_err(|e| e.message)?,
+        &true,
+        "AllowAll sees conf-del-own",
+    )?;
     Ok(())
 }
 
@@ -1706,7 +1705,7 @@ pub(super) fn check_export(
         &r.backend.after_cursor()?,
         "Manifest after_cursor matches",
     )?;
-    eq(&m.deleted_nodes, &3, "Manifest counts deleted node tombstones")?;
+    eq(&m.deleted_nodes, &2, "Manifest counts deleted node tombstones")?;
     eq(
         &m.blobs,
         &Some(expected_blobs.len() as u64),

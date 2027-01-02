@@ -6,7 +6,7 @@
 use crate::elevations::REVOKED_PRINCIPAL_TAGS;
 use impromptu_core::state::{
     actor_has_fork_marker, can_act_in_owner_namespace, controller_of_state,
-    effective_controller_state, immediate_parent_agents, is_multi_user_state, is_store_principal,
+    effective_controller_state, immediate_parent_agents, is_store_principal,
     parse_owned_agent_id, validate_member_id, validate_team_agent_id, CommitOp, Edge, Handle,
     EDGE_KIND_OWNED_BY, OMITTED_ACTOR, OWNER_HANDLE_DELIM, STORE_META_NODE_ID,
 };
@@ -18,7 +18,6 @@ pub(crate) struct OwnershipBatchCtx<'a> {
     pub caller: &'a str,
     pub is_system: bool,
     pub is_store_owner: bool,
-    pub multi_user_cfg: bool,
     pub roster_humans: &'a BTreeSet<String>,
     pub meta: &'a Value,
     pub state: &'a Option<StateFn>,
@@ -162,7 +161,6 @@ pub(crate) async fn validate_handles_and_ownership_batch_async(
         caller,
         is_system,
         is_store_owner,
-        multi_user_cfg,
         roster_humans: _,
         meta,
         state,
@@ -256,8 +254,6 @@ pub(crate) async fn validate_handles_and_ownership_batch_async(
         return Ok(());
     }
 
-    let is_multi_user = multi_user_cfg || is_multi_user_state(state).await?;
-
     if !is_system {
         if let Some(bare) = caller.strip_prefix("agent:") {
             if bare.contains(OWNER_HANDLE_DELIM) {
@@ -276,7 +272,7 @@ pub(crate) async fn validate_handles_and_ownership_batch_async(
                         }
                     }
                 }
-                if is_multi_user && state.is_some() {
+                if state.is_some() {
                     let expected = format!("human:{owner}");
                     let bound = controller_of_state(state, caller, ops).await?;
                     if bound.as_deref() != Some(expected.as_str()) {
@@ -291,7 +287,6 @@ pub(crate) async fn validate_handles_and_ownership_batch_async(
 
     let batch = ActorWriteBatch {
         ctx,
-        is_multi_user,
         staged_owned_by: &staged_owned_by,
         batch_humans: &batch_humans,
         batch_team_agents: &batch_team_agents,
@@ -363,7 +358,6 @@ pub(crate) async fn validate_handles_and_ownership_batch_async(
 
 struct ActorWriteBatch<'a> {
     ctx: &'a OwnershipBatchCtx<'a>,
-    is_multi_user: bool,
     staged_owned_by: &'a BTreeMap<String, String>,
     batch_humans: &'a BTreeSet<String>,
     batch_team_agents: &'a BTreeSet<String>,
@@ -385,8 +379,12 @@ async fn validate_actor_write_op_async(
                 "invalid human principal '{id}': '{OWNER_HANDLE_DELIM}' is reserved for user-owned agent handles"
             ));
         }
-        if batch.is_multi_user && fetch_live_actor_json(state, id).await?.is_none() {
-            validate_member_id(bare)?;
+        if fetch_live_actor_json(state, id).await?.is_none() {
+            if !(id == impromptu_core::state::DEFAULT_HUMAN_PRINCIPAL
+                && (is_system || roster_humans.contains("owner")))
+            {
+                validate_member_id(bare)?;
+            }
             if batch.batch_team_agents.contains(&bare.to_ascii_lowercase())
                 || fetch_live_actor_json(state, &format!("agent:{bare}")).await?.is_some()
             {
@@ -437,7 +435,7 @@ async fn validate_actor_write_op_async(
                 "user-owned agent '{id}' requires an atomic direct '{EDGE_KIND_OWNED_BY}' edge to '{expected}'"
             ));
         }
-    } else if batch.is_multi_user && existing.is_none() {
+    } else if existing.is_none() {
         validate_team_agent_id(bare, is_fork)?;
         let low = bare.to_ascii_lowercase();
         if batch.batch_humans.contains(&low)
@@ -586,7 +584,6 @@ mod tests {
                     caller,
                     is_system: *is_system,
                     is_store_owner: *is_store_owner,
-                    multi_user_cfg: true,
                     roster_humans: &roster,
                     meta,
                     state: &state,
@@ -599,7 +596,6 @@ mod tests {
                     caller,
                     is_system: *is_system,
                     is_store_owner: *is_store_owner,
-                    multi_user_cfg: true,
                     roster_humans: &roster,
                     meta,
                     state: &state,
@@ -670,7 +666,6 @@ mod tests {
                             caller,
                             is_system,
                             is_store_owner,
-                            multi_user_cfg: true,
                             roster_humans: &roster,
                             meta: &empty_meta,
                             state: &state,
@@ -683,7 +678,6 @@ mod tests {
                             caller,
                             is_system,
                             is_store_owner,
-                            multi_user_cfg: true,
                             roster_humans: &roster,
                             meta: &empty_meta,
                             state: &state,

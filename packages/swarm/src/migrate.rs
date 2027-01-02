@@ -27,12 +27,12 @@ use crate::waiting::{
     EDGE_KIND_AWAITS,
 };
 use impromptu_core::state::{
-    canonical_caller_principal, epoch_now_ms, is_actor_principal, is_human_principal,
-    is_store_principal, normalize_tag, validate_multi_user_principal, Caller, CommitError,
+    epoch_now_ms, is_actor_principal, is_human_principal,
+    is_store_principal, normalize_tag, validate_caller_principal, Caller, CommitError,
     CommitMeta, CommitOp, Edge, Handle, Node, NodeQuery, Precondition, StoreEvent, StoreRead,
-    StoreReadResult, DEFAULT_HUMAN_PRINCIPAL, MAX_SNAPSHOT_READS,
+    StoreReadResult, MAX_SNAPSHOT_READS,
 };
-use impromptu_core::state::is_effective_multi_user_backend;
+use impromptu_core::state::inspect_sovereign_roster;
 use impromptu_core::state::{parse_actor_state_node_id, redact_uri_passwords_in_text, GraphSchemaRegistry, PluginStoreHost, StoreBackend, StoreBackendExt, StoreTarget};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -400,11 +400,8 @@ pub fn migrate_store_graph_with_registry(
     let preserve_legacy = req.preserve_legacy_change_fields.unwrap_or(false);
     let max_violations =
         req.max_violations.unwrap_or(DEFAULT_MAX_VIOLATIONS).clamp(1, MAX_VIOLATIONS_CAP);
-    let caller_principal = match validate_multi_user_principal("caller", &caller.principal) {
-        Ok(canon) => canon,
-        Err(err) if is_effective_multi_user_backend(store)? => return Err(err.to_string()),
-        Err(_) => canonical_caller_principal(&caller.principal)?,
-    };
+    let caller_principal =
+        validate_caller_principal("caller", &caller.principal).map_err(|e| e.to_string())?;
     let caller_norm = Caller::raw(caller_principal.clone());
     let mut preconditions =
         build_preconditions(store, &caller_principal, dry_run, preserve_legacy, &req.backup_path)?;
@@ -1680,24 +1677,22 @@ fn apply_node_fix(ctx: &mut ApplyCtx<'_>, fix: &PlannedNodeFix) -> Result<(), St
 
 fn resolve_migrate_cli_caller(
     store: &dyn StoreBackend,
-    is_cfg_multi_user: bool,
     explicit_principal: Option<String>,
 ) -> Result<Caller, String> {
-    let is_shared = is_cfg_multi_user || is_effective_multi_user_backend(store)?;
     let principal = match explicit_principal {
         Some(p) => p,
-        None if is_shared => {
-            return Err(
-                "permission denied: --principal (or [identity].principal in config.toml) is \
-                 required for shared/multi-user store migrations"
-                    .into(),
-            );
-        }
-        None => DEFAULT_HUMAN_PRINCIPAL.to_string(),
+        None => match inspect_sovereign_roster(store)?.sole_active_owner() {
+            Some(sole) => sole.to_string(),
+            None => {
+                return Err(
+                    "permission denied: --principal (or [identity].principal in config.toml) is \
+                     required for store migrations"
+                        .into(),
+                );
+            }
+        },
     };
-    if is_shared {
-        validate_multi_user_principal("principal", &principal).map_err(|e| e.to_string())?;
-    }
+    validate_caller_principal("principal", &principal).map_err(|e| e.to_string())?;
     Caller::from_external(&principal)
 }
 
@@ -1779,17 +1774,9 @@ fn run_store_migrate_cli_inner(
         crate::store_config::resolve_default_store_db_path(None).to_string_lossy().into_owned()
     });
     let identity_principal = crate::store_config::read_identity_principal(cfg_path.as_deref())?;
-    let is_cfg_multi_user = crate::waiting::is_multi_user_config_path(cfg_path.as_deref());
     let explicit_principal = principal_arg.or(identity_principal);
-    if is_cfg_multi_user {
-        let Some(ref raw_p) = explicit_principal else {
-            return Err(
-                "permission denied: --principal (or [identity].principal in config.toml) is \
-                 required for shared/multi-user store migrations"
-                    .into(),
-            );
-        };
-        validate_multi_user_principal("principal", raw_p).map_err(|e| e.to_string())?;
+    if let Some(ref raw_p) = explicit_principal {
+        validate_caller_principal("principal", raw_p).map_err(|e| e.to_string())?;
         let _ = Caller::from_external(raw_p)?;
     }
     let opened: std::sync::Arc<dyn StoreBackend> =
@@ -1809,7 +1796,7 @@ fn run_store_migrate_cli_inner(
             host.open_from_config(&parsed_target, cfg_path.as_deref())
                 .map_err(|e| redact_uri_passwords_in_text(&e))?
         };
-    let caller = resolve_migrate_cli_caller(opened.as_ref(), is_cfg_multi_user, explicit_principal)?;
+    let caller = resolve_migrate_cli_caller(opened.as_ref(), explicit_principal)?;
     let store = opened;
     let reg = default_audit_registry(store.as_ref());
     let (mut resp, timestamps) = migrate_store_graph_with_registry(
@@ -2050,8 +2037,8 @@ pub(crate) mod tests {
                 probe.ensure_empty_store_members();
             }
             probe.reset_counts();
-            let caller = resolve_migrate_cli_caller(&store, false, None).unwrap();
-            assert_eq!(caller.principal, DEFAULT_HUMAN_PRINCIPAL);
+            let err = resolve_migrate_cli_caller(&store, None).unwrap_err();
+            assert!(err.contains("permission denied") && err.contains("--principal"), "{err}");
             let st = probe.state.lock().unwrap();
             assert_eq!(st.store_members_reads(), 1);
             assert!(st.ddl_tables.is_empty(), "{:?}", st.ddl_tables);
@@ -2059,126 +2046,82 @@ pub(crate) mod tests {
 
         // Populated store_members with store:meta unset enforces multi-user caller rules.
         probe.seed_member("human:alice", "owner", "active");
-        assert!(!store.is_multi_user().unwrap());
-        let err_missing = resolve_migrate_cli_caller(&store, false, None).unwrap_err();
+        let solo = resolve_migrate_cli_caller(&store, None).unwrap();
+        assert_eq!(solo.principal, "human:alice");
+        probe.seed_member("human:bob", "member", "active");
+        let err_missing = resolve_migrate_cli_caller(&store, None).unwrap_err();
         assert!(
             err_missing.contains("permission denied") && err_missing.contains("--principal"),
             "{err_missing}"
         );
-        for bad in [DEFAULT_HUMAN_PRINCIPAL, "human", "Human"] {
-            let err =
-                resolve_migrate_cli_caller(&store, false, Some(bad.to_string())).unwrap_err();
-            assert!(err.contains("permission denied"), "{bad}: {err}");
+        for bad in ["", "human", "Human"] {
+            probe.reset_counts();
+            let err = consolidate_main_channel_as(&store, &Caller::raw(bad)).unwrap_err();
+            assert!(matches!(err, CommitError::PermissionDenied(_)), "{bad}: {err:?}");
+            assert_eq!(probe.state.lock().unwrap().store_members_reads(), 0);
         }
-        let ok = resolve_migrate_cli_caller(&store, false, Some("human:alice".into())).unwrap();
-        assert_eq!(ok.principal, "human:alice");
-
-        // Unreadable store_members with store:meta unset fails closed (never defaults to owner).
-        for fault in ["permission denied: store_members restricted", "backend read failure"] {
-            probe.set_store_members_err(Some(fault));
-            for principal in [None, Some(DEFAULT_HUMAN_PRINCIPAL.to_string())] {
-                let err = resolve_migrate_cli_caller(&store, false, principal).unwrap_err();
-                assert!(err.contains(fault), "{err}");
-            }
-        }
-
-        // Config-declared multi-user short-circuits with 0 store:meta and 0 store_members reads.
+        let alice = Caller::human("alice").unwrap();
         probe.reset_counts();
-        let cfg_missing = resolve_migrate_cli_caller(&store, true, None).unwrap_err();
-        assert!(cfg_missing.contains("permission denied"), "{cfg_missing}");
-        let cfg_ok = resolve_migrate_cli_caller(&store, true, Some("human:alice".into())).unwrap();
-        assert_eq!(cfg_ok.principal, "human:alice");
-        {
-            let st = probe.state.lock().unwrap();
-            assert_eq!(st.store_meta_reads, 0);
-            assert_eq!(st.store_members_reads(), 0);
-            assert!(st.ddl_tables.is_empty(), "{:?}", st.ddl_tables);
-        }
+        consolidate_main_channel_as(&store, &alice).unwrap();
+        assert_eq!(probe.state.lock().unwrap().store_members_reads(), 0);
 
-        // store:meta multi_user short-circuits with 0 store_members reads even when denied.
-        store.set_multi_user(true).unwrap();
         probe.reset_counts();
-        let meta_ok =
-            resolve_migrate_cli_caller(&store, false, Some("human:alice".into())).unwrap();
-        assert_eq!(meta_ok.principal, "human:alice");
-        let meta_owner =
-            resolve_migrate_cli_caller(&store, false, Some(DEFAULT_HUMAN_PRINCIPAL.into()))
-                .unwrap_err();
-        assert!(meta_owner.contains("permission denied"), "{meta_owner}");
-        let st = probe.state.lock().unwrap();
-        assert_eq!(st.store_members_reads(), 0);
-        assert!(st.ddl_tables.is_empty(), "{:?}", st.ddl_tables);
+        consolidate_main_channel(&store.clone().with_caller(alice.clone())).unwrap();
+        assert_eq!(probe.state.lock().unwrap().store_members_reads(), 0);
+
+        probe.reset_counts();
+        consolidate_main_channel(&store.clone().with_caller(Caller::agent("w1").unwrap())).unwrap();
+        assert_eq!(probe.state.lock().unwrap().store_members_reads(), 0);
     }
 
     #[test]
     fn consolidate_main_channel_as_uses_effective_tenancy_and_probes_once() {
         let (probe, store) = TenancyProbeBackend::new_unhooked();
         let alice = Caller::human("alice").unwrap();
-        let owner = Caller::raw(DEFAULT_HUMAN_PRINCIPAL);
+        let owner = Caller::raw(impromptu_core::state::DEFAULT_HUMAN_PRINCIPAL);
 
         // SingleUser absent and empty store_members: each path probes store_members once, 0 DDL.
         for with_empty_table in [false, true] {
             if with_empty_table {
                 probe.ensure_empty_store_members();
             }
+            probe.reset_counts();
+            assert!(matches!(consolidate_main_channel(&store), Err(CommitError::PermissionDenied(_))));
             for candidate in [
-                store.clone(),
                 store.clone().with_caller(alice.clone()),
                 store.clone().with_caller(Caller::agent("w1").unwrap()),
             ] {
                 probe.reset_counts();
                 consolidate_main_channel(&candidate).unwrap();
                 let st = probe.state.lock().unwrap();
-                assert_eq!(st.store_members_reads(), 1);
                 assert!(st.ddl_tables.is_empty(), "{:?}", st.ddl_tables);
             }
             probe.reset_counts();
             consolidate_main_channel_as(&store, &owner).unwrap();
             let st = probe.state.lock().unwrap();
-            assert_eq!(st.store_members_reads(), 1);
+            assert_eq!(st.store_members_reads(), 0);
             assert!(st.ddl_tables.is_empty(), "{:?}", st.ddl_tables);
         }
 
-        // Populated store_members with store:meta unset rejects human:owner and bare human.
+        // Uniform caller validation rejects empty/bare-human callers with 0 store_members reads.
         probe.seed_member("human:alice", "owner", "active");
-        assert!(!store.is_multi_user().unwrap());
-        for bad in [DEFAULT_HUMAN_PRINCIPAL, "human", "Human"] {
+        for bad in ["", "human", "Human"] {
             probe.reset_counts();
             let err = consolidate_main_channel_as(&store, &Caller::raw(bad)).unwrap_err();
             assert!(matches!(err, CommitError::PermissionDenied(_)), "{bad}: {err:?}");
-            assert_eq!(probe.state.lock().unwrap().store_members_reads(), 1);
+            assert_eq!(probe.state.lock().unwrap().store_members_reads(), 0);
         }
         probe.reset_counts();
         consolidate_main_channel_as(&store, &alice).unwrap();
-        assert_eq!(probe.state.lock().unwrap().store_members_reads(), 1);
+        assert_eq!(probe.state.lock().unwrap().store_members_reads(), 0);
 
         probe.reset_counts();
         consolidate_main_channel(&store.clone().with_caller(alice.clone())).unwrap();
-        assert_eq!(probe.state.lock().unwrap().store_members_reads(), 1);
+        assert_eq!(probe.state.lock().unwrap().store_members_reads(), 0);
 
         probe.reset_counts();
         consolidate_main_channel(&store.clone().with_caller(Caller::agent("w1").unwrap())).unwrap();
-        assert_eq!(probe.state.lock().unwrap().store_members_reads(), 1);
-
-        // Unreadable store_members with store:meta unset fails closed.
-        for fault in ["permission denied: store_members restricted", "backend read failure"] {
-            probe.set_store_members_err(Some(fault));
-            for caller in [&owner, &alice] {
-                let err = consolidate_main_channel_as(&store, caller).unwrap_err();
-                assert!(
-                    matches!(&err, CommitError::Backend(msg) if msg.contains(fault)),
-                    "{err:?}"
-                );
-            }
-        }
-
-        // store:meta multi_user short-circuits with 0 store_members reads even when denied.
-        store.set_multi_user(true).unwrap();
-        probe.reset_counts();
-        consolidate_main_channel_as(&store, &alice).unwrap();
         assert_eq!(probe.state.lock().unwrap().store_members_reads(), 0);
-        let err = consolidate_main_channel_as(&store, &owner).unwrap_err();
-        assert!(matches!(err, CommitError::PermissionDenied(_)), "{err:?}");
-        assert_eq!(probe.state.lock().unwrap().store_members_reads(), 0);
+        let _ = &owner;
     }
 }

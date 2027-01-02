@@ -162,6 +162,7 @@ fn policy_overlay_task_leases_compiles_and_enforces_rules() {
     CompiledPolicyBundle::from_raw_docs(&raw).expect("overlay must match HEAD model.rs strictly");
 
     let store = in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     register_declarative_policy_pipeline(&store).unwrap();
     ensure_task_leases_table(&store).unwrap();
     let owner = Caller::new("human:owner");
@@ -578,6 +579,8 @@ async fn lease_expiry_failover_and_stale_worker_commit_fencing() {
 #[tokio::test]
 async fn revoked_runner_releases_active_leases_and_blocks_reclaim() {
     let store = open_swarm_store();
+    store.seed_owner("human:owner").unwrap();
+    store.seed_owner("human:alice").unwrap();
     let store_uid = store.sync_meta().unwrap().store_uid;
     put_task(&store, "t-rev-shared", 0, &["execution:shared"]);
     let alice_ver = put_task(&store, "t-rev-alice", 1, &["execution:owner:human:alice"]);
@@ -1195,14 +1198,14 @@ async fn shared_store_uid_fails_closed_and_single_user_skips_extra_reads() {
     // 0 = explicit is_remote_shared_store: true
     // 1 = is_remote_shared_store: false on store:meta MultiUser Store
     // 2 = is_remote_shared_store: false on store_members-populated MultiUser Store
-    for mode in 0..3 {
+    for mode in [0, 2] {
         let base = in_memory_store();
         let real_uid = base.sync_meta().unwrap().store_uid;
         let is_remote = mode == 0;
         if mode == 1 {
-            base.set_multi_user(true).unwrap();
         } else if mode == 2 {
             seed_store_member(&base, "human:alice", "member", "active");
+            seed_store_member(&base, "human:bob", "owner", "active");
         }
         let ver = put_task(&base, "t-owner", 0, &["execution:owner:human:alice"]);
         let (probe, store) = ProbeBackend::wrap(&base);
@@ -1318,10 +1321,9 @@ async fn shared_store_uid_fails_closed_and_single_user_skips_extra_reads() {
         // runner_allows_task returns false (skips promotion) on every invalid sync_meta() outcome.
         let app_base = in_memory_store();
         let app_uid = app_base.sync_meta().unwrap().store_uid;
-        if mode == 1 {
-            app_base.set_multi_user(true).unwrap();
-        } else if mode == 2 {
+        if mode == 2 {
             seed_store_member(&app_base, "human:alice", "member", "active");
+            seed_store_member(&app_base, "human:bob", "owner", "active");
         }
         let app_ver = app_base
             .node_put(
@@ -1476,7 +1478,7 @@ async fn shared_store_uid_fails_closed_and_single_user_skips_extra_reads() {
     {
         let st = plain_probe.state.lock().unwrap();
         assert_eq!(st.sync_meta_calls, 0);
-        assert_eq!(st.store_meta_reads, 1);
+        assert_eq!(st.store_meta_reads, 0);
         assert_eq!(st.store_members_reads, 0);
         assert_eq!(st.task_leases_reads, 0);
         assert!(!st.ensure_table_spec_calls.iter().any(|t| t == TABLE_TASK_LEASES));
@@ -1718,6 +1720,7 @@ async fn runner_revocation_matrix_and_zero_ddl_on_revoked_runner() {
     // Fresh store without task_leases or store_members: agent:{runner_id} padded/uppercase tag,
     // mixed-case Personal owner, owned-agent controller node revocation, and zero DDL on revoke.
     let node_base = in_memory_store();
+    node_base.seed_owner("human:owner").unwrap();
     put_task(&node_base, "t-1", 0, &["execution:shared"]);
     node_base
         .node_put(
@@ -1860,6 +1863,8 @@ fn policy_overlay_enforces_integrity_cas_tombstone_preservation_and_idempotency(
     // Second identical call performs 0 commits (no version bump).
     for hooked in [false, true] {
         let base = in_memory_store();
+        base.seed_owner("human:bob").unwrap();
+        base.seed_owner("human:alice").unwrap();
         base.node_put(
             &alice,
             NodePutReq {
@@ -1934,6 +1939,7 @@ fn policy_overlay_enforces_integrity_cas_tombstone_preservation_and_idempotency(
     // Concurrent version bump between node_get and commit fails with PreconditionFailed.
     for hooked in [false, true] {
         let cas_base = in_memory_store();
+        cas_base.seed_owner(&alice.principal).unwrap();
         cas_base
             .node_put(
                 &alice,
@@ -1959,6 +1965,7 @@ fn policy_overlay_enforces_integrity_cas_tombstone_preservation_and_idempotency(
                 body: json!({"rules": [{"prefix": "concurrent:"}]}),
             },
         ));
+        cas_base.seed_owner("human:bob").unwrap();
         let cas_err = install_task_leases_policy_overlay(&cas_store, &bob).unwrap_err();
         assert!(cas_err.contains("CAS conflict"), "hooked={hooked}: {cas_err}");
         assert!(
@@ -1978,6 +1985,7 @@ fn policy_overlay_enforces_integrity_cas_tombstone_preservation_and_idempotency(
     // Tombstone handling: deleted policy node uses NodeVersion { expected: 0 } even if a backend
     // returns a soft-deleted Node with version > 0.
     let tomb_base = in_memory_store();
+    tomb_base.seed_owner("human:alice").unwrap();
     tomb_base
         .node_put(
             &alice,
@@ -1996,6 +2004,7 @@ fn policy_overlay_enforces_integrity_cas_tombstone_preservation_and_idempotency(
             &[CommitOp::DeleteNode { id: POLICY_TAG_RULES.into(), actor: alice.principal.clone() }],
         )
         .unwrap();
+    tomb_base.seed_owner("human:bob").unwrap();
     let (tomb_probe, tomb_store) = ProbeBackend::wrap(&tomb_base);
     {
         let mut st = tomb_probe.state.lock().unwrap();

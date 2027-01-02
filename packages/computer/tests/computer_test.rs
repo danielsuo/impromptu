@@ -1797,15 +1797,16 @@ async fn cu5_adapter_and_safety_decision_approval_gate_fail_closed() {
     assert!(err.contains(ERR_APPROVAL_REQUIRED), "{err}");
     let detail: Value = serde_json::from_str(&err[err.find('{').unwrap()..]).unwrap();
 
+    store.seed_owner("human:owner").unwrap();
     // Denied card fails closed.
     let deny_id =
-        create_approval_from_detail(&store, "human:owner", "role:human", &detail).unwrap();
+        create_approval_from_detail(&store, "human:owner", "role:owner", &detail).unwrap();
     resolve_decision_inbox_node(&store, &human_caller(), &deny_id, Some("deny"), false).unwrap();
     assert!(mgr.handle_act(make_req(Some(deny_id)), &ctx).await.is_err());
 
     // Agent-resolved card is rejected.
     let ap_id =
-        create_approval_from_detail(&store, "agent:worker", "role:human", &detail).unwrap();
+        create_approval_from_detail(&store, "agent:worker", "role:owner", &detail).unwrap();
     let agent_caller = Caller::from_external("agent:worker").unwrap();
     assert!(resolve_decision_inbox_node(&store, &agent_caller, &ap_id, Some("approve"), false).is_err());
 
@@ -1835,7 +1836,8 @@ async fn cu5_adapter_and_safety_decision_approval_gate_fail_closed() {
         .unwrap_err();
     let h_detail: Value = serde_json::from_str(&h_ch_err[h_ch_err.find('{').unwrap()..]).unwrap();
     let h_id =
-        create_approval_from_detail(&store, "human:alice", "role:human", &h_detail).unwrap();
+        create_approval_from_detail(&store, "human:alice", "role:owner", &h_detail).unwrap();
+    store.seed_owner("human:alice").unwrap();
     let alice = Caller::from_external("human:alice").unwrap();
     resolve_decision_inbox_node(&store, &alice, &h_id, Some("approve"), false).unwrap();
     let mut approved_host = host_args;
@@ -1861,7 +1863,7 @@ async fn cu5_adapter_and_safety_decision_approval_gate_fail_closed() {
         .unwrap_err();
     let h2_detail: Value = serde_json::from_str(&h2_err[h2_err.find('{').unwrap()..]).unwrap();
     let h2_id =
-        create_approval_from_detail(&store, "human:alice", "role:human", &h2_detail).unwrap();
+        create_approval_from_detail(&store, "human:alice", "role:owner", &h2_detail).unwrap();
     resolve_decision_inbox_node(&store, &alice, &h2_id, Some("approve"), false).unwrap();
     policy.update_host(false, impromptu_computer::ComputerHostConfig::default());
     fresh_host.approval_id = Some(h2_id);
@@ -1929,7 +1931,6 @@ async fn multi_user_safety_confirmation_and_scoped_agent_read_require_active_own
     // Bind computer_policy's Store handle through a principal-bound agent:worker session
     // with an RBAC ReadAuthorizer (store_members is readable; owner_only cards are hidden).
     let server_auth = StoreServerAuth::unarmed()
-        .with_multi_user(true)
         .with_read_authorizer(Arc::new(ScopedAgentReadAuthorizer));
     let agent_store = StoreSessionAuth::for_principal(server_auth, "agent:worker")
         .unwrap()
@@ -2117,7 +2118,7 @@ async fn safety_decision_prompt_orders_fields_marks_truncation_and_matches_wire_
     );
 
     let ap_id =
-        create_approval_from_detail(&store, "agent:worker", "role:human", &detail).unwrap();
+        create_approval_from_detail(&store, "agent:worker", "role:owner", &detail).unwrap();
     assert_eq!(
         detail["canonical_metadata"]["args"]["safety_decision"]["explanation"],
         expl_a
@@ -2167,6 +2168,7 @@ async fn safety_decision_prompt_orders_fields_marks_truncation_and_matches_wire_
         shown_args
     );
 
+    store.seed_owner(&alice.principal).unwrap();
     resolve_decision_inbox_node(&store, &alice, &ap_id, Some("approve"), false).unwrap();
     mutated_args["approval_id"] = json!(ap_id);
     assert!(policy
@@ -2202,7 +2204,7 @@ async fn safety_decision_prompt_orders_fields_marks_truncation_and_matches_wire_
             .unwrap_err(),
     );
     let t_id =
-        create_approval_from_detail(&store, "agent:worker", "role:human", &t_detail).unwrap();
+        create_approval_from_detail(&store, "agent:worker", "role:owner", &t_detail).unwrap();
     let t_prompt = t_detail["canonical_prompt"].as_str().unwrap();
     assert!(!t_prompt.contains(secret));
     assert_eq!(
@@ -2307,7 +2309,7 @@ async fn safety_decision_prompt_orders_fields_marks_truncation_and_matches_wire_
                 .await
                 .unwrap_err(),
         );
-        let id = create_approval_from_detail(&store, "human:alice", "role:human", &d)
+        let id = create_approval_from_detail(&store, "human:alice", "role:owner", &d)
             .unwrap_or_else(|e| panic!("{label}: {e}"));
         let d_prompt = d["canonical_prompt"].as_str().unwrap();
         assert!(d_prompt.chars().count() <= MAX_COMPUTER_APPROVAL_PROMPT_CHARS, "{label}");

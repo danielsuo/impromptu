@@ -312,6 +312,7 @@ fn summarize_store_usage_groups_and_filters_by_source() {
 #[test]
 fn active_agents_now_and_per_slot_by_source_respect_live_status_and_5m_window() {
     let dir = TempDir::new().unwrap();
+    impromptu_store::seed_store_owner_path(dir.path().join("store.db"), "human:owner").unwrap();
     let store = open_store_path(dir.path().join("store.db")).unwrap();
     ensure_usage_events_tables(&store).unwrap();
     let caller = Caller::new("human:owner");
@@ -2115,6 +2116,12 @@ fn scoped_rpc_worker_principal_ingests_and_queries_legacy_store_without_caller_s
     let open_params = || StoreOpenParams {
         target: ":memory:".into(),
         ..Default::default()
+    };
+    let _keep_seeded = {
+        use impromptu_store::StoreServerOpener;
+        let opened = opener.open(&open_params()).unwrap();
+        impromptu_store::seed_store_owner(opened.backend.as_ref(), "human:owner").unwrap();
+        opened
     };
     let owner_tok = mint_store_auth_token(&secret, Some(scope), "human:owner").unwrap();
     let owner_store = Store::from_backend(Arc::new(

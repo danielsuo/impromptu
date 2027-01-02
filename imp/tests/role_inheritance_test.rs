@@ -223,6 +223,7 @@ fn wire_store_skills_prompt_model_fallbacks_validation_and_role_precedence() {
     let db_r = dir.path().join("restart_w.db");
     let tp_r = dir.path().join("restart_w.toml");
     fs::write(&tp_r, format!("[store]\npath=\"{}\"\nrole=\"worker\"\n", db_r.display())).unwrap();
+    impromptu_store::seed_store_owner_path(&db_r, "human:owner").unwrap();
     let st = impromptu_store::open_store_path(&db_r).unwrap();
     impromptu_swarm::actor_upsert(
         &st,

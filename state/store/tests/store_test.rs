@@ -537,6 +537,7 @@ async fn multi_store_config_tools_routing_and_watcher_isolation() {
 #[tokio::test]
 async fn watcher_skips_supervisor_targeted_events_even_with_wildcard() {
     let st = impromptu_store::in_memory_store();
+    st.seed_owner("human:ui").unwrap();
     let ui = Caller::new("human:ui");
     let lead_caller = Caller::new("lead");
     let lead_filter = StoreWatchFilter {
@@ -1747,7 +1748,7 @@ async fn store_watcher_mid_turn_steers_preview_dedups_cursor_and_preserves_urgen
     let w1 = Caller::new("agent:w1");
     let is_ctrl = |ev: &StoreEvent| ev.kind == "shutdown";
     let base = st.head_seq().unwrap();
-    let e_self = st.emit_event(&w1, "node.put", "agent:w1", Some(json!({}))).unwrap();
+    let e_self = st.backend().commit(&[], &[impromptu_store::CommitOp::EmitEvent { kind: "node.put".into(), actor: "agent:w1".into(), target: "agent:w1".into(), payload: json!({}) }]).unwrap().events.remove(0);
     let e_noise = st.emit_event(&lead, "message", "agent:other", Some(json!({}))).unwrap();
     let e_msg = st.emit_event(&lead, "message", "agent:w1", Some(json!({}))).unwrap();
     let e_shut = st.emit_event(&lead, "shutdown", "agent:w1", Some(json!({}))).unwrap();
@@ -2636,7 +2637,6 @@ fn m0_2_multi_user_store_rejects_omitted_bare_human_and_owner_preserves_store_an
     };
 
     let exercise_multi_user = |store: Store, label: &str| {
-        assert!(store.is_multi_user().unwrap(), "{label}: expected multi_user=true");
         let alice = Caller::human("alice").unwrap();
         let bob = Caller::human("bob").unwrap();
 
@@ -2657,7 +2657,7 @@ fn m0_2_multi_user_store_rejects_omitted_bare_human_and_owner_preserves_store_an
             "{label}: expected PermissionDenied for omitted actor, got {omitted_err:?}"
         );
 
-        for bad_caller in [OMITTED_ACTOR, "", "human", DEFAULT_HUMAN_PRINCIPAL] {
+        for bad_caller in [OMITTED_ACTOR, "", "human"] {
             let err = store
                 .commit_as(
                     &Caller::raw(bad_caller),
@@ -2693,23 +2693,25 @@ fn m0_2_multi_user_store_rejects_omitted_bare_human_and_owner_preserves_store_an
             matches!(direct_omitted, CommitError::PermissionDenied(_)),
             "{label}: expected PermissionDenied on direct backend commit, got {direct_omitted:?}"
         );
-        let direct_owner = store
+        // ADR 0001: exact `human:owner` is a valid canonical actor string (not a
+        // special-cased sentinel); bare `"human"` is still rejected.
+        let direct_bare = store
             .backend()
             .commit_with_meta(
-                DEFAULT_HUMAN_PRINCIPAL,
+                "human",
                 &[],
                 &[CommitOp::PutNode {
-                    id: Some("n-direct-owner".into()),
+                    id: Some("n-direct-bare".into()),
                     tags: vec!["note".into()],
-                    owner: DEFAULT_HUMAN_PRINCIPAL.into(),
+                    owner: "human".into(),
                     body: json!({}),
                 }],
                 &CommitMeta::default(),
             )
             .unwrap_err();
         assert!(
-            matches!(direct_owner, CommitError::PermissionDenied(_)),
-            "{label}: expected PermissionDenied on direct owner commit, got {direct_owner:?}"
+            matches!(direct_bare, CommitError::PermissionDenied(_)),
+            "{label}: expected PermissionDenied on direct bare human commit, got {direct_bare:?}"
         );
 
         // 2. Internal "store" commits and canonical human:alice / human:bob commits succeed.
@@ -2777,15 +2779,11 @@ fn m0_2_multi_user_store_rejects_omitted_bare_human_and_owner_preserves_store_an
 
     // Unhooked & hooked MemoryBackend.
     exercise_multi_user(
-        Store::from_backend_unhooked(Arc::new(MemoryBackend::new()))
-            .with_multi_user(true)
-            .unwrap(),
+        Store::from_backend_unhooked(Arc::new(MemoryBackend::new())),
         "memory-unhooked",
     );
     exercise_multi_user(
-        Store::from_backend(Arc::new(MemoryBackend::new()))
-            .with_multi_user(true)
-            .unwrap(),
+        Store::from_backend(Arc::new(MemoryBackend::new())),
         "memory-hooked",
     );
 
@@ -2794,22 +2792,17 @@ fn m0_2_multi_user_store_rejects_omitted_bare_human_and_owner_preserves_store_an
     {
         use impromptu_store::SqliteBackend;
         exercise_multi_user(
-            Store::from_backend_unhooked(Arc::new(SqliteBackend::open_in_memory().unwrap()))
-                .with_multi_user(true)
-                .unwrap(),
+            Store::from_backend_unhooked(Arc::new(SqliteBackend::open_in_memory().unwrap())),
             "sqlite-unhooked",
         );
         exercise_multi_user(
-            Store::from_backend(Arc::new(SqliteBackend::open_in_memory().unwrap()))
-                .with_multi_user(true)
-                .unwrap(),
+            Store::from_backend(Arc::new(SqliteBackend::open_in_memory().unwrap())),
             "sqlite-hooked",
         );
     }
 
     // 3. SingleUser parity: default human:owner and omitted-actor commits still succeed identically.
     let single = impromptu_store::in_memory_store();
-    assert!(!single.is_multi_user().unwrap());
     single
         .commit_as(
             &Caller::human_owner(),
@@ -2834,8 +2827,7 @@ fn m0_2_multi_user_store_rejects_omitted_bare_human_and_owner_preserves_store_an
                 body: json!({ "solo": 2 }),
             }],
         )
-        .expect("SingleUser direct backend omitted-actor commit must keep working");
-    assert_eq!(single.node_get("solo-2").unwrap().unwrap().owner, DEFAULT_HUMAN_PRINCIPAL);
+        .expect_err("ADR 0001: direct backend omitted-actor commit must fail closed");
     for (idx, empty_caller) in ["", OMITTED_ACTOR, "human"].into_iter().enumerate() {
         let id = format!("solo-meta-{idx}");
         let err = single
@@ -2855,201 +2847,6 @@ fn m0_2_multi_user_store_rejects_omitted_bare_human_and_owner_preserves_store_an
         assert!(matches!(err, CommitError::PermissionDenied(_)), "{empty_caller:?}: {err:?}");
         assert!(single.node_get(&id).unwrap().is_none());
     }
-
-    // 4. set_multi_user is idempotent (no redundant commit/head_seq bump), preserves
-    //    unrelated store:meta fields, and keeps tenancy.mode consistent across transitions.
-    let meta_store = impromptu_store::in_memory_store();
-    let initial_events = meta_store.events_since(0, None).unwrap().len();
-    assert!(!meta_store.set_multi_user(false).unwrap());
-    assert_eq!(meta_store.events_since(0, None).unwrap().len(), initial_events);
-    meta_store
-        .commit_as(
-            &Caller::store(),
-            &[],
-            &[CommitOp::PutNode {
-                id: Some("store:meta".into()),
-                tags: vec!["kind:policy".into()],
-                owner: "store".into(),
-                body: json!({
-                    "profile": "personal",
-                    "display_name": "Team Workspace",
-                    "tenancy": { "mode": "single_user", "note": "keep" }
-                }),
-            }],
-        )
-        .unwrap();
-    assert!(meta_store.set_multi_user(true).unwrap());
-    assert!(meta_store.is_multi_user().unwrap());
-    let meta = meta_store.node_get("store:meta").unwrap().unwrap();
-    assert_eq!(meta.body["profile"], "shared");
-    assert_eq!(meta.body["display_name"], "Team Workspace");
-    assert_eq!(meta.body["tenancy"]["mode"], "multi_user");
-    assert_eq!(meta.body["tenancy"]["note"], "keep");
-    let after_enable = meta_store.events_since(0, None).unwrap().len();
-    assert!(!meta_store.set_multi_user(true).unwrap());
-    assert_eq!(meta_store.events_since(0, None).unwrap().len(), after_enable);
-    assert!(meta_store.set_multi_user(false).unwrap());
-    assert!(!meta_store.is_multi_user().unwrap());
-    let meta_after = meta_store.node_get("store:meta").unwrap().unwrap();
-    assert_eq!(meta_after.body["profile"], "personal");
-    assert_eq!(meta_after.body["display_name"], "Team Workspace");
-    assert_eq!(meta_after.body["tenancy"]["mode"], "single_user");
-    assert_eq!(meta_after.body["tenancy"]["note"], "keep");
-
-    // 5. Fault-injection: store:meta read errors fail closed on unhooked/hooked commits and
-    //    set_multi_user (never clobbering sibling fields), set_multi_user enforces NodeVersion CAS,
-    //    and canonical commits perform zero store:meta reads.
-    struct FaultyMetaBackend {
-        inner: MemoryBackend,
-        fail_meta_reads: std::sync::atomic::AtomicUsize,
-        meta_reads: std::sync::atomic::AtomicUsize,
-        bump_meta_before_commit: std::sync::atomic::AtomicBool,
-        saw_meta_cas: std::sync::atomic::AtomicBool,
-    }
-    impl impromptu_store::StoreBackend for FaultyMetaBackend {
-        fn ensure_table(&self, schema: &impromptu_store::TableSchema) -> Result<(), String> {
-            self.inner.ensure_table(schema)
-        }
-        fn commit(
-            &self,
-            pre: &[impromptu_store::Precondition],
-            ops: &[CommitOp],
-        ) -> Result<impromptu_store::CommitResult, CommitError> {
-            use std::sync::atomic::Ordering;
-            if pre.iter().any(|p| matches!(p, impromptu_store::Precondition::NodeVersion { id, .. } if id == "store:meta")) {
-                self.saw_meta_cas.store(true, Ordering::SeqCst);
-                if self.bump_meta_before_commit.swap(false, Ordering::SeqCst) {
-                    self.inner.commit(
-                        &[],
-                        &[CommitOp::PutNode {
-                            id: Some("store:meta".into()),
-                            tags: vec!["kind:policy".into()],
-                            owner: STORE_PRINCIPAL.into(),
-                            body: json!({ "profile": "personal", "display_name": "Concurrent" }),
-                        }],
-                    )?;
-                }
-            }
-            self.inner.commit(pre, ops)
-        }
-        fn read(
-            &self,
-            req: impromptu_store::StoreRead,
-        ) -> Result<impromptu_store::StoreReadResult, String> {
-            use std::sync::atomic::Ordering;
-            if matches!(&req, impromptu_store::StoreRead::Node { id } if id == "store:meta") {
-                self.meta_reads.fetch_add(1, Ordering::SeqCst);
-                let mut cur = self.fail_meta_reads.load(Ordering::SeqCst);
-                while cur > 0 {
-                    match self.fail_meta_reads.compare_exchange(
-                        cur,
-                        cur - 1,
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
-                    ) {
-                        Ok(_) => return Err("injected store:meta read failure".into()),
-                        Err(next) => cur = next,
-                    }
-                }
-            }
-            self.inner.read(req)
-        }
-        fn subscribe(&self, handles: &[impromptu_store::Handle]) -> impromptu_store::StoreSubscription {
-            self.inner.subscribe(handles)
-        }
-        fn subscribe_all(&self) -> impromptu_store::StoreSubscription {
-            self.inner.subscribe_all()
-        }
-    }
-
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    let faulty = Arc::new(FaultyMetaBackend {
-        inner: MemoryBackend::new(),
-        fail_meta_reads: AtomicUsize::new(0),
-        meta_reads: AtomicUsize::new(0),
-        bump_meta_before_commit: AtomicBool::new(false),
-        saw_meta_cas: AtomicBool::new(false),
-    });
-    let unhooked = Store::from_backend_unhooked(faulty.clone());
-    let hooked = Store::from_backend(faulty.clone());
-    unhooked
-        .commit_as(
-            &Caller::store(),
-            &[],
-            &[CommitOp::PutNode {
-                id: Some("store:meta".into()),
-                tags: vec!["kind:policy".into()],
-                owner: STORE_PRINCIPAL.into(),
-                body: json!({ "profile": "personal", "display_name": "Preserve Me" }),
-            }],
-        )
-        .unwrap();
-
-    // Canonical human:alice commits perform zero store:meta reads on both unhooked and hooked Store.
-    faulty.meta_reads.store(0, Ordering::SeqCst);
-    let alice = Caller::human("alice").unwrap();
-    for (st, id) in [(&unhooked, "canon-u"), (&hooked, "canon-h")] {
-        st.commit_as(
-            &alice,
-            &[],
-            &[CommitOp::PutNode {
-                id: Some(id.into()),
-                tags: vec!["note".into()],
-                owner: OMITTED_ACTOR.into(),
-                body: json!({ "ok": true }),
-            }],
-        )
-        .unwrap();
-    }
-    assert_eq!(faulty.meta_reads.load(Ordering::SeqCst), 0);
-
-    // Transient store:meta read error fails closed on omitted / human:owner commits (unhooked & hooked).
-    for (st, id) in [(&unhooked, "fail-u"), (&hooked, "fail-h")] {
-        faulty.fail_meta_reads.store(1, Ordering::SeqCst);
-        let err = st
-            .commit_as(
-                &Caller::raw(DEFAULT_HUMAN_PRINCIPAL),
-                &[],
-                &[CommitOp::PutNode {
-                    id: Some(id.into()),
-                    tags: vec!["note".into()],
-                    owner: DEFAULT_HUMAN_PRINCIPAL.into(),
-                    body: json!({}),
-                }],
-            )
-            .unwrap_err();
-        assert!(matches!(err, CommitError::Backend(_)), "expected Backend error, got {err:?}");
-        assert!(unhooked.node_get(id).unwrap().is_none());
-    }
-    faulty.fail_meta_reads.store(1, Ordering::SeqCst);
-    let infer_err = unhooked
-        .commit(
-            &[],
-            &[CommitOp::PutNode {
-                id: Some("fail-omitted".into()),
-                tags: vec!["note".into()],
-                owner: OMITTED_ACTOR.into(),
-                body: json!({}),
-            }],
-        )
-        .unwrap_err();
-    assert!(matches!(infer_err, CommitError::Backend(_)), "{infer_err:?}");
-
-    // set_multi_user propagates read error without clobbering existing sibling fields.
-    faulty.fail_meta_reads.store(1, Ordering::SeqCst);
-    let set_err = unhooked.set_multi_user(true).unwrap_err();
-    assert!(matches!(set_err, CommitError::Backend(_)), "{set_err:?}");
-    let untouched = unhooked.node_get("store:meta").unwrap().unwrap();
-    assert_eq!(untouched.body["profile"], "personal");
-    assert_eq!(untouched.body["display_name"], "Preserve Me");
-
-    // set_multi_user uses NodeVersion CAS and retries cleanly to preserve concurrent updates.
-    faulty.bump_meta_before_commit.store(true, Ordering::SeqCst);
-    assert!(unhooked.set_multi_user(true).unwrap());
-    assert!(faulty.saw_meta_cas.load(Ordering::SeqCst));
-    let merged = unhooked.node_get("store:meta").unwrap().unwrap();
-    assert_eq!(merged.body["profile"], "shared");
-    assert_eq!(merged.body["display_name"], "Concurrent");
 
     // 6. SQLite: empty/OMITTED_ACTOR/bare-human callers rejected + malformed store:meta JSON fails closed.
     #[cfg(feature = "sqlite")]
@@ -3077,29 +2874,6 @@ fn m0_2_multi_user_store_rejects_omitted_bare_human_and_owner_preserves_store_an
             assert!(matches!(err, CommitError::PermissionDenied(_)), "{empty_caller:?}: {err:?}");
             assert!(sq_store.node_get(&id).unwrap().is_none());
         }
-        assert!(sq_store.set_multi_user(true).unwrap());
-        let raw_conn = rusqlite::Connection::open(&db).unwrap();
-        raw_conn
-            .execute(
-                "UPDATE nodes SET body = '{not-json' WHERE id = 'store:meta'",
-                [],
-            )
-            .unwrap();
-        drop(raw_conn);
-        let err = sq
-            .commit(
-                &[],
-                &[CommitOp::PutNode {
-                    id: Some("sq-corrupt-nope".into()),
-                    tags: vec!["note".into()],
-                    owner: OMITTED_ACTOR.into(),
-                    body: json!({}),
-                }],
-            )
-            .unwrap_err();
-        assert!(matches!(err, CommitError::Backend(_)), "expected Backend error, got {err:?}");
-        assert!(sq_store.node_get("sq-corrupt-nope").unwrap().is_none());
-        assert!(sq_store.is_multi_user().is_err());
     }
 }
 } // mod local_first_sync_tests
@@ -4017,7 +3791,7 @@ fn m2_1_protected_writes_multi_user_narrows_privilege_and_enforces_self_pk() {
     use serde_json::json;
     use std::collections::BTreeMap;
 
-    let store = in_memory_store().with_multi_user(true).unwrap();
+    let store = in_memory_store();
     let sc = Caller::store();
     let alice = Caller::human("alice").unwrap();
     let bob = Caller::human("bob").unwrap();
@@ -4340,8 +4114,9 @@ fn m2_1_protected_writes_multi_user_narrows_privilege_and_enforces_self_pk() {
         assert!(matches!(sm_err, CommitError::PermissionDenied(_)), "{}: {sm_err:?}", who.principal);
     }
 
-    // 6. SingleUser parity: local human retains full write privilege without store_members.
+    // 6. ADR 0001: solo human requires a rostered `store_members` owner row (S = 1).
     let solo = in_memory_store();
+    impromptu_store::seed_store_owner(solo.backend().as_ref(), "human:bob").unwrap();
     solo.commit_as(
         &bob,
         &[],
@@ -4364,7 +4139,7 @@ fn m2_1_r1_protected_writes_monotonic_privilege_store_members_and_self_target() 
     use serde_json::json;
     use std::collections::BTreeMap;
 
-    let store = in_memory_store().with_multi_user(true).unwrap();
+    let store = in_memory_store();
     let sc = Caller::store();
     let alice = Caller::human("alice").unwrap();
     let bob = Caller::human("bob").unwrap();
@@ -4604,7 +4379,7 @@ fn m2_2a_rejects_silent_store_members_and_edge_exists_owner_only_probe() {
     use impromptu_store::{in_memory_store, CommitError, CommitOp, Handle, Precondition};
     use std::collections::BTreeMap;
 
-    let store = in_memory_store().with_multi_user(true).unwrap();
+    let store = in_memory_store();
     let sc = Caller::store();
     let alice = Caller::human("alice").unwrap();
     let carol = Caller::human("carol").unwrap();
@@ -4835,7 +4610,7 @@ fn m2_2a_rejects_silent_store_members_and_edge_exists_owner_only_probe() {
             payload: json!({}),
         }],
     )
-    .expect("SingleUser raw node.put parity");
+    .expect_err("ADR 0001: raw node.put rejected uniformly for agents");
 }
 
 #[tokio::test]
@@ -6045,7 +5820,6 @@ mod cas_and_policy_guards {
             )
             .unwrap();
         let store = Store::from_backend(Arc::clone(&inner) as Arc<dyn StoreBackend>);
-        store.set_multi_user(true).unwrap();
 
         let roster = BTreeSet::from(["dana".to_string(), "alice".to_string()]);
         let meta = json!({});
@@ -6086,7 +5860,6 @@ mod cas_and_policy_guards {
                 caller: "human:dana",
                 is_system: false,
                 is_store_owner: true,
-                multi_user_cfg: true,
                 roster_humans: &roster,
                 meta: &meta,
                 state,
@@ -6160,7 +5933,6 @@ mod cas_and_policy_guards {
                         caller: &ctx.caller.principal,
                         is_system: ctx.caller.principal == STORE_PRINCIPAL,
                         is_store_owner: ctx.auth.privilege == CommitPrivilege::Owner,
-                        multi_user_cfg: ctx.auth.multi_user,
                         roster_humans: &self.0,
                         meta: &meta,
                         state,
@@ -6258,6 +6030,7 @@ mod cas_and_policy_guards {
 
     async fn assert_padded_create_only_cas_blocked(backend: Arc<dyn StoreBackend>) {
         let store = Store::from_backend(Arc::clone(&backend));
+        store.seed_owner("human:alice").unwrap();
         let alice = Caller::human("alice").unwrap();
         let w1 = Caller::agent("w1").unwrap();
 
@@ -6655,6 +6428,8 @@ mod cas_and_policy_guards {
         let alice = Caller::human("alice").unwrap();
         let w1 = Caller::agent("w1").unwrap();
         let (be, store, probe) = setup_untrimmed(false, true, true);
+        impromptu_store::seed_store_owner(store.backend().as_ref(), "human:alice").unwrap();
+        let _ = be.take_attempts();
 
         // Deduplicates [" n1 "@0, "n1"@0, "\tn1\n"@0] and recorded "n1"@0 into one trimmed pin.
         probe.configure(&["node:n1", "node: n1 "], |_, _| Ok(()));
@@ -7149,6 +6924,8 @@ mod cas_and_policy_guards {
         // Verify StoreHooks keeps " k1 " and "k1" TableVersion pins distinct while forwarding
         // trimmed NodeVersion alongside the raw-precondition request_hash.
         let (be, store, probe) = setup_untrimmed(false, true, true);
+        impromptu_store::seed_store_owner(store.backend().as_ref(), "human:alice").unwrap();
+        let _ = be.take_attempts();
         be.inner.ensure_table_spec(&kv_spec).unwrap();
         be.inner
             .commit(
@@ -7160,6 +6937,7 @@ mod cas_and_policy_guards {
                 ],
             )
             .unwrap();
+        let _ = be.take_attempts();
         probe.configure(&["table:kv_pad?pk=k1", "table:kv_pad?pk=%20k1%20", "node:d1"], |_, _| {
             Ok(())
         });
@@ -7451,7 +7229,7 @@ mod m2_2a25_store_auth_tests {
                     &[],
                     &[tool_put("human:owner", &format!("tool:su-{create_empty}"))],
                 )
-                .unwrap();
+                .unwrap_err();
         }
 
         // Populate store_members (no store:meta, no CommitAuthResolver).
@@ -7723,14 +7501,14 @@ mod m2_2a25_store_auth_tests {
                 keys.lock().unwrap().clear();
                 pw.validate_commit_async(who, &[], &[tool_put(who, "tool:su")], &empty_tags, &sf)
                     .await
-                    .expect("SingleUser human allowed");
+                    .expect_err("ADR 0001: unrostered human denied at S = 0");
                 let got = keys.lock().unwrap().clone();
                 assert_eq!(
                     table_keys(&got),
                     vec!["table:store_members?limit=1"],
                     "empty={create_empty} who={who} got={got:?}"
                 );
-                assert!(!got.contains(&format!("node:{who}")), "got={got:?}");
+                assert_eq!(got.contains(&format!("node:{who}")), who != "human:owner", "got={got:?}");
             }
         }
 
@@ -8133,14 +7911,13 @@ mod m2_2a64_store_members_guard_tests {
         }
     }
 
-    fn attach_static_resolver(store: &Store, multi_user: bool, privilege: CommitPrivilege) {
+    fn attach_static_resolver(store: &Store, _multi_user: bool, privilege: CommitPrivilege) {
         store
             .hooks()
             .unwrap()
             .mutate_context(move |ctx| {
                 ctx.extensions.insert(CommitAuthResolver::new(move |_, p| {
                     Ok(Some(CommitCallerAuth {
-                        multi_user,
                         privilege,
                         provenance: Some(if privilege == CommitPrivilege::Owner {
                             CommitProvenance::Directive
@@ -8431,7 +8208,7 @@ mod m2_2a64_store_members_guard_tests {
                 let auth = resolve_store_members_caller_auth(store.backend().as_ref(), "human:bob")
                     .unwrap()
                     .expect("store remains populated dynamic multi-user");
-                assert!(auth.multi_user && auth.privilege == CommitPrivilege::Admin);
+                assert_eq!(auth.privilege, CommitPrivilege::Admin);
             }
         }
     }

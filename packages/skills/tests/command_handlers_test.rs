@@ -124,6 +124,7 @@ async fn skills_add_list_remove_via_command_executor() {
         CommandProcessOutcome::Failed { ref code, .. } if code == E_APPROVAL_REQUIRED
     ));
 
+    store.seed_owner(&human.principal).unwrap();
     // 2. Reject path traversal and invalid skill name before touching Store.
     queue_command(
         &store,
@@ -928,6 +929,10 @@ async fn m2_2a29_ec1_skills_multi_user_roles_revocation_and_single_user_parity()
 
     // SingleUser parity + backend read errors.
     let h_solo = SkillsHarness::new();
+    assert_add_remove(&h_solo, "solo-unseeded-alice", "human:alice", false).await;
+    assert_add_remove(&h_solo, "solo-unseeded-owner", "human:owner", false).await;
+    h_solo.store.seed_owner("human:alice").unwrap();
+    h_solo.store.seed_owner("human:owner").unwrap();
     assert_add_remove(&h_solo, "solo-alice", "human:alice", true).await;
     assert_add_remove(&h_solo, "solo-owner", "human:owner", true).await;
     for (idx, rev_tag) in REVOKED_TAG_VARIANTS.iter().enumerate() {
@@ -965,13 +970,11 @@ async fn m2_2a29_ec1_skills_multi_user_roles_revocation_and_single_user_parity()
     );
     h_solo.overlay.set_fail_store_members(None);
 
+    // ADR 0001: store:meta is no longer read for tenancy; rostered owner proceeds.
     h_solo
         .overlay
         .set_node_override(STORE_META_NODE_ID, NodeOverride::Err("meta boom".into()));
-    assert_eq!(
-        add_handler.execute(&ctx, params.clone()).await.unwrap_err().code,
-        E_APPROVAL_REQUIRED
-    );
+    assert!(add_handler.execute(&ctx, params.clone()).await.is_ok());
     h_solo.overlay.clear_node_override(STORE_META_NODE_ID);
 
     h_solo
@@ -1407,6 +1410,7 @@ async fn m2_2a29_ec3_skills_provenance_tampering_pinning_and_pagination() {
                 &CommitMeta::default(),
             )
             .expect("late tamper");
+        h.store.seed_owner("human:alice").unwrap();
         assert!(handler
             .execute(&h.direct_ctx("cmd:page-ok", OP_SKILLS_ADD), params.clone())
             .await

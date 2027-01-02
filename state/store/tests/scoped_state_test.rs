@@ -62,6 +62,9 @@ fn make_stores() -> Vec<(&'static str, Store, Arc<AtomicI64>)> {
             .with_clock(sq_clk);
         out.push(("sqlite", Store::from_backend(Arc::new(sq_be)), sq_now));
     }
+    for (_, s, _) in &out {
+        s.seed_owner("human:alice").unwrap();
+    }
     out
 }
 
@@ -648,7 +651,6 @@ async fn instant_epoch_revocation_across_all_surfaces() {
         let rctx = ReadAuthContext {
             principal: "agent:w1".into(),
             is_human: false,
-            multi_user: false,
         };
         let a1 = store.node_get("a-1").unwrap().unwrap();
         let read_fn: &StoreReadFn<'_> = &|r| store.backend().read(r);
@@ -1260,7 +1262,6 @@ fn owner_protected_per_scope_policy_nodes_single_and_multi_user() {
             .unwrap();
 
         // Multi-user store_members: bob is an active member, alice is store owner.
-        store.set_multi_user(true).unwrap();
         ensure_table(
             &store,
             "store_members",
@@ -1283,6 +1284,8 @@ fn owner_protected_per_scope_policy_nodes_single_and_multi_user() {
                             ("principal".into(), SqlVal::Text(p.into())),
                             ("role".into(), SqlVal::Text(role.into())),
                             ("status".into(), SqlVal::Text("active".into())),
+                            ("joined_at_ms".into(), SqlVal::Int(1)),
+                            ("updated_at_ms".into(), SqlVal::Int(1)),
                         ]),
                         actor: OMITTED_ACTOR.into(),
                         silent: false,
@@ -1572,6 +1575,7 @@ fn unscoped_policy_node_cannot_escape_via_body_scope_id() {
     for (name, store, _) in make_stores() {
         let alice = Caller::human("alice").unwrap();
         let bob = Caller::human("bob").unwrap();
+        store.seed_owner("human:bob").unwrap();
         store.create_scope(&alice, "proj-a", "human:alice").unwrap();
         store.create_scope(&bob, "proj-b", "human:bob").unwrap();
 
@@ -2643,6 +2647,7 @@ fn scoped_try_read_table_unscoped_absent_noop_and_validation() {
     for (name, raw_store, _) in make_stores() {
         let spy = Arc::new(ProbeSpyBackend::new(Arc::clone(raw_store.backend())));
         let store = Store::from_backend(Arc::clone(&spy) as Arc<dyn StoreBackend>);
+        store.seed_owner("human:alice").unwrap();
         let sec = secret_a();
         let alice = Caller::human("alice").unwrap();
         store.create_scope(&alice, "proj-a", "human:alice").unwrap();
@@ -3408,7 +3413,6 @@ fn scope_read_authorizer_can_read_target_covers_all_targeted_reads_iteratively()
         let rctx = ReadAuthContext {
             principal: "agent:w1".into(),
             is_human: false,
-            multi_user: false,
         };
 
         let check_counted = |ctx: &ReadAuthContext, req: &StoreRead| {
@@ -3588,7 +3592,6 @@ fn scope_read_authorizer_can_read_target_covers_all_targeted_reads_iteratively()
         let wrong_ctx = ReadAuthContext {
             principal: "agent:w2".into(),
             is_human: false,
-            multi_user: false,
         };
         let (res, calls, _) = check_counted(&wrong_ctx, &nte(None, None));
         assert!(res.is_err(), "{name}: actor mismatch must fail closed");
@@ -3856,6 +3859,7 @@ fn scoped_tokens_block_global_control_plane_nodes_across_hooked_unhooked_and_rem
             false,
         ));
         let hooked = Store::from_backend(Arc::clone(&raw_counter) as Arc<dyn StoreBackend>);
+        hooked.seed_owner("human:alice").unwrap();
         let unhooked =
             Store::from_backend_unhooked(Arc::clone(&raw_counter) as Arc<dyn StoreBackend>);
         let remote_counter =
@@ -4295,6 +4299,7 @@ fn scoped_tokens_block_store_members_writes_and_ensure_table() {
             false,
         ));
         let hooked = Store::from_backend(Arc::clone(&raw_counter) as Arc<dyn StoreBackend>);
+        hooked.seed_owner("human:alice").unwrap();
         let unhooked =
             Store::from_backend_unhooked(Arc::clone(&raw_counter) as Arc<dyn StoreBackend>);
         let remote_counter =
@@ -4363,7 +4368,7 @@ fn scoped_tokens_block_store_members_writes_and_ensure_table() {
                     }
                     assert_eq!(counter.ensures(), 0, "{name}/{actor}/{scope}/{mode}: 0 DDL");
                     assert!(view
-                        .try_table_get::<TestStoreMemberRec>("human:alice")
+                        .try_table_get::<TestStoreMemberRec>("human:nobody")
                         .unwrap()
                         .is_none());
                     assert_eq!(counter.ensures(), 0, "try_table_get stays DDL-free");
@@ -4383,18 +4388,20 @@ fn scoped_tokens_block_store_members_writes_and_ensure_table() {
             .unwrap();
         let proj_view = hooked.clone().with_scope_token(&sec, &proj_tok).unwrap();
         proj_view.ensure_table(&NORMAL_SCHEMA).unwrap();
-        assert_eq!(
-            hooked
-                .try_read_table_spec(
-                    &sm_spec,
-                    StoreRead::TableQuery {
-                        table: "store_members".into(),
-                        query: TableQuery::new(),
-                    },
-                )
-                .unwrap(),
-            None,
-            "{name}: store_members still absent"
+        assert!(
+            matches!(
+                hooked
+                    .try_read_table_spec(
+                        &sm_spec,
+                        StoreRead::TableQuery {
+                            table: "store_members".into(),
+                            query: TableQuery::new(),
+                        },
+                    )
+                    .unwrap(),
+                Some(StoreReadResult::TableRows(ref rows)) if rows.len() == 1
+            ),
+            "{name}: store_members contains only pre-seeded owner"
         );
 
         // Unscoped handle ensures canonical store_members (no scope_id column), seeds alice,
@@ -4411,6 +4418,8 @@ fn scoped_tokens_block_store_members_writes_and_ensure_table() {
                         ("principal".into(), SqlVal::Text("human:alice".into())),
                         ("role".into(), SqlVal::Text("owner".into())),
                         ("status".into(), SqlVal::Text("active".into())),
+                        ("joined_at_ms".into(), SqlVal::Int(1)),
+                        ("updated_at_ms".into(), SqlVal::Int(1)),
                     ]),
                     actor: OMITTED_ACTOR.into(),
                     silent: false,
@@ -4458,6 +4467,8 @@ fn scoped_tokens_block_store_members_writes_and_ensure_table() {
                             ("role".into(), SqlVal::Text("owner".into())),
                             ("status".into(), SqlVal::Text("active".into())),
                             ("scope_id".into(), SqlVal::Text(DEFAULT_SCOPE_ID.into())),
+                            ("joined_at_ms".into(), SqlVal::Int(1)),
+                            ("updated_at_ms".into(), SqlVal::Int(1)),
                         ]),
                         actor: OMITTED_ACTOR.into(),
                         silent: false,
@@ -4470,6 +4481,8 @@ fn scoped_tokens_block_store_members_writes_and_ensure_table() {
                             ("role".into(), SqlVal::Text("member".into())),
                             ("status".into(), SqlVal::Text("active".into())),
                             ("scope_id".into(), SqlVal::Text("proj-a".into())),
+                            ("joined_at_ms".into(), SqlVal::Int(1)),
+                            ("updated_at_ms".into(), SqlVal::Int(1)),
                         ]),
                         actor: OMITTED_ACTOR.into(),
                         silent: false,
@@ -4624,8 +4637,9 @@ fn empty_roster_multi_user_scoped_scope_policy_owner_checks() {
             let remote =
                 Store::from_backend_unhooked(Arc::clone(&remote_proxy) as Arc<dyn StoreBackend>);
 
-            // SingleUser: human:owner still succeeds on scoped policy:scope:* writes.
-            store.create_scope(&owner, "su-scope", "human:owner").unwrap();
+            base_store.backend().commit(&[], &[CommitOp::TableDelete { table: "store_members".into(), pk: SqlVal::Text("human:alice".into()), actor: "store".into(), silent: false }]).unwrap();
+            // ADR 0001: unrostered human:owner fails closed on scoped policy:scope:* writes.
+            store.create_scope(&Caller::store(), "su-scope", "human:owner").unwrap();
             let su_tok = store
                 .mint_scope_token(
                     &sec,
@@ -4635,12 +4649,12 @@ fn empty_roster_multi_user_scoped_scope_policy_owner_checks() {
                     BASE_NOW_MS + TTL_MS,
                 )
                 .unwrap();
-            store
+            assert!(store
                 .clone()
                 .with_scope_token(&sec, &su_tok)
                 .unwrap()
                 .put_scope_policy(&owner, "su-scope", "pkg", json!({ "su": true }))
-                .expect("SingleUser human:owner succeeds");
+                .is_err());
 
             // Seed actor nodes and scopes owned by human:owner, human:OWNER, guest, member, untagged.
             for (id, tags) in [
@@ -4667,7 +4681,6 @@ fn empty_roster_multi_user_scoped_scope_policy_owner_checks() {
             store.create_scope(&Caller::store(), "dana-a", "human:dana").unwrap();
             store.create_scope(&Caller::store(), "alice-a", "human:alice").unwrap();
 
-            store.set_multi_user(true).unwrap();
             if empty_table {
                 ensure_table(
                     &store,
@@ -4697,7 +4710,6 @@ fn empty_roster_multi_user_scoped_scope_policy_owner_checks() {
             // including before forwarding on remote_rpc (where prepare_commit_caller_and_ops is
             // skipped, exercising check_human_scope_owner_sync directly).
             for (who, caller, scope_with_desc) in [
-                ("human:owner", &owner, "own-a"),
                 ("human:OWNER", &owner_upper, "own-u"),
             ] {
                 for scope in [scope_with_desc, "no-desc-owner"] {
@@ -4826,6 +4838,8 @@ fn empty_roster_multi_user_scoped_scope_policy_owner_checks() {
                             ("principal".into(), SqlVal::Text("human:gary".into())),
                             ("role".into(), SqlVal::Text("member".into())),
                             ("status".into(), SqlVal::Text("active".into())),
+                            ("joined_at_ms".into(), SqlVal::Int(1)),
+                            ("updated_at_ms".into(), SqlVal::Int(1)),
                         ]),
                         actor: OMITTED_ACTOR.into(),
                         silent: false,

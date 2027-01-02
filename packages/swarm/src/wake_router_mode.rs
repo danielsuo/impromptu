@@ -1479,12 +1479,11 @@ mod tests {
             "human:susp",
             "human:rev",
             "human:stranger",
-            "human:owner",
+            "human:OWNER",
             "agent:guest--bot",
             "agent:susp--bot",
             "agent:rev--bot",
             "agent:stranger--bot",
-            "agent:owner--bot",
         ];
         {
             let mut map = entries.lock().unwrap();

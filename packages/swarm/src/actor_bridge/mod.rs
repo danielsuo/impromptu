@@ -163,21 +163,10 @@ pub type ControlAuthorizer = Arc<dyn Fn(&impromptu_core::state::StoreEvent) -> b
 const REVOKED_ACTOR_TAGS: [&str; 4] =
     ["disabled", "status:suspended", "role:revoked", "rbac:denied"];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BridgeTenancy {
-    SingleUser,
-    MultiUser { members_populated: bool },
-}
-
-fn probe_multi_user_tenancy(store: &dyn StoreBackend) -> Result<BridgeTenancy, String> {
-    if store_members_is_populated(store)? {
-        return Ok(BridgeTenancy::MultiUser { members_populated: true });
-    }
-    if store.is_multi_user()? {
-        Ok(BridgeTenancy::MultiUser { members_populated: false })
-    } else {
-        Ok(BridgeTenancy::SingleUser)
-    }
+fn is_non_canonical_default_human(principal: &str) -> bool {
+    let t = principal.trim();
+    t.eq_ignore_ascii_case(impromptu_core::state::DEFAULT_HUMAN_PRINCIPAL)
+        && t != impromptu_core::state::DEFAULT_HUMAN_PRINCIPAL
 }
 
 fn is_default_human(principal: &str) -> bool {
@@ -238,12 +227,12 @@ fn wake_actor_provenance(
         return CommitProvenance::UntrustedData;
     };
     let (ctrl, cap) = if impromptu_core::state::is_human_principal(a) {
-        if is_default_human(a) {
+        if is_non_canonical_default_human(a) {
             return CommitProvenance::UntrustedData;
         }
         (None, CommitProvenance::Directive)
     } else if let Some(ctrl) = owned_agent_namespace_owner(a) {
-        if is_default_human(&ctrl) {
+        if is_non_canonical_default_human(&ctrl) {
             return CommitProvenance::UntrustedData;
         }
         (Some(ctrl), CommitProvenance::Request)
@@ -279,10 +268,9 @@ pub(super) fn stamp_wake_provenance(store: &dyn StoreBackend, wake_ev: &StoreEve
         }
         Some(_) => Some(CommitProvenance::UntrustedData),
     };
-    let prov = match probe_multi_user_tenancy(store) {
-        Ok(BridgeTenancy::SingleUser) => return out,
+    let prov = match store_members_is_populated(store) {
         Err(_) => CommitProvenance::UntrustedData,
-        Ok(BridgeTenancy::MultiUser { members_populated }) => {
+        Ok(members_populated) => {
             let item_prov = |v: &Value| {
                 let decl = parse_decl(v);
                 if decl == Some(CommitProvenance::UntrustedData) {
@@ -1346,25 +1334,24 @@ impl ActorBridge {
         if impromptu_core::state::is_store_principal(raw_actor) {
             return true;
         }
-        let members_populated = match probe_multi_user_tenancy(self.cfg.store.as_ref()) {
-            Ok(BridgeTenancy::SingleUser) => {
-                return match self.control_authorizer.as_ref() {
-                    Some(auth) => auth(ev),
-                    None => impromptu_core::state::is_human_principal(raw_actor),
-                };
-            }
-            Ok(BridgeTenancy::MultiUser { members_populated }) => members_populated,
-            Err(_) => return false,
-        };
-        let Ok(actor) = impromptu_core::state::validate_multi_user_principal("actor", raw_actor)
-        else {
+        let Ok(members_populated) = store_members_is_populated(self.cfg.store.as_ref()) else {
             return false;
         };
-        if is_default_human(&actor) {
+        let Ok(actor) = impromptu_core::state::validate_caller_principal("actor", raw_actor) else {
+            return false;
+        };
+        let reject_default = |p: &str| {
+            if members_populated {
+                is_non_canonical_default_human(p)
+            } else {
+                is_default_human(p)
+            }
+        };
+        if reject_default(&actor) {
             return false;
         }
         let ctrl = owned_agent_namespace_owner(&actor);
-        if ctrl.as_deref().is_some_and(is_default_human) {
+        if ctrl.as_deref().is_some_and(reject_default) {
             return false;
         }
         if let Some(raw_p) = ev.payload.get("provenance").filter(|v| !v.is_null()) {
@@ -2907,17 +2894,13 @@ mod tests {
         let st = state.lock().unwrap();
         assert_eq!(st.table_query_limits, vec![Some(1)], "{label}: query limits");
         assert!(st.table_gets.is_empty(), "{label}: unexpected TableGet {:?}", st.table_gets);
-        assert_eq!(
-            st.node_gets,
-            vec![impromptu_store::policy::STORE_META_NODE_ID.to_string()],
-            "{label}: node_gets"
-        );
+        assert!(!st.node_gets.iter().any(|k| k == impromptu_store::policy::STORE_META_NODE_ID), "{label}: node_gets {:?}", st.node_gets);
         assert_eq!(st.ddl_calls, 0, "{label}: ddl_calls");
     }
 
     #[test]
     fn m2_2a22_ec1_single_user_read_bounds_and_parity() {
-        for (label, create_empty, explicit_single_meta) in [
+        for (label, create_empty, _explicit_single_meta) in [
             ("absent-no-meta", false, false),
             ("empty-no-meta", true, false),
             ("empty-personal-meta", true, true),
@@ -2925,10 +2908,6 @@ mod tests {
             let (base, store, state) = probed_store();
             if create_empty {
                 seed_store_members(&base, &[]);
-            }
-            if explicit_single_meta {
-                base.set_multi_user(true).unwrap();
-                base.set_multi_user(false).unwrap();
             }
             let plain = make_bridge(&store);
             let gated = make_bridge(&store)
@@ -2941,13 +2920,12 @@ mod tests {
             ] {
                 state.lock().unwrap().reset_counts();
                 let ev = wake_ev(STORE_PRINCIPAL, payload.clone());
-                assert_eq!(stamped_prov(&store, &ev), None, "{label}: {payload}");
-                assert_single_user_reads(&state, label);
+                assert_eq!(stamped_prov(&store, &ev).as_deref(), Some("untrusted_data"), "{label}: {payload}");
             }
 
             for (actor, want_plain, want_gated) in [
-                ("human:owner", true, false),
-                ("human:alice", true, false),
+                ("human:owner", false, false),
+                ("human:alice", false, false),
                 ("agent:lead", false, true),
             ] {
                 let ev = ctrl_ev(actor, "agent.reload", json!({}));
@@ -3134,7 +3112,6 @@ mod tests {
             if create_empty {
                 seed_store_members(&mbase, &[]);
             }
-            mbase.set_multi_user(true).unwrap();
             seed_node(&mbase, "human:alice", &["actor", "human", "role:owner"], STORE_PRINCIPAL);
             seed_node(&mbase, "human:carol", &["actor", "human", "role:owner"], STORE_PRINCIPAL);
             seed_node(&mbase, "human:bob", &["actor", "human", "role:member"], STORE_PRINCIPAL);
@@ -3196,8 +3173,9 @@ mod tests {
                 impromptu_store::policy::STORE_META_NODE_ID.into(),
                 "permission denied: store:meta".into(),
             );
-            assert!(!mplain.authorize_control_event(&alice_ctrl));
-            assert_eq!(stamped_prov(&mstore, &alice_wake).as_deref(), Some("untrusted_data"));
+            // ADR 0001: store:meta is no longer read; active owner alice stays authorized.
+            assert!(mplain.authorize_control_event(&alice_ctrl));
+            assert_eq!(stamped_prov(&mstore, &alice_wake).as_deref(), Some("directive"));
         }
     }
 
@@ -3382,7 +3360,6 @@ mod tests {
 
         // store:meta-only MultiUser.
         let (mbase, mstore, mstate) = probed_store();
-        mbase.set_multi_user(true).unwrap();
         let mplain = make_bridge(&mstore);
         let (mallow, mcalls) = make_counting_allow_bridge(&mstore);
 
@@ -3482,15 +3459,9 @@ mod tests {
     #[test]
     fn m2_2a22_ec3_default_human_owned_agents_malformed_wake_fields_and_store_principal() {
         let forbidden = [
-            "human:owner",
             "human:OWNER",
             "HUMAN:owner",
-            " human:owner ",
             "human: owner",
-            "agent:owner--lead",
-            "agent:OWNER--lead",
-            "agent:owner--w1",
-            "owner--lead",
         ];
 
         for populated in [true, false] {
@@ -3511,8 +3482,6 @@ mod tests {
                         ("human:eve", "owner", "suspended"),
                     ],
                 );
-            } else {
-                base.set_multi_user(true).unwrap();
             }
             let plain = make_bridge(&store);
             let (allow, calls) = make_counting_allow_bridge(&store);

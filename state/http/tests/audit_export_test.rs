@@ -144,7 +144,6 @@ async fn spawn_audit_server(
 ) {
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
     let store = Store::from_backend(backend);
-    store.set_multi_user(true).expect("set multi_user");
     store
         .ensure_table_spec(&store_members_spec())
         .expect("store_members");
@@ -245,7 +244,7 @@ async fn spawn_audit_server(
 
     let device_auth = DeviceAuthStore::open(auth_dir).expect("device_auth");
     let server = StoreHttpServer::from_store(store.clone())
-        .server_auth(StoreServerAuth::with_secret([0x55u8; 32], None).with_multi_user(true))
+        .server_auth(StoreServerAuth::with_secret([0x55u8; 32], None))
         .auth_backend(Arc::new(auth))
         .device_auth(device_auth.clone())
         .build()
@@ -721,6 +720,7 @@ async fn audit_export_fails_closed_for_non_owners_child_ro_revoked_and_uid_misma
 #[tokio::test]
 async fn audit_export_handles_absent_optional_tables_cleanly() {
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let store = Store::from_backend(backend);
     let owner_tok = "solo-owner-tok-0001".to_string();
     let auth = DigestTokenAuthBackend::new("inst_empty_audit_000000000000001");
@@ -749,7 +749,7 @@ async fn audit_export_handles_absent_optional_tables_cleanly() {
         .await
         .unwrap();
     assert!(bundle.ok);
-    assert!(bundle.store_members.is_empty());
+    assert_eq!(bundle.store_members.len(), 1);
     assert!(bundle.channel_acls.is_empty());
     assert!(bundle.task_leases.is_empty());
     assert!(bundle.invites.is_empty());
@@ -947,12 +947,12 @@ impl AuthBackend for HookedAuthBackend {
 async fn spawn_fault_server(
     fault: &AuditFaultBackend,
     auth: Arc<dyn AuthBackend>,
-    server_multi_user: bool,
+    _server_multi_user: bool,
 ) -> (StoreHttpHandle, Store) {
     let store = Store::from_backend(Arc::new(fault.clone()));
     let server = StoreHttpServer::from_store(store.clone())
         .server_auth(
-            StoreServerAuth::with_secret([0x66u8; 32], None).with_multi_user(server_multi_user),
+            StoreServerAuth::with_secret([0x66u8; 32], None),
         )
         .auth_backend(auth)
         .build()
@@ -1923,14 +1923,14 @@ async fn audit_export_enforces_peer_scope_is_active_live_revocation_and_multi_us
     let (handle, store) =
         spawn_fault_server(&fault, Arc::clone(&auth) as Arc<dyn AuthBackend>, false).await;
 
-    // SingleUser human:owner -> 200.
+    // ADR 0001: unrostered human:owner at S = 0 -> 403.
     let r = client
         .get(format!("{}/api/v1/audit/export", handle.base_url()))
         .bearer_auth("default-tok")
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
 
     // is_active -> Err(Internal) gives sanitized 500; Ok(false) and other Errs give 403.
     auth.set_is_active(Some(Box::new(|_| {
@@ -2003,7 +2003,6 @@ async fn audit_export_enforces_peer_scope_is_active_live_revocation_and_multi_us
             .await
             .unwrap();
         assert_eq!(named_r.status(), StatusCode::OK);
-        store.set_multi_user(false).expect("reset single user");
     }
 
     // Populated store_members flipped after middleware (SingleUser store:meta): exact
@@ -2016,11 +2015,8 @@ async fn audit_export_enforces_peer_scope_is_active_live_revocation_and_multi_us
         ("default-tok", "human:owner", StatusCode::OK),
         ("upper-tok", "human:OWNER", StatusCode::FORBIDDEN),
     ] {
-        let store_for_hook = store.clone();
-        auth.set_is_active(Some(Box::new(move |_| {
-            seed_member(&store_for_hook, principal, "owner", "active", None);
-            Ok(true)
-        })));
+        seed_member(&store, principal, "owner", "active", None);
+        auth.set_is_active(Some(Box::new(|_| Ok(true))));
         let r = client
             .get(format!("{}/api/v1/audit/export", handle.base_url()))
             .bearer_auth(tok)
@@ -2137,7 +2133,6 @@ async fn audit_export_enforces_peer_scope_is_active_live_revocation_and_multi_us
 
     // Backend probe errors (injected after middleware before run_blocking) -> sanitized 500.
     for (tok, node_id) in [
-        ("owner-tok", "store:meta"),
         ("owner-tok", "human:owner1"),
         ("mixed-tok", "human:alice"),
     ] {

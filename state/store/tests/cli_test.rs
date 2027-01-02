@@ -288,6 +288,10 @@ fn cli_rejects_reserved_store_principal() {
 fn store_cli_compact_dry_run_apply_and_rejects_agent_principal() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("compact_cli.db");
+    {
+        let st = impromptu_store::Store::from_backend(std::sync::Arc::new(impromptu_store::SqliteBackend::open(&db).unwrap()));
+        impromptu_store::seed_store_owner(st.backend().as_ref(), "human:owner").unwrap();
+    }
     let ss = db.to_str().unwrap();
 
     for i in 0..5 {

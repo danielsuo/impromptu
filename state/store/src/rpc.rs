@@ -309,7 +309,6 @@ pub mod export {
 pub(crate) struct CommitStampCtx<'a> {
     pub secret: Option<&'a [u8; 32]>,
     pub scope: Option<&'a str>,
-    pub server_multi_user: bool,
     pub resolver: Option<&'a crate::backend::CommitAuthResolver>,
 }
 
@@ -317,7 +316,6 @@ fn resolve_rpc_principal_auth(
     ctx: &CommitStampCtx<'_>,
     store: &crate::store::Store,
     principal: &str,
-    is_mu: bool,
 ) -> Result<(CommitPrivilege, CommitProvenance, bool), CommitError> {
     use crate::backend::{
         is_human_principal, node_has_tag_ci, node_is_active_owner, node_is_revoked,
@@ -331,23 +329,14 @@ fn resolve_rpc_principal_auth(
         .and_then(|c| c.extensions.get::<CommitAuthResolver>());
     if let Some(r) = ctx.resolver.or(hook_res.as_deref()) {
         if let Some(a) = r.resolve(backend.as_ref(), p).map_err(CommitError::Backend)? {
-            if a.multi_user || !is_mu {
-                let prov = a.provenance.unwrap_or(if a.multi_user {
-                    CommitProvenance::UntrustedData
-                } else {
-                    CommitProvenance::Directive
-                });
-                return Ok((a.privilege, prov, true));
-            }
+            let prov = a.provenance.unwrap_or(CommitProvenance::UntrustedData);
+            return Ok((a.privilege, prov, true));
         }
     }
     if let Some(a) = resolve_store_members_caller_auth_with_revocation(backend.as_ref(), p)
         .map_err(CommitError::Backend)?
     {
         return Ok((a.privilege, a.provenance.unwrap_or(CommitProvenance::UntrustedData), true));
-    }
-    if !is_mu {
-        return Ok((CommitPrivilege::Owner, CommitProvenance::Directive, false));
     }
     if p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) || !is_human_principal(p) {
         return Ok((CommitPrivilege::None, CommitProvenance::UntrustedData, false));
@@ -368,11 +357,9 @@ fn resolve_rpc_principal_auth(
 fn clamp_revoked_rpc_agent(
     store: &crate::store::Store,
     agent: &str,
-    is_mu: bool,
     ceil: CommitProvenance,
 ) -> Result<CommitProvenance, CommitError> {
-    if is_mu
-        && ceil != CommitProvenance::UntrustedData
+    if ceil != CommitProvenance::UntrustedData
         && crate::backend::backend_node_is_revoked(store.backend().as_ref(), agent.trim())
             .map_err(CommitError::Backend)?
     {
@@ -387,8 +374,6 @@ fn verify_and_clamp_wake_token(
     agent: &str,
     tok: &str,
     declared: Option<CommitProvenance>,
-    is_mu: bool,
-    clamp_against_store: bool,
 ) -> Result<(String, CommitProvenance), CommitError> {
     let secret = ctx.secret.ok_or_else(|| {
         CommitError::PermissionDenied("permission denied: wake token rejected on unarmed server".into())
@@ -396,16 +381,14 @@ fn verify_and_clamp_wake_token(
     let claims = crate::backend::verify_wake_token(secret, ctx.scope, agent, tok, store.now_ms())
         .map_err(CommitError::PermissionDenied)?;
     let mut ceil = claims.provenance;
-    if clamp_against_store {
-        let (_, init_prov, _) = resolve_rpc_principal_auth(ctx, store, &claims.initiating_principal, is_mu)?;
-        ceil = ceil.min(init_prov);
-        if let Some(ctrl) = crate::policy::owned_agent_namespace_owner(agent) {
-            if resolve_rpc_principal_auth(ctx, store, &ctrl, is_mu)?.1 == CommitProvenance::UntrustedData {
-                ceil = CommitProvenance::UntrustedData;
-            }
+    let (_, init_prov, _) = resolve_rpc_principal_auth(ctx, store, &claims.initiating_principal)?;
+    ceil = ceil.min(init_prov);
+    if let Some(ctrl) = crate::policy::owned_agent_namespace_owner(agent) {
+        if resolve_rpc_principal_auth(ctx, store, &ctrl)?.1 == CommitProvenance::UntrustedData {
+            ceil = CommitProvenance::UntrustedData;
         }
-        ceil = clamp_revoked_rpc_agent(store, agent, is_mu, ceil)?;
     }
+    ceil = clamp_revoked_rpc_agent(store, agent, ceil)?;
     let prov = declared.map_or(ceil, |d| d.min(ceil));
     Ok((claims.initiating_principal, prov))
 }
@@ -419,18 +402,11 @@ pub(crate) fn stamp_rpc_commit_meta(
     store: &crate::store::Store,
     raw: crate::backend::CommitMeta,
 ) -> Result<crate::backend::CommitMeta, CommitError> {
-    use crate::backend::{is_human_principal, store_members_is_populated, CommitMeta};
-    let check_mu = || -> Result<bool, CommitError> {
-        Ok(ctx.server_multi_user
-            || store.is_multi_user().map_err(CommitError::Backend)?
-            || store_members_is_populated(store.backend().as_ref()).map_err(CommitError::Backend)?)
-    };
+    use crate::backend::{is_human_principal, CommitMeta};
     let Some(bound) = bound else {
         if let Some(tok) = raw.wake_token.as_deref() {
-            let is_mu = check_mu()?;
-            let (init, prov) = verify_and_clamp_wake_token(
-                ctx, store, caller.principal.trim(), tok, raw.provenance, is_mu, is_mu,
-            )?;
+            let (init, prov) =
+                verify_and_clamp_wake_token(ctx, store, caller.principal.trim(), tok, raw.provenance)?;
             return Ok(CommitMeta {
                 client_op_id: raw.client_op_id,
                 request_hash: raw.request_hash,
@@ -444,23 +420,13 @@ pub(crate) fn stamp_rpc_commit_meta(
         }
         return Ok(CommitMeta { wake_token: None, wake_verified: false, ..raw });
     };
-    let is_mu = check_mu()?;
-    let has_client_prov =
-        raw.provenance.is_some() || raw.initiating_principal.is_some() || raw.wake_token.is_some();
-    if !is_mu && !has_client_prov && ctx.resolver.is_none() {
-        return Ok(CommitMeta {
-            client_op_id: raw.client_op_id,
-            delegated_tags: raw.delegated_tags,
-            ..Default::default()
-        });
-    }
     let (init, prov, priv_tier, wake_verified) = if is_human_principal(&bound) {
         if raw.wake_token.is_some() {
             return Err(CommitError::PermissionDenied(
                 "permission denied: human session cannot present agent wake_token".into(),
             ));
         }
-        let (pt, role_prov, from_res) = resolve_rpc_principal_auth(ctx, store, &bound, is_mu)?;
+        let (pt, role_prov, from_res) = resolve_rpc_principal_auth(ctx, store, &bound)?;
         let p = raw.provenance.map_or(role_prov, |d| d.min(role_prov));
         let eff_pt = if p == CommitProvenance::UntrustedData
             || (pt == CommitPrivilege::Owner && p == CommitProvenance::Request)
@@ -470,22 +436,29 @@ pub(crate) fn stamp_rpc_commit_meta(
             pt
         };
         let clamped_pt = raw.caller_privilege.map_or(eff_pt, |cp| eff_pt.min(cp));
-        let emit_priv = is_mu
-            && (from_res
-                || clamped_pt != pt
-                || raw.caller_privilege == Some(CommitPrivilege::None));
+        let emit_priv =
+            from_res || clamped_pt != pt || raw.caller_privilege == Some(CommitPrivilege::None);
         (Some(bound), p, emit_priv.then_some(clamped_pt), false)
     } else if let Some(tok) = raw.wake_token.as_deref() {
-        let (init, p) =
-            verify_and_clamp_wake_token(ctx, store, &bound, tok, raw.provenance, is_mu, true)?;
+        let (init, p) = verify_and_clamp_wake_token(ctx, store, &bound, tok, raw.provenance)?;
         (Some(init), p, Some(CommitPrivilege::None), true)
     } else if let Some(ctrl) = crate::policy::owned_agent_namespace_owner(&bound) {
-        let (_, ctrl_prov, _) = resolve_rpc_principal_auth(ctx, store, &ctrl, is_mu)?;
-        let ceil =
-            clamp_revoked_rpc_agent(store, &bound, is_mu, ctrl_prov.min(CommitProvenance::Request))?;
+        let (_, ctrl_prov, _) = resolve_rpc_principal_auth(ctx, store, &ctrl)?;
+        let ceil = clamp_revoked_rpc_agent(store, &bound, ctrl_prov.min(CommitProvenance::Request))?;
         (Some(ctrl), raw.provenance.map_or(ceil, |d| d.min(ceil)), Some(CommitPrivilege::None), false)
     } else {
-        let ceil = if is_mu { CommitProvenance::UntrustedData } else { CommitProvenance::Request };
+        // Until Phase 2 assigns explicit `sponsor` rows to unprefixed team agents,
+        // a solo (`S = 1`) Store has an unambiguous sole active sovereign owner,
+        // so unrevoked team agents (e.g. `agent:lead` in `imp up`) stay at
+        // `<= Request`; shared (`S > 1`) and unclaimed (`S = 0`) Stores clamp
+        // unprefixed agents without a verified `wake_token` to `UntrustedData`.
+        let roster = crate::backend::inspect_sovereign_roster(store.backend().as_ref())
+            .map_err(CommitError::Backend)?;
+        let ceil = if roster.sole_active_owner().is_some() {
+            clamp_revoked_rpc_agent(store, &bound, CommitProvenance::Request)?
+        } else {
+            CommitProvenance::UntrustedData
+        };
         (None, raw.provenance.map_or(ceil, |d| d.min(ceil)), Some(CommitPrivilege::None), false)
     };
     Ok(CommitMeta {
@@ -541,7 +514,7 @@ mod tests {
         use crate::memory::in_memory_store;
         use serde_json::json;
 
-        let store = in_memory_store().with_multi_user(true).unwrap();
+        let store = in_memory_store();
         let sc = Caller::store();
         for (id, tags) in [
             ("human:alice", vec!["actor", "human", "role:owner"]),
@@ -567,15 +540,14 @@ mod tests {
         let ctx = CommitStampCtx {
             secret: None,
             scope: None,
-            server_multi_user: true,
             resolver: None,
         };
         assert_eq!(
-            resolve_rpc_principal_auth(&ctx, &store, " human:alice ", true).unwrap(),
+            resolve_rpc_principal_auth(&ctx, &store, " human:alice ").unwrap(),
             (CommitPrivilege::Owner, CommitProvenance::Directive, false)
         );
         assert_eq!(
-            resolve_rpc_principal_auth(&ctx, &store, " human:guest ", true).unwrap(),
+            resolve_rpc_principal_auth(&ctx, &store, " human:guest ").unwrap(),
             (CommitPrivilege::None, CommitProvenance::UntrustedData, false)
         );
         for rejected in [
@@ -591,7 +563,7 @@ mod tests {
             "   ",
         ] {
             assert_eq!(
-                resolve_rpc_principal_auth(&ctx, &store, rejected, true).unwrap(),
+                resolve_rpc_principal_auth(&ctx, &store, rejected).unwrap(),
                 (CommitPrivilege::None, CommitProvenance::UntrustedData, false),
                 "principal={rejected:?}"
             );

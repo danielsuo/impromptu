@@ -230,6 +230,9 @@ fn spawn_store_http(
     auth_cfg: &Path,
     extra_cfg: &Path,
 ) -> SpawnedProc {
+    if !db_path.exists() {
+        impromptu_store::seed_store_owner_path(db_path, "human:alice").expect("seed owner");
+    }
     let db_s = db_path.to_string_lossy().into_owned();
     let auth_s = auth_cfg.to_string_lossy().into_owned();
     let cfg_s = extra_cfg.to_string_lossy().into_owned();

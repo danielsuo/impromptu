@@ -93,7 +93,7 @@ use impromptu_core::tool::ChildExit;
 use impromptu_core::{lock_or_recover, EventQueue};
 use impromptu_core::tool::{FuncToolExt, ToolInvocation};
 use impromptu_core::state::resolve_store_members_caller_auth;
-use impromptu_core::state::{is_effective_multi_user_backend, owned_agent_namespace_owner};
+use impromptu_core::state::{inspect_sovereign_roster, owned_agent_namespace_owner};
 use impromptu_core::state::{
     encode_scope_segment, is_store_principal, is_valid_store_uid, next_node_id, normalize_tags,
     opt_trimmed_str, Caller, ColSpec, ColType, CommitError, CommitOp, CommitProvenance,
@@ -3906,50 +3906,18 @@ fn format_worker_prompt(
 
 /// Canonical Store control node IDs checked for an external pause override (`{"paused": true}`)
 /// or one-shot internal circuit reset (`{"paused": false, "reset_circuit": true}`), prioritizing
-/// [`POLICY_TASK_DISPATCH_PAUSE`] ahead of legacy `state:*:swarm.task_dispatch.pause` nodes.
+/// [`POLICY_TASK_DISPATCH_PAUSE`] ahead of a non-`human:owner` dispatcher-scoped pause node
+/// (legacy `state:human:owner:swarm.task_dispatch.pause` is migrated on boot per ADR 0001 §5.4).
 pub fn external_pause_state_ids(dispatcher_principal: &str) -> Vec<String> {
-    external_pause_state_ids_with_mode(dispatcher_principal, false)
-}
-
-/// Mode-aware variant of [`external_pause_state_ids`]: omits legacy `state:human:owner:*` on
-/// `MultiUser` Stores while preserving `SingleUser` transition fallback.
-pub fn external_pause_state_ids_with_mode(
-    dispatcher_principal: &str,
-    multi_user: bool,
-) -> Vec<String> {
     let mut ids = vec![POLICY_TASK_DISPATCH_PAUSE.to_string()];
-    if !multi_user {
-        if let Ok(sid) = format_state_node_id("human:owner", STATE_TASK_DISPATCH_PAUSE) {
-            ids.push(sid);
-        }
-    }
-    if let Ok(sid) = format_state_node_id(dispatcher_principal, STATE_TASK_DISPATCH_PAUSE) {
-        if !ids.contains(&sid)
-            && (!multi_user || !dispatcher_principal.trim().eq_ignore_ascii_case("human:owner"))
-        {
-            ids.push(sid);
+    if !dispatcher_principal.trim().eq_ignore_ascii_case("human:owner") {
+        if let Ok(sid) = format_state_node_id(dispatcher_principal, STATE_TASK_DISPATCH_PAUSE) {
+            if !ids.contains(&sid) {
+                ids.push(sid);
+            }
         }
     }
     ids
-}
-
-/// Returns the active external pause control node IDs for `store`, omitting legacy
-/// `state:human:owner:*` when `store.is_multi_user()` is true or when
-/// [`POLICY_TASK_DISPATCH_PAUSE`] is already materialized and live.
-pub(crate) fn effective_external_pause_ids(
-    store: &dyn StoreBackend,
-    dispatcher_principal: &str,
-) -> Result<Vec<String>, String> {
-    let has_policy = store
-        .node_get(POLICY_TASK_DISPATCH_PAUSE)?
-        .is_some_and(|n| !n.deleted);
-    let mut ids = external_pause_state_ids_with_mode(dispatcher_principal, store.is_multi_user()?);
-    if has_policy {
-        if let Ok(legacy_owner) = format_state_node_id("human:owner", STATE_TASK_DISPATCH_PAUSE) {
-            ids.retain(|id| id != &legacy_owner);
-        }
-    }
-    Ok(ids)
 }
 
 type PoolModelEntry = (Option<String>, Option<String>, BTreeMap<String, String>);
@@ -6564,7 +6532,7 @@ impl TaskDispatcher {
     }
 
     fn has_active_external_pause(&self, dispatcher_principal: &str) -> Result<bool, String> {
-        for sid in effective_external_pause_ids(self.store.as_ref(), dispatcher_principal)? {
+        for sid in external_pause_state_ids(dispatcher_principal) {
             if let Some(node) = self.store.node_get(&sid)? {
                 if !node.deleted && node.body.get("paused").and_then(Value::as_bool) == Some(true) {
                     return Ok(true);
@@ -6582,7 +6550,7 @@ impl TaskDispatcher {
         now_ms: i64,
     ) -> Result<bool, String> {
         let mut pending_resets: Vec<(String, (i64, u64))> = Vec::new();
-        for sid in effective_external_pause_ids(self.store.as_ref(), &caller.principal)? {
+        for sid in external_pause_state_ids(&caller.principal) {
             if let Some(node) = self.store.node_get(&sid)? {
                 if node.deleted {
                     continue;
@@ -16907,7 +16875,7 @@ fn resolve_runner_store_scope(
     store: &dyn StoreBackend,
     is_remote_shared_store: bool,
 ) -> Result<(bool, String), String> {
-    let effective_shared = is_remote_shared_store || is_effective_multi_user_backend(store)?;
+    let effective_shared = is_remote_shared_store || inspect_sovereign_roster(store)?.is_shared();
     if !effective_shared {
         return Ok((false, String::new()));
     }
@@ -18445,6 +18413,7 @@ mod external_store_origin_tests {
     #[tokio::test]
     async fn sweep_excludes_external_store_from_fast_track_review_shepherd_and_role_pools() {
         let base = in_memory_store();
+        base.seed_owner("human:alice").unwrap();
         let store = Store::from_backend(Arc::new(RawTagOverlayBackend {
             inner: Arc::clone(base.backend()),
             extra_tags: BTreeMap::from([

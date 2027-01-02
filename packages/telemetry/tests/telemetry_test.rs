@@ -1094,6 +1094,7 @@ async fn oop_telemetry_step_done_persists_usage_and_429_via_rpc() {
             false,
         )
         .unwrap();
+    impromptu_store::seed_store_owner_path(&db, &caller.principal).unwrap();
     store
         .node_put(
             &caller,
@@ -1257,6 +1258,7 @@ async fn oop_telemetry_persists_retried_429_and_completed_turn_in_usage_events()
             false,
         )
         .unwrap();
+    impromptu_store::seed_store_owner_path(&db, &caller.principal).unwrap();
     store
         .node_put(
             &caller,

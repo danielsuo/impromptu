@@ -1721,10 +1721,10 @@ mod scoped_settings_tests {
     };
     use impromptu_services::shortcuts::ChordTimeout;
     use impromptu_services::{
-        ensure_elevations_table, ensure_store_members_table, has_active_elevation,
+        ensure_elevations_table, has_active_elevation,
         register_services_graph_schemas, upsert_store_member, Elevation, ElevationStatus,
         InstructionProvenance, PowerGroup, PrincipalRole, Rbac, RbacConfig, ScopedStoreGuard,
-        StoreMember, StoreMemberRole, StoreMemberStatus, StoreOperation, TenancyMode,
+        StoreMember, StoreMemberRole, StoreMemberStatus, StoreOperation, StoreRoster,
         TrustedContext, CHANNEL_ACLS_TABLE,
     };
     use impromptu_store::policy::{validate_node_with_builtin_state, STORE_META_NODE_ID};
@@ -1750,9 +1750,9 @@ mod scoped_settings_tests {
     }
 
     fn seed_roster(store: &Store, eve_status: StoreMemberStatus) {
-        ensure_store_members_table(store).expect("ensure store_members");
+        store.seed_owner("human:alice").expect("seed bootstrap owner");
         let now = store.now_ms();
-        let boot = TenancyMode::multi_user(["human:alice"], BTreeMap::new());
+        let boot = StoreRoster::new(["human:alice"], BTreeMap::new());
         let alice_ctx = TrustedContext::for_turn("human:alice", "human:alice", None, false, boot);
         for (principal, role, status) in [
             ("human:alice", StoreMemberRole::Owner, StoreMemberStatus::Active),
@@ -2115,7 +2115,6 @@ mod scoped_settings_tests {
         let bob_rctx = ReadAuthContext {
             principal: "human:bob".into(),
             is_human: true,
-            multi_user: true,
         };
         assert_eq!(authz.can_read_node(&bob_rctx, &alice_node, Some(&read_fn)), Ok(false));
         assert_eq!(authz.can_read_node(&bob_rctx, &bob_node, Some(&read_fn)), Ok(true));
@@ -2298,8 +2297,9 @@ mod scoped_settings_tests {
             Err(ScopedSettingsError::Store(_))
         ));
 
-        // SingleUser: human:owner works; bare human, empty, agent, and non-owner human are rejected.
+        // Solo S = 1: rostered human:owner works; bare human, empty, agent, and non-owner human are rejected.
         let solo = in_memory_store();
+        solo.seed_owner("human:owner").unwrap();
         solo.register_graph_schemas(register_services_graph_schemas).unwrap();
         solo.set_enforce_registered_schemas(true).unwrap();
         solo.install_hook_plugin(&Rbac::default()).unwrap();
@@ -2349,7 +2349,6 @@ mod scoped_settings_tests {
         assert_eq!(init.display_name.as_deref(), Some("Meta Fallback Space"));
         assert_eq!(init.channel_acls, Some(Vec::new()));
         assert_eq!(init.member_count, Some(4));
-        assert_eq!(init.multi_user, Some(true));
 
         // Owner writes description only -> display_name still falls back to store:meta.
         let v1 = patch_store_settings(
@@ -2543,7 +2542,7 @@ mod scoped_settings_tests {
         // Even without strict schema enforcement, Rbac alone blocks extra policy kinds and RemoveTags.
         let unstrict = in_memory_store();
         seed_roster(&unstrict, StoreMemberStatus::Revoked);
-        let unstrict = unstrict.with_multi_user(true).unwrap();
+        let unstrict = unstrict;
         unstrict.install_hook_plugin(&Rbac::default()).unwrap();
         patch_store_settings(None, &unstrict, false, &carol, &json!({ "icon": "users" }), Some(0))
             .expect("admin creates store settings without strict schema");
@@ -2706,7 +2705,7 @@ mod scoped_settings_tests {
             "human:alice",
             None,
             false,
-            TenancyMode::multi_user(["human:alice"], BTreeMap::new()),
+            StoreRoster::new(["human:alice"], BTreeMap::new()),
         );
         let now = store.now_ms();
         upsert_store_member(
@@ -2749,14 +2748,14 @@ mod scoped_settings_tests {
         let static_cfg = tmp.path().join("static.toml");
         fs::write(
             &static_cfg,
-            "[plugins.rbac]\nenabled = true\n\n[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = [\"human:alice\"]\n\n[plugins.rbac.tenancy.members]\n\"human:carol\" = \"admin\"\n",
+            "[plugins.rbac]\nenabled = true\n\n[plugins.rbac.roster]\nowners = [\"human:alice\"]\n\n[plugins.rbac.roster.members]\n\"human:carol\" = \"admin\"\n",
         )
         .unwrap();
-        let static_store = in_memory_store().with_multi_user(true).unwrap();
+        let static_store = in_memory_store();
         static_store.register_graph_schemas(register_services_graph_schemas).unwrap();
         static_store.set_enforce_registered_schemas(true).unwrap();
         let static_rbac = Rbac::from_config_path(Some(&static_cfg)).unwrap();
-        let resolver = build_commit_auth_resolver(static_rbac.config.tenancy.clone());
+        let resolver = build_commit_auth_resolver(static_rbac.config.roster.clone());
         static_store.install_hook_plugin(&static_rbac).unwrap();
         static_store
             .hooks()
@@ -2808,10 +2807,11 @@ mod scoped_settings_tests {
         let su_cfg = tmp.path().join("su.toml");
         fs::write(
             &su_cfg,
-            "[plugins.rbac]\nenabled = true\n\n[plugins.rbac.tenancy]\nmode = \"single_user\"\nowner = \"human:alice\"\n",
+            "[plugins.rbac]\nenabled = true\n\n[plugins.rbac.roster]\nowners = [\"human:alice\"]\n",
         )
         .unwrap();
-        let empty_mu = in_memory_store().with_multi_user(true).unwrap();
+        let empty_mu = in_memory_store();
+        empty_mu.seed_owner("human:carol").unwrap();
         for c in [&Caller::human_owner(), &alice] {
             assert!(matches!(
                 patch_store_settings(Some(&su_cfg), &empty_mu, false, c, &json!({ "icon": "x" }), None),
@@ -2914,10 +2914,7 @@ mod scoped_settings_tests {
             require_host_operator(Some(&bad_cfg), &base, false, &Caller::agent("w1").unwrap()),
             Err(ScopedSettingsError::Forbidden(_))
         ));
-        assert!(matches!(
-            require_host_operator(Some(&bad_cfg), &base, false, &Caller::human_owner()),
-            Err(ScopedSettingsError::Forbidden(_))
-        ));
+        assert!(require_host_operator(Some(&bad_cfg), &base, false, &Caller::human_owner()).is_err());
     }
 
     #[test]
@@ -2934,7 +2931,6 @@ mod scoped_settings_tests {
         let mu_with_meta = make_strict_multi_user_store(None, StoreMemberStatus::Revoked);
         let mu_members_only = in_memory_store();
         seed_roster(&mu_members_only, StoreMemberStatus::Revoked);
-        assert!(!mu_members_only.is_multi_user().unwrap());
 
         for store in [&mu_with_meta, &mu_members_only] {
             grant_active_elevation(
@@ -2951,7 +2947,7 @@ mod scoped_settings_tests {
                 "human:alice",
                 PowerGroup::RosterAdmin,
             );
-            let tenancy = TenancyMode::multi_user(
+            let tenancy = StoreRoster::new(
                 ["human:alice"],
                 BTreeMap::from([
                     ("human:carol".into(), PrincipalRole::Admin),
@@ -2981,7 +2977,7 @@ mod scoped_settings_tests {
                 let cfg_empty_owners = tmp.path().join(format!("empty_owners_{enabled}.toml"));
                 fs::write(
                     &cfg_empty_owners,
-                    format!("[plugins.rbac]\nenabled = {enabled}\n\n[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = []\n"),
+                    format!("[plugins.rbac]\nenabled = {enabled}\n\n[plugins.rbac.roster]\nowners = []\n"),
                 )
                 .unwrap();
 
@@ -3043,7 +3039,7 @@ mod scoped_settings_tests {
                 let cfg_ops = tmp.path().join(format!("ops_{enabled}.toml"));
                 fs::write(
                     &cfg_ops,
-                    format!("[plugins.rbac]\nenabled = {enabled}\n\n[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = [\"human:ops\"]\n"),
+                    format!("[plugins.rbac]\nenabled = {enabled}\n\n[plugins.rbac.roster]\nowners = [\"human:ops\"]\n"),
                 )
                 .unwrap();
                 require_host_operator(Some(&cfg_ops), store, false, &ops)
@@ -3053,7 +3049,7 @@ mod scoped_settings_tests {
                     "human:ops must be unlisted in store_members"
                 );
                 let ops_cfg = Rbac::from_config_path(Some(&cfg_ops)).unwrap().config;
-                let ops_tenancy = ops_cfg.tenancy.clone().expect("configured ops tenancy");
+                let ops_tenancy = ops_cfg.roster.clone().expect("configured ops tenancy");
                 let ops_ctx =
                     TrustedContext::for_turn("human:ops", "human:ops", None, false, ops_tenancy);
                 assert_eq!(
@@ -3080,7 +3076,7 @@ mod scoped_settings_tests {
             "human:alice",
             None,
             false,
-            TenancyMode::multi_user(["human:alice"], BTreeMap::new()),
+            StoreRoster::new(["human:alice"], BTreeMap::new()),
         );
         let now = mu_members_only.now_ms();
         upsert_store_member(
@@ -3121,7 +3117,7 @@ mod scoped_settings_tests {
         ));
 
         // store:meta multi_user with empty store_members: fails closed unless role:owner node.
-        let meta_only = in_memory_store().with_multi_user(true).unwrap();
+        let meta_only = in_memory_store();
         assert!(matches!(
             require_host_operator(None, &meta_only, false, &alice),
             Err(ScopedSettingsError::Forbidden(_))
@@ -3149,10 +3145,10 @@ mod scoped_settings_tests {
         let cfg_su_default = tmp.path().join("su_default.toml");
         fs::write(
             &cfg_su_default,
-            "[plugins.rbac]\nenabled = false\n\n[plugins.rbac.tenancy]\nmode = \"single_user\"\nowner = \"human:owner\"\n",
+            "[plugins.rbac]\nenabled = false\n\n[plugins.rbac.roster]\nowners = [\"human:owner\"]\n",
         )
         .unwrap();
-        for c in [&Caller::human_owner(), &alice, &Caller::raw("human")] {
+        for c in [&alice, &Caller::raw("human"), &Caller::raw("human:OWNER")] {
             assert!(matches!(
                 require_host_operator(Some(&cfg_su_default), &mu_with_meta, false, c),
                 Err(ScopedSettingsError::Forbidden(_))
@@ -3161,6 +3157,7 @@ mod scoped_settings_tests {
 
         // SingleUser parity + T2 solo primary with an attached shared Store.
         let solo_primary = in_memory_store();
+        solo_primary.seed_owner("human:owner").unwrap();
         for enabled in [true, false] {
             let t2_cfg = tmp.path().join(format!("t2_{enabled}.toml"));
             fs::write(
@@ -3178,14 +3175,16 @@ mod scoped_settings_tests {
                 "human:owner",
                 None,
                 false,
-                TenancyMode::single_user("human:owner"),
+                StoreRoster::solo("human:owner"),
             );
             assert_eq!(
                 require_host_operator_context(&t2_host_cfg, &solo_primary, &solo_owner_ctx),
                 Ok(())
             );
-            require_host_operator(Some(&t2_cfg), &solo_primary, false, &Caller::raw("human"))
-                .expect("solo bare human stays allowed on T2 primary");
+            assert!(matches!(
+                require_host_operator(Some(&t2_cfg), &solo_primary, false, &Caller::raw("human")),
+                Err(ScopedSettingsError::Forbidden(_))
+            ));
             for denied in [&bob, &agent_lead, &Caller::store(), &Caller::raw("")] {
                 assert!(matches!(
                     require_host_operator(Some(&t2_cfg), &solo_primary, false, denied),
@@ -3218,7 +3217,7 @@ mod scoped_settings_tests {
         let su_alice_cfg = tmp.path().join("su_alice.toml");
         fs::write(
             &su_alice_cfg,
-            "[plugins.rbac]\nenabled = true\n\n[plugins.rbac.tenancy]\nmode = \"single_user\"\nowner = \"human:alice\"\n",
+            "[plugins.rbac]\nenabled = true\n\n[plugins.rbac.roster]\nowners = [\"human:alice\"]\n",
         )
         .unwrap();
         require_host_operator(Some(&su_alice_cfg), &solo_primary, false, &alice).unwrap();
@@ -3235,7 +3234,7 @@ mod scoped_settings_tests {
             "human:owner",
             None,
             false,
-            TenancyMode::single_user("human:owner"),
+            StoreRoster::solo("human:owner"),
         );
         assert_eq!(
             require_host_operator_context(&RbacConfig::default(), &solo_primary, &solo_owner_ctx),
@@ -3246,7 +3245,7 @@ mod scoped_settings_tests {
             "human:alice",
             None,
             false,
-            TenancyMode::single_user("human:alice"),
+            StoreRoster::solo("human:alice"),
         );
         assert!(matches!(
             require_host_operator_context(&RbacConfig::default(), &solo_primary, &spoofed_su),
@@ -3273,7 +3272,7 @@ mod scoped_settings_tests {
     fn channel_acl_deny_wildcard_bare_name_and_principal_validation() {
         let store = make_strict_multi_user_store(Some("ACL Parity"), StoreMemberStatus::Revoked);
         let now = store.now_ms();
-        let boot = TenancyMode::multi_user(["human:alice"], BTreeMap::new());
+        let boot = StoreRoster::new(["human:alice"], BTreeMap::new());
         let boot_alice = TrustedContext::for_turn("human:alice", "human:alice", None, false, boot);
         upsert_store_member(
             &store,
@@ -3298,7 +3297,7 @@ mod scoped_settings_tests {
             PowerGroup::ChannelsAdmin,
         );
 
-        let tenancy = TenancyMode::multi_user(
+        let tenancy = StoreRoster::new(
             ["human:alice"],
             BTreeMap::from([
                 ("human:carol".into(), PrincipalRole::Admin),

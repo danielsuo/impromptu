@@ -18,18 +18,17 @@ use crate::waiting::{
 };
 use impromptu_core::{state_get_typed, StateFn};
 use impromptu_core::state::{
-    canonical_caller_principal, has_create_if_absent_node_pre, validate_multi_user_principal,
+    has_create_if_absent_node_pre, validate_caller_principal,
     ColSpec, ColType, CommitPrivilege, CommitProvenance, StoreRead, StoreReadResult, TableSpec,
     DEFAULT_HUMAN_PRINCIPAL,
 };
-use impromptu_core::state::is_multi_user_state;
 use impromptu_core::state::{
     apply_json_merge_patch, is_human_principal, is_store_principal, normalize_tag, CommitError,
     CommitOp, Node, NodeTagEntry, Precondition, SqlVal, StoreEvent, TableQuery,
 };
 use impromptu_core::state::{
     CommitNormalizeContext, CommitNormalizer, CommitValidateContext, CommitValidator, PipelineFut,
-    StoreBackend, StoreBackendExt, PERMISSION_DENIED_PREFIX,
+    StoreBackend, PERMISSION_DENIED_PREFIX,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -119,25 +118,6 @@ pub(crate) async fn store_members_populated_state(sf: &StateFn) -> Result<bool, 
     }
 }
 
-/// Fail-closed `MultiUser` check over `StateFn`, consulting `store:meta` via
-/// [`is_multi_user_state`] and `table:store_members?limit=1`.
-pub(crate) async fn is_effective_multi_user_state(
-    state: &Option<StateFn>,
-) -> Result<bool, CommitError> {
-    let Some(sf) = state.as_ref() else {
-        return Err(CommitError::Backend(
-            "missing state reader for multi-user tenancy check".into(),
-        ));
-    };
-    if is_multi_user_state(state)
-        .await
-        .map_err(CommitError::Backend)?
-    {
-        return Ok(true);
-    }
-    store_members_populated_state(sf).await
-}
-
 fn parse_member_role_status(
     role: &str,
     status: &str,
@@ -212,7 +192,9 @@ fn resolve_store_member_human_in_store(
     actor: &str,
 ) -> Result<Option<(CommitPrivilege, CommitProvenance)>, String> {
     let h = actor.trim();
-    if !is_human_principal(h) || h.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+    let non_canonical_default =
+        h.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) && h != DEFAULT_HUMAN_PRINCIPAL;
+    if !is_human_principal(h) || non_canonical_default {
         return Ok(store_members_populated_in_store(store)?
             .then_some((CommitPrivilege::None, CommitProvenance::UntrustedData)));
     }
@@ -248,22 +230,19 @@ fn resolve_store_member_human_in_store(
     }
 }
 
-/// Resolves `(multi_user, privilege, provenance)` for a human caller from `store_members` (when
-/// populated, lazily checking `node:<caller>` revocation on non-`UntrustedData` rows), otherwise
-/// `store:meta` and `node:<caller>`, without running DDL.
+/// Resolves `(privilege, provenance)` for a human caller from `store_members` (when populated,
+/// lazily checking `node:<caller>` revocation on non-`UntrustedData` rows), otherwise
+/// `node:<caller>` (never granting ambient `Owner` to unrostered `human:owner`), without DDL.
 pub(crate) fn resolve_human_auth_in_store(
     store: &dyn StoreBackend,
     caller: &str,
-) -> Result<(bool, CommitPrivilege, Option<CommitProvenance>), String> {
+) -> Result<(CommitPrivilege, Option<CommitProvenance>), String> {
     let c = caller.trim();
     if let Some((priv_tier, prov)) = resolve_store_member_human_in_store(store, c)? {
-        return Ok((true, priv_tier, Some(prov)));
-    }
-    if !store.is_multi_user()? {
-        return Ok((false, CommitPrivilege::Owner, None));
+        return Ok((priv_tier, Some(prov)));
     }
     if c.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) || !is_human_principal(c) {
-        return Ok((true, CommitPrivilege::None, None));
+        return Ok((CommitPrivilege::None, None));
     }
     let priv_tier = if read_node_in_store(store, c)?
         .as_ref()
@@ -273,7 +252,7 @@ pub(crate) fn resolve_human_auth_in_store(
     } else {
         CommitPrivilege::None
     };
-    Ok((true, priv_tier, None))
+    Ok((priv_tier, None))
 }
 
 pub(crate) async fn resolve_store_member_human_state(
@@ -281,7 +260,9 @@ pub(crate) async fn resolve_store_member_human_state(
     actor: &str,
 ) -> Result<Option<(CommitPrivilege, CommitProvenance)>, CommitError> {
     let h = actor.trim();
-    if !is_human_principal(h) || h.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+    let non_canonical_default =
+        h.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) && h != DEFAULT_HUMAN_PRINCIPAL;
+    if !is_human_principal(h) || non_canonical_default {
         return Ok(store_members_populated_state(sf)
             .await?
             .then_some((CommitPrivilege::None, CommitProvenance::UntrustedData)));
@@ -315,34 +296,26 @@ pub(crate) async fn resolve_store_member_human_state(
 pub(crate) async fn resolve_caller_auth_state(
     sf: &StateFn,
     caller: &str,
-) -> Result<(bool, CommitPrivilege), CommitError> {
+) -> Result<CommitPrivilege, CommitError> {
     let c = caller.trim();
-    let opt = Some(Arc::clone(sf));
     if !is_human_principal(c) {
-        let mu = is_effective_multi_user_state(&opt).await?;
-        return Ok((mu, CommitPrivilege::None));
+        return Ok(CommitPrivilege::None);
     }
     if let Some((priv_tier, _)) = resolve_store_member_human_state(sf, c).await? {
-        return Ok((true, priv_tier));
-    }
-    if !is_multi_user_state(&opt)
-        .await
-        .map_err(CommitError::Backend)?
-    {
-        return Ok((false, CommitPrivilege::Owner));
+        return Ok(priv_tier);
     }
     if c.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
-        return Ok((true, CommitPrivilege::None));
+        return Ok(CommitPrivilege::None);
     }
+    let opt = Some(Arc::clone(sf));
     let node: Option<Node> = state_get_typed(&opt, &format!("node:{c}"))
         .await
         .map_err(CommitError::Backend)?;
-    let priv_tier = if node.as_ref().is_some_and(node_is_active_owner) {
+    Ok(if node.as_ref().is_some_and(node_is_active_owner) {
         CommitPrivilege::Owner
     } else {
         CommitPrivilege::None
-    };
-    Ok((true, priv_tier))
+    })
 }
 
 pub(crate) fn clamp_provenance(
@@ -403,43 +376,7 @@ pub(crate) fn check_human_reply_trust_in_store(
     }
 }
 
-/// Returns `true` when `store.commit.before` `event.meta` forces `MultiUser` enforcement:
-/// `false` for `null` or an object with missing/`false` `multi_user`, and `true` for `true`,
-/// malformed `multi_user`, or any non-null non-object `meta`.
-pub(crate) fn meta_forces_multi_user(meta: &Value) -> bool {
-    match meta {
-        Value::Null => false,
-        Value::Object(map) => !matches!(map.get("multi_user"), None | Some(Value::Bool(false))),
-        _ => true,
-    }
-}
 
-/// Strict-first, fail-closed `ui_read_markers` check for `Swarm`'s `store.commit.before` hook.
-pub(crate) async fn validate_read_marker_before_commit_strict_async(
-    caller: &str,
-    ops: &[CommitOp],
-    meta: &Value,
-    state: &Option<StateFn>,
-) -> Result<(), CommitError> {
-    match read_markers::validate_read_marker_before_commit_with_mode(caller, ops, true) {
-        Ok(()) => Ok(()),
-        Err(CommitError::PermissionDenied(msg)) => {
-            if meta_forces_multi_user(meta) || is_effective_multi_user_state(state).await? {
-                return Err(CommitError::PermissionDenied(msg));
-            }
-            read_markers::validate_read_marker_before_commit_with_mode(caller, ops, false)
-        }
-        Err(other) => Err(other),
-    }
-}
-
-fn canonicalize_caller_for_mode(caller: &str, multi_user: bool) -> Result<String, CommitError> {
-    if multi_user {
-        validate_multi_user_principal("caller", caller)
-    } else {
-        canonical_caller_principal(caller).map_err(CommitError::PermissionDenied)
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Reactions normalizer & validator
@@ -467,75 +404,60 @@ impl ReactionNormalizer {
         let untrusted = eff_prov == Some(CommitProvenance::UntrustedData);
         let raw_caller = ctx.caller.principal.as_str();
 
+        let caller_norm = validate_caller_principal("caller", raw_caller)?;
         if let Some(ref a) = ctx.caller_auth {
-            if a.multi_user {
-                let caller_norm = canonicalize_caller_for_mode(raw_caller, true)?;
-                let auth = ReactionAuth {
-                    caller_norm: &caller_norm,
-                    multi_user: true,
-                    privilege: a.privilege,
-                    untrusted,
-                };
-                return reactions::validate_and_normalize_reaction_ops_with_state(
-                    auth,
-                    ctx.server_now_ms,
-                    state,
-                    ops,
-                )
-                .await;
-            }
+            let auth = ReactionAuth {
+                caller_norm: &caller_norm,
+                privilege: a.privilege,
+                untrusted,
+            };
+            return reactions::validate_and_normalize_reaction_ops_with_state(
+                auth,
+                ctx.server_now_ms,
+                state,
+                ops,
+            )
+            .await;
         }
 
-        // Strict-first so canonical self-owned local reactions perform zero tenancy reads.
+        // Strict-first so canonical self-owned reactions perform zero roster reads.
         let mut candidate = ops.to_vec();
-        let strict_res = match canonicalize_caller_for_mode(raw_caller, true) {
-            Ok(caller_norm) => {
-                let auth = ReactionAuth {
-                    caller_norm: &caller_norm,
-                    multi_user: true,
-                    privilege: CommitPrivilege::None,
-                    untrusted,
-                };
-                reactions::validate_and_normalize_reaction_ops_with_state(
-                    auth,
-                    ctx.server_now_ms,
-                    state,
-                    &mut candidate,
-                )
-                .await
-            }
-            Err(e) => Err(e),
-        };
+        let strict_res = reactions::validate_and_normalize_reaction_ops_with_state(
+            ReactionAuth {
+                caller_norm: &caller_norm,
+                privilege: CommitPrivilege::None,
+                untrusted,
+            },
+            ctx.server_now_ms,
+            state,
+            &mut candidate,
+        )
+        .await;
         match strict_res {
             Ok(()) => {
                 ops.clone_from_slice(&candidate);
                 Ok(())
             }
             Err(CommitError::PermissionDenied(msg)) => {
-                let (mu, mut priv_tier) = resolve_caller_auth_state(state, raw_caller).await?;
-                if mu {
-                    if untrusted
-                        || (priv_tier == CommitPrivilege::Owner
-                            && eff_prov == Some(CommitProvenance::Request))
-                    {
-                        priv_tier = CommitPrivilege::None;
-                    }
-                    if let Some(cp) = ctx.meta.caller_privilege {
-                        priv_tier = priv_tier.min(cp);
-                    }
+                let mut priv_tier = resolve_caller_auth_state(state, raw_caller).await?;
+                if untrusted
+                    || (priv_tier == CommitPrivilege::Owner
+                        && eff_prov == Some(CommitProvenance::Request))
+                {
+                    priv_tier = CommitPrivilege::None;
                 }
-                if mu && priv_tier == CommitPrivilege::None {
+                if let Some(cp) = ctx.meta.caller_privilege {
+                    priv_tier = priv_tier.min(cp);
+                }
+                if priv_tier == CommitPrivilege::None {
                     return Err(CommitError::PermissionDenied(msg));
                 }
-                let caller_norm = canonicalize_caller_for_mode(raw_caller, mu)?;
-                let auth = ReactionAuth {
-                    caller_norm: &caller_norm,
-                    multi_user: mu,
-                    privilege: priv_tier,
-                    untrusted,
-                };
                 reactions::validate_and_normalize_reaction_ops_with_state(
-                    auth,
+                    ReactionAuth {
+                        caller_norm: &caller_norm,
+                        privilege: priv_tier,
+                        untrusted,
+                    },
                     ctx.server_now_ms,
                     state,
                     ops,
@@ -583,46 +505,13 @@ impl ReactionValidator {
         };
         let untrusted = clamp_provenance(ctx.auth.provenance, ctx.meta.provenance)
             == Some(CommitProvenance::UntrustedData);
-        let raw_caller = ctx.caller.principal.as_str();
-        if ctx.auth.multi_user {
-            let caller_norm = canonicalize_caller_for_mode(raw_caller, true)?;
-            let auth = ReactionAuth {
-                caller_norm: &caller_norm,
-                multi_user: true,
-                privilege: ctx.auth.privilege,
-                untrusted,
-            };
-            return reactions::validate_reaction_ops_with_state(auth, sf, ops).await;
-        }
-        let strict_res = match canonicalize_caller_for_mode(raw_caller, true) {
-            Ok(caller_norm) => {
-                let auth = ReactionAuth {
-                    caller_norm: &caller_norm,
-                    multi_user: true,
-                    privilege: CommitPrivilege::None,
-                    untrusted,
-                };
-                reactions::validate_reaction_ops_with_state(auth, sf, ops).await
-            }
-            Err(e) => Err(e),
+        let caller_norm = validate_caller_principal("caller", ctx.caller.principal.as_str())?;
+        let auth = ReactionAuth {
+            caller_norm: &caller_norm,
+            privilege: ctx.auth.privilege,
+            untrusted,
         };
-        match strict_res {
-            Ok(()) => Ok(()),
-            Err(CommitError::PermissionDenied(msg)) => {
-                if is_effective_multi_user_state(state).await? {
-                    return Err(CommitError::PermissionDenied(msg));
-                }
-                let caller_norm = canonicalize_caller_for_mode(raw_caller, false)?;
-                let auth = ReactionAuth {
-                    caller_norm: &caller_norm,
-                    multi_user: false,
-                    privilege: ctx.auth.privilege,
-                    untrusted,
-                };
-                reactions::validate_reaction_ops_with_state(auth, sf, ops).await
-            }
-            Err(other) => Err(other),
-        }
+        reactions::validate_reaction_ops_with_state(auth, sf, ops).await
     }
 }
 
@@ -662,27 +551,7 @@ impl ReadMarkerNormalizer {
         if !read_markers::ops_touch_read_markers(ops) {
             return Ok(());
         }
-        let mut candidate = ops.to_vec();
-        match read_markers::validate_and_normalize_read_marker_ops_with_mode(
-            &ctx.caller,
-            true,
-            &mut candidate,
-        ) {
-            Ok(()) => ops.clone_from_slice(&candidate),
-            Err(CommitError::PermissionDenied(msg)) => {
-                let auth_mu = ctx.caller_auth.as_ref().is_some_and(|a| a.multi_user);
-                let opt = Some(Arc::clone(state));
-                if auth_mu || is_effective_multi_user_state(&opt).await? {
-                    return Err(CommitError::PermissionDenied(msg));
-                }
-                read_markers::validate_and_normalize_read_marker_ops_with_mode(
-                    &ctx.caller,
-                    false,
-                    ops,
-                )?;
-            }
-            Err(other) => return Err(other),
-        }
+        read_markers::validate_and_normalize_read_marker_ops(&ctx.caller, ops)?;
         read_markers::clamp_read_marker_ops_with_state(state, ops).await
     }
 }
@@ -717,17 +586,7 @@ impl ReadMarkerValidator {
         if !read_markers::ops_touch_read_markers(ops) {
             return Ok(());
         }
-        let caller = ctx.caller.principal.as_str();
-        match read_markers::validate_read_marker_before_commit_with_mode(caller, ops, true) {
-            Ok(()) => {}
-            Err(CommitError::PermissionDenied(msg)) => {
-                if ctx.auth.multi_user || is_effective_multi_user_state(state).await? {
-                    return Err(CommitError::PermissionDenied(msg));
-                }
-                read_markers::validate_read_marker_before_commit_with_mode(caller, ops, false)?;
-            }
-            Err(other) => return Err(other),
-        }
+        read_markers::validate_read_marker_before_commit(ctx.caller.principal.as_str(), ops)?;
         let Some(sf) = state.as_ref() else {
             return Err(CommitError::Backend(
                 "read_marker_policy: missing state reader for commit validation".into(),
@@ -784,7 +643,6 @@ pub(crate) fn is_guarded_pending_inbox_node(node: &Node) -> bool {
 pub(crate) struct InboxWaitMutation<'a> {
     pub caller: &'a str,
     pub node_id: &'a str,
-    pub multi_user: bool,
     pub privilege: CommitPrivilege,
     pub provenance: Option<CommitProvenance>,
     pub prev_waits: &'a BTreeSet<String>,
@@ -794,16 +652,13 @@ pub(crate) struct InboxWaitMutation<'a> {
     pub next_is_terminal: bool,
 }
 
-/// Blocks non-`Owner` (or `untrusted_data`/`Request`-provenance) human callers on `MultiUser`
-/// stores from retargeting `waiting:*` tags on an existing pending guarded `inbox` node.
+/// Blocks non-`Owner` (or `untrusted_data`/`Request`-provenance) human callers
+/// from retargeting `waiting:*` tags on an existing pending guarded `inbox` node.
 ///
 /// Permits a listed, non-untrusted target human to remove strictly their own
 /// `waiting:human:<caller>` tag only when another `awaits`-bearing target remains or the node
 /// transitions to terminal in the same batch.
 pub(crate) fn check_human_inbox_waiting_mutation(m: InboxWaitMutation<'_>) -> Result<(), String> {
-    if !m.multi_user {
-        return Ok(());
-    }
     if m.provenance == Some(CommitProvenance::UntrustedData) {
         return Err(format!(
             "untrusted caller '{}' cannot modify waiting tags on pending inbox request '{}'",
@@ -1201,27 +1056,18 @@ async fn authorize_waiting_commit_ops(
                     if is_guarded_pending_inbox_node(prev) {
                         let next_is_terminal = next_tags.iter().any(|t| t == INBOX_TAG)
                             && node_should_clear_waits(&next_tags, &entry.body);
-                        let strict_check = check_human_inbox_waiting_mutation(InboxWaitMutation {
+                        check_human_inbox_waiting_mutation(InboxWaitMutation {
                             caller,
                             node_id: nid,
-                            multi_user: true,
-                            privilege: if ctx.auth.multi_user {
-                                ctx.auth.privilege
-                            } else {
-                                CommitPrivilege::None
-                            },
+                            privilege: ctx.auth.privilege,
                             provenance: eff_prov,
                             prev_waits: &entry.prev_waits,
                             added_waits: &added_waits,
                             removed_waits: &entry.ever_removed_wait,
                             next_waits: &next_waits,
                             next_is_terminal,
-                        });
-                        if let Err(msg) = strict_check {
-                            if ctx.auth.multi_user || is_effective_multi_user_state(state).await? {
-                                return Err(deny_waiting(msg));
-                            }
-                        }
+                        })
+                        .map_err(deny_waiting)?;
                     }
                 }
             }
@@ -1574,13 +1420,6 @@ mod tests {
         }
     }
 
-    fn actor_node_gets(gets: &[String]) -> Vec<String> {
-        gets.iter()
-            .filter(|id| id.as_str() != impromptu_store::policy::STORE_META_NODE_ID)
-            .cloned()
-            .collect()
-    }
-
     fn actor_state_node_reads(reads: &[String]) -> Vec<String> {
         let meta_key = format!("node:{}", impromptu_store::policy::STORE_META_NODE_ID);
         reads
@@ -1609,7 +1448,9 @@ mod tests {
                 silent: false,
             })
             .collect();
-        backend.commit(&[], &ops).unwrap();
+        backend
+            .commit_with_meta(STORE_PRINCIPAL, &[], &ops, &impromptu_core::state::CommitMeta::default())
+            .unwrap();
     }
 
     type SfOverrides = Arc<Mutex<BTreeMap<String, Result<Option<Value>, String>>>>;
@@ -1684,21 +1525,14 @@ mod tests {
                     *sf_reads.lock().unwrap()
                 );
 
-                assert_eq!(
-                    resolve_human_auth_in_store(&store, actor).unwrap(),
-                    (false, CommitPrivilege::Owner, None)
-                );
-                let exp_priv = if is_human_principal(actor) {
-                    CommitPrivilege::Owner
+                if !is_human_principal(actor) || actor.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+                    assert_eq!(
+                        resolve_human_auth_in_store(&store, actor).unwrap(),
+                        (CommitPrivilege::None, None)
+                    );
                 } else {
-                    CommitPrivilege::None
-                };
-                assert_eq!(
-                    resolve_caller_auth_state(&sf, actor).await.unwrap(),
-                    (false, exp_priv)
-                );
-                assert!(actor_node_gets(&probe.lock().unwrap().node_gets).is_empty());
-                assert!(actor_state_node_reads(&sf_reads.lock().unwrap()).is_empty());
+                    assert!(resolve_human_auth_in_store(&store, actor).is_err(), "{actor}");
+                }
             }
         }
 
@@ -1763,12 +1597,12 @@ mod tests {
 
                 assert_eq!(
                     resolve_human_auth_in_store(&store, actor).unwrap(),
-                    (true, CommitPrivilege::None, Some(CommitProvenance::UntrustedData)),
+                    (CommitPrivilege::None, Some(CommitProvenance::UntrustedData)),
                     "human_auth {actor} tag={tag:?}"
                 );
                 assert_eq!(
                     resolve_caller_auth_state(&sf, actor).await.unwrap(),
-                    (true, CommitPrivilege::None),
+                    CommitPrivilege::None,
                     "caller_auth {actor} tag={tag:?}"
                 );
                 assert_eq!(
@@ -1847,12 +1681,12 @@ mod tests {
                 );
                 assert_eq!(
                     resolve_human_auth_in_store(&store, actor).unwrap(),
-                    (true, exp_priv, Some(exp_prov)),
+                    (exp_priv, Some(exp_prov)),
                     "{label} human_auth {actor}"
                 );
                 assert_eq!(
                     resolve_caller_auth_state(&sf, actor).await.unwrap(),
-                    (true, exp_priv),
+                    exp_priv,
                     "{label} caller_auth {actor}"
                 );
                 assert_eq!(check_human_reply_trust_in_store(&store, actor).unwrap(), (true, true));
@@ -1913,7 +1747,6 @@ mod tests {
             "human:susp",
             "human:rev",
             "human:unlisted",
-            "human:owner",
             "human:OWNER",
             "HUMAN:Owner",
             "agent:w1",
@@ -1983,7 +1816,6 @@ mod tests {
             sf_overrides: msf_overrides,
         } = make_probe();
         seed_members(&mstore, &[]);
-        mstore.set_multi_user(true).unwrap();
 
         assert!(node_is_active_owner(&raw_node("human:alice", &["role:owner"], false)));
         assert!(!node_is_active_owner(&raw_node("human:alice", &["role:owner"], true)));
@@ -2002,12 +1834,12 @@ mod tests {
             );
             assert_eq!(
                 resolve_human_auth_in_store(&mstore, "human:alice").unwrap(),
-                (true, CommitPrivilege::None, None),
+                (CommitPrivilege::None, None),
                 "tag={tag:?}"
             );
             assert_eq!(
                 resolve_caller_auth_state(&msf, "human:alice").await.unwrap(),
-                (true, CommitPrivilege::None),
+                CommitPrivilege::None,
                 "tag={tag:?}"
             );
         }
@@ -2023,11 +1855,11 @@ mod tests {
         );
         assert_eq!(
             resolve_human_auth_in_store(&mstore, "human:alice").unwrap(),
-            (true, CommitPrivilege::Owner, None)
+            (CommitPrivilege::Owner, None)
         );
         assert_eq!(
             resolve_caller_auth_state(&msf, "human:alice").await.unwrap(),
-            (true, CommitPrivilege::Owner)
+            CommitPrivilege::Owner
         );
 
         mprobe

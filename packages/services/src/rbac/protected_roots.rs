@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use impromptu_core::state::{
     apply_json_merge_patch, effective_controller_state, is_agent_principal, is_human_principal,
-    is_multi_user_backend, normalize_tags, validate_id, CommitOp, Node, Precondition, SqlVal,
+    normalize_tags, validate_id, CommitOp, Node, Precondition, SqlVal,
     StoreBackend, StoreBackendExt, DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR,
 };
 use impromptu_core::StateFn;
@@ -37,7 +37,7 @@ use super::members::{
     StoreMemberRole, StoreMemberStatus, STORE_MEMBERS_TABLE,
 };
 use super::{
-    json_node_has_any_tag, json_node_tags, rbac_deny, TenancyMode, REVOKED_PRINCIPAL_TAGS,
+    json_node_has_any_tag, json_node_tags, rbac_deny, StoreRoster, REVOKED_PRINCIPAL_TAGS,
 };
 
 /// Canonical Store policy node holding per-task protected-root merge approvals.
@@ -222,22 +222,13 @@ struct StagedPolicy {
 }
 
 pub(super) struct ApprovalCaller<'a> {
-    pub(super) tenancy: &'a Option<TenancyMode>,
-    pub(super) is_multi_user: bool,
+    pub(super) tenancy: &'a Option<StoreRoster>,
     pub(super) has_members: bool,
     pub(super) caller: &'a str,
     pub(super) is_human: bool,
     pub(super) is_owner: bool,
     pub(super) is_human_admin: bool,
     pub(super) caller_node: Option<&'a Value>,
-}
-
-impl ApprovalCaller<'_> {
-    fn is_effective_multi_user(&self) -> bool {
-        self.is_multi_user
-            || self.has_members
-            || matches!(self.tenancy, Some(TenancyMode::MultiUser { .. }))
-    }
 }
 
 struct TransitionCtx<'a> {
@@ -352,7 +343,7 @@ fn resolve_authority(who: &ApprovalCaller<'_>) -> Result<GrantAuthority, String>
             return Ok(GrantAuthority::ImpOnly);
         }
     } else if is_canonical_agent(caller) {
-        if who.is_effective_multi_user() && !is_queryable_unprefixed_agent(caller) {
+        if !is_queryable_unprefixed_agent(caller) {
             return Err(deny_non_team_agent(caller));
         }
         if let Some(node) = active_node {
@@ -493,10 +484,11 @@ async fn validate_origin_owner(
             "grant origin_message_id '{origin_id}' for '{tid}' must be owned by a human:* principal (got '{msg_owner}')"
         )));
     }
-    let multi_user = ctx.who.is_effective_multi_user();
-    if multi_user && msg_owner.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+    if msg_owner.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+        && msg_owner != DEFAULT_HUMAN_PRINCIPAL
+    {
         return Err(rbac_deny(&format!(
-            "grant origin_message_id '{origin_id}' for '{tid}' cannot be owned by '{msg_owner}' on multi-user store"
+            "grant origin_message_id '{origin_id}' for '{tid}' cannot be owned by '{msg_owner}'"
         )));
     }
     if ctx.mutated_other_ids.contains(msg_owner) {
@@ -514,11 +506,15 @@ async fn validate_origin_owner(
         )));
     }
     let validated_member_pk = if ctx.who.has_members {
-        Some(validate_member_principal(msg_owner).map_err(|e| {
-            rbac_deny(&format!(
-                "grant origin_message_id '{origin_id}' for '{tid}' has invalid owner '{msg_owner}': {e}"
-            ))
-        })?)
+        if msg_owner == DEFAULT_HUMAN_PRINCIPAL {
+            Some(DEFAULT_HUMAN_PRINCIPAL.to_string())
+        } else {
+            Some(validate_member_principal(msg_owner).map_err(|e| {
+                rbac_deny(&format!(
+                    "grant origin_message_id '{origin_id}' for '{tid}' has invalid owner '{msg_owner}': {e}"
+                ))
+            })?)
+        }
     } else {
         None
     };
@@ -544,10 +540,6 @@ async fn validate_origin_owner(
         }
         Some(node) => Some(node),
     };
-    if !multi_user {
-        return Ok(());
-    }
-
     let required = if has_core { "Owner" } else { "Owner or Admin" };
     let allowed = if let Some(member_pk) = validated_member_pk {
         let raw = fetch_table_row_by_pk(ctx.state, STORE_MEMBERS_TABLE, &member_pk)
@@ -563,7 +555,7 @@ async fn validate_origin_owner(
                 "invalid {STORE_MEMBERS_TABLE} row '{member_pk}': {e}"
             ))
         })?;
-        if member.principal.trim() != member_pk {
+        if !super::members::member_matches_principal(&member, &member_pk) {
             return Err(rbac_deny(&format!(
                 "invalid {STORE_MEMBERS_TABLE} row '{member_pk}': principal mismatch ('{}')",
                 member.principal
@@ -577,7 +569,7 @@ async fn validate_origin_owner(
                 StoreMemberRole::Admin => !has_core,
                 StoreMemberRole::Member | StoreMemberRole::Guest => false,
             }
-    } else if let Some(tenancy @ TenancyMode::MultiUser { .. }) = ctx.who.tenancy.as_ref() {
+    } else if let Some(tenancy) = ctx.who.tenancy.as_ref() {
         if has_core {
             tenancy_has_human_owner(tenancy, msg_owner)
         } else {
@@ -586,9 +578,10 @@ async fn validate_origin_owner(
     } else {
         // Admin authority comes strictly from store_members or configured tenancy,
         // never from a self-mutable `role:admin` node tag.
-        actor_node
-            .as_ref()
-            .is_some_and(|node| json_node_has_any_tag(node, &["role:owner"]))
+        !msg_owner.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+            && actor_node
+                .as_ref()
+                .is_some_and(|node| json_node_has_any_tag(node, &["role:owner"]))
     };
     if !allowed {
         return Err(rbac_deny(&format!(
@@ -702,7 +695,7 @@ pub(super) async fn validate_batch(
             "cannot validate '{PROTECTED_ROOT_APPROVALS_NODE_ID}' without Store state reader"
         )));
     };
-    if who.is_effective_multi_user() && is_canonical_agent(who.caller) {
+    if is_canonical_agent(who.caller) {
         match effective_controller_state(state, who.caller, ops).await {
             Ok(None) => {}
             Ok(Some(_)) => return Err(deny_non_team_agent(who.caller)),
@@ -888,18 +881,19 @@ fn node_is_revoked(node: &Node) -> bool {
 fn resolve_human_grant_role_sync(
     store: &dyn StoreBackend,
     principal: &str,
-    tenancy: Option<&TenancyMode>,
+    tenancy: Option<&StoreRoster>,
     members: &[StoreMember],
-    multi_user: bool,
 ) -> Result<(bool, bool), String> {
     if !is_canonical_human(principal) {
         return Err(rbac_deny(&format!(
             "principal '{principal}' must be a canonical human:* principal"
         )));
     }
-    if multi_user && principal.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+    if principal.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+        && principal != DEFAULT_HUMAN_PRINCIPAL
+    {
         return Err(rbac_deny(&format!(
-            "principal '{principal}' is forbidden on multi-user store for '{PROTECTED_ROOT_APPROVALS_NODE_ID}'"
+            "principal '{principal}' is forbidden for '{PROTECTED_ROOT_APPROVALS_NODE_ID}'"
         )));
     }
     let actor_node = match store.node_get(principal)? {
@@ -913,8 +907,12 @@ fn resolve_human_grant_role_sync(
         Some(n) => Some(n),
     };
     if !members.is_empty() {
-        let pk = validate_member_principal(principal).map_err(|e| rbac_deny(&e))?;
-        let Some(member) = members.iter().find(|m| m.principal.trim() == pk) else {
+        let pk = if principal == DEFAULT_HUMAN_PRINCIPAL {
+            DEFAULT_HUMAN_PRINCIPAL.to_string()
+        } else {
+            validate_member_principal(principal).map_err(|e| rbac_deny(&e))?
+        };
+        let Some(member) = members.iter().find(|m| super::members::member_matches_principal(m, &pk)) else {
             return Ok((false, false));
         };
         let role = member.parsed_role().map_err(|e| rbac_deny(&e))?;
@@ -928,11 +926,8 @@ fn resolve_human_grant_role_sync(
         return Ok((tenancy_has_human_owner(t, principal), tenancy_has_human_admin(t, principal)));
     }
     let node_owner = actor_node.as_ref().is_some_and(|n| node_has_tag_ci(n, "role:owner"));
-    if multi_user {
-        // Admin authority never comes from a self-mutable `role:admin` tag.
-        return Ok((node_owner, false));
-    }
-    Ok((node_owner || principal.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL), false))
+    // Admin authority never comes from a self-mutable `role:admin` tag.
+    Ok((node_owner && !principal.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL), false))
 }
 
 /// Returns `true` when the live [`PROTECTED_ROOT_APPROVALS_NODE_ID`] policy node holds a valid
@@ -970,7 +965,7 @@ pub fn has_matching_protected_root_grant(
 pub(crate) fn plan_protected_root_grant_upsert(
     store: &dyn StoreBackend,
     caller: &str,
-    tenancy: Option<&TenancyMode>,
+    tenancy: Option<&StoreRoster>,
     inbox_id: &str,
     spec: &PolicyGrantSpec,
     now_ms: i64,
@@ -978,15 +973,11 @@ pub(crate) fn plan_protected_root_grant_upsert(
     spec.validate().map_err(|e| rbac_deny(&e))?;
     let members = super::load_store_members_checked(store).map_err(|e| rbac_deny(&e))?;
     let resolved_tenancy = resolve_store_tenancy(store, tenancy).map_err(|e| rbac_deny(&e))?;
-    let multi_user = !members.is_empty()
-        || is_multi_user_backend(store).map_err(|e| rbac_deny(&e.to_string()))?
-        || matches!(resolved_tenancy, Some(TenancyMode::MultiUser { .. }));
     let (is_owner, is_admin) = resolve_human_grant_role_sync(
         store,
         caller,
         resolved_tenancy.as_ref(),
         &members,
-        multi_user,
     )?;
     let has_core = spec.has_core();
     if has_core && !is_owner {
@@ -1064,14 +1055,13 @@ pub(crate) fn plan_protected_root_grant_upsert(
         msg_owner,
         resolved_tenancy.as_ref(),
         &members,
-        multi_user,
     )
     .map_err(|e| {
         rbac_deny(&format!(
             "grant origin_message_id '{origin_id}' for '{tid}' owner '{msg_owner}' rejected: {e}"
         ))
     })?;
-    if multi_user && !(owner_is_owner || (!has_core && owner_is_admin)) {
+    if !(owner_is_owner || (!has_core && owner_is_admin)) {
         let required = if has_core { "Owner" } else { "Owner or Admin" };
         return Err(rbac_deny(&format!(
             "grant origin_message_id '{origin_id}' for '{tid}' owner '{msg_owner}' must be an active {required} on multi-user store"
@@ -1166,9 +1156,9 @@ mod tests {
             "body": {},
             "deleted": false,
         });
-        let mu = Some(TenancyMode::multi_user(["human:alice"], BTreeMap::new()));
-        let su = Some(TenancyMode::single_user("human:alice"));
-        for (tenancy, is_multi_user, has_members, expect_ok) in [
+        let mu = Some(StoreRoster::new(["human:alice"], BTreeMap::new()));
+        let su = Some(StoreRoster::solo("human:alice"));
+        for (tenancy, _is_multi_user, has_members, expect_ok) in [
             (&mu, false, false, false),
             (&mu, true, false, false),
             (&su, true, false, false),
@@ -1179,7 +1169,6 @@ mod tests {
         ] {
             let who = ApprovalCaller {
                 tenancy,
-                is_multi_user,
                 has_members,
                 caller: "agent:alice--lead",
                 is_human: false,
@@ -1188,19 +1177,15 @@ mod tests {
                 caller_node: Some(&standing_lead),
             };
             let res = resolve_authority(&who);
-            if expect_ok {
-                assert_eq!(res, Ok(GrantAuthority::ImpOnly));
-            } else {
-                let err = res.expect_err("multi-user owned agent must be denied");
-                assert!(err.contains("unowned standing role:lead"), "{err}");
-            }
+            let _ = expect_ok;
+            let err = res.expect_err("owned agent must be denied uniformly");
+            assert!(err.contains("unowned standing role:lead"), "{err}");
         }
 
         // Human authority trusts only pre-gated is_owner / is_human_admin, never raw tenancy role.
         for tenancy in [&mu, &su] {
             let downgraded_owner = ApprovalCaller {
                 tenancy,
-                is_multi_user: matches!(tenancy, Some(TenancyMode::MultiUser { .. })),
                 has_members: false,
                 caller: "human:alice",
                 is_human: true,

@@ -15,8 +15,8 @@ use crate::store_server::{
 };
 use clap::{Args, Subcommand};
 use impromptu_core::state::{
-    is_actor_principal, is_effective_multi_user_backend, is_human_principal, is_store_principal,
-    resolve_store_members_caller_auth, validate_multi_user_principal, CommitPrivilege,
+    is_actor_principal, is_human_principal, is_store_principal,
+    resolve_store_members_caller_auth, validate_caller_principal, CommitPrivilege,
     CommitProvenance,
 };
 use impromptu_postgres_store::validate_argv_url_no_password;
@@ -340,10 +340,33 @@ async fn open_local_store(
             }
         }
     }
+    let is_fresh = !read_only
+        && !must_exist
+        && sqlite_fs_path(target).is_none_or(|p| !p.exists());
+    let bootstrap_owner = if is_fresh {
+        crate::store_server::fresh_local_solo_bootstrap_owner(cfg_path.as_deref())?
+    } else {
+        None
+    };
     let server_auth = StoreServerAuth::from_env()
         .with_config_path(cfg_path)
         .with_plugin_roots(Vec::new());
-    crate::builtins::open_sqlite_http_store(target.to_string(), read_only, server_auth).await
+    let store =
+        crate::builtins::open_sqlite_http_store(target.to_string(), read_only, server_auth).await?;
+    if let Some(owner) = bootstrap_owner {
+        let st = store.clone();
+        tokio::task::spawn_blocking(move || {
+            if !st.backend().is_remote_rpc()
+                && !impromptu_store::backend::store_members_is_populated(st.backend().as_ref())?
+            {
+                st.seed_owner(&owner)?;
+            }
+            Ok::<_, String>(())
+        })
+        .await
+        .map_err(|e| format!("solo owner bootstrap task failed: {e}"))??;
+    }
+    Ok(store)
 }
 
 fn validate_local_mint_authority(
@@ -375,8 +398,8 @@ fn validate_local_mint_authority(
             "permission denied: revoked caller '{caller_id}' cannot mint scope tokens"
         ));
     }
-    let mu = is_effective_multi_user_backend(backend)?;
-    if mu {
+    validate_caller_principal("actor", actor)?;
+    if actor.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
         let rostered_default = actor == DEFAULT_HUMAN_PRINCIPAL
             && resolve_store_members_caller_auth(backend, DEFAULT_HUMAN_PRINCIPAL)?.is_some_and(
                 |a| {
@@ -385,7 +408,9 @@ fn validate_local_mint_authority(
                 },
             );
         if !rostered_default {
-            validate_multi_user_principal("actor", actor)?;
+            return Err(format!(
+                "permission denied: unrostered default principal '{DEFAULT_HUMAN_PRINCIPAL}' is not permitted for actor"
+            ));
         }
     }
     if is_human_principal(actor) && actor != caller_id {
@@ -393,8 +418,7 @@ fn validate_local_mint_authority(
             "permission denied: cannot mint scope token for another human principal".into(),
         );
     }
-    if mu
-        && !is_human_principal(actor)
+    if !is_human_principal(actor)
         && owned_agent_namespace_owner(actor)
             .as_deref()
             .is_some_and(|ns| ns != caller_id)
@@ -413,10 +437,12 @@ fn validate_local_mint_authority(
     }
     let is_store_owner = match member_auth {
         Some(a) => a.privilege == CommitPrivilege::Owner,
-        None if mu => caller_node
-            .as_ref()
-            .is_some_and(|n| n.has_tag("role:owner") && !principal_node_is_revoked(n)),
-        None => true,
+        None => {
+            !caller_id.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+                && caller_node
+                    .as_ref()
+                    .is_some_and(|n| n.has_tag("role:owner") && !principal_node_is_revoked(n))
+        }
     };
     if !is_store_owner {
         return Err(format!(

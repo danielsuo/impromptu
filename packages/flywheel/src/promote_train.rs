@@ -2067,15 +2067,7 @@ impl PromoteTrain {
         if let Ok((st, _)) = self.load_state() {
             floor = floor.max(st.next_batch_seq);
         }
-        if let Ok(Some(st)) = self.load_owner_promote_train_state() {
-            floor = floor.max(st.next_batch_seq);
-        }
         if let Ok((st, _)) = self.load_merge_train_state() {
-            floor = floor
-                .max(st.next_batch_seq)
-                .max(st.active_prep.as_ref().map_or(0, |p| p.batch_id));
-        }
-        if let Ok(Some(st)) = self.load_owner_merge_train_state() {
             floor = floor
                 .max(st.next_batch_seq)
                 .max(st.active_prep.as_ref().map_or(0, |p| p.batch_id));
@@ -2099,9 +2091,9 @@ impl PromoteTrain {
     }
 
     pub(crate) fn merge_train_state_node_id(&self) -> String {
-        format_state_node_id(&self.caller.principal, STATE_MERGE_TRAIN_KEY).unwrap_or_else(|_| {
-            format!("state:{}:{STATE_MERGE_TRAIN_KEY}", self.caller.principal)
-        })
+        let owner = impromptu_core::state::STORE_PRINCIPAL;
+        format_state_node_id(owner, STATE_MERGE_TRAIN_KEY)
+            .unwrap_or_else(|_| format!("state:{owner}:{STATE_MERGE_TRAIN_KEY}"))
     }
 
     pub fn load_merge_train_state(&self) -> Result<(MergeTrainState, u64), String> {
@@ -2129,10 +2121,6 @@ impl PromoteTrain {
             }
         }
         merged.next_batch_seq = merged.next_batch_seq.max(self.current_batch_seq());
-        if let Some(owner_st) = self.load_owner_merge_train_state()? {
-            merged.merge_control_from(&owner_st);
-            merged.next_batch_seq = merged.next_batch_seq.max(owner_st.next_batch_seq);
-        }
         let (prev_st, prev_v) = self.load_merge_train_state()?;
         merged.sync_episode_starts((prev_v > 0).then_some(&prev_st), self.store.now_ms());
         let mut expected = expected_version;
@@ -2160,10 +2148,6 @@ impl PromoteTrain {
                         .map_or(expected + 1, |n| n.version));
                 }
                 Err(CommitError::PreconditionFailed(_)) if attempt < 3 => {
-                    if let Some(owner_st) = self.load_owner_merge_train_state()? {
-                        merged.merge_control_from(&owner_st);
-                        merged.next_batch_seq = merged.next_batch_seq.max(owner_st.next_batch_seq);
-                    }
                     let (latest, v) = self.load_merge_train_state()?;
                     merged.merge_control_from(&latest);
                     merged.sync_episode_starts((v > 0).then_some(&latest), self.store.now_ms());
@@ -2179,59 +2163,9 @@ impl PromoteTrain {
         Err(format!("CAS contention saving merge_train state '{id}'"))
     }
 
-    fn load_owner_merge_train_state(&self) -> Result<Option<MergeTrainState>, String> {
-        if self.caller.principal == "human:owner" {
-            return Ok(None);
-        }
-        let Ok(owner_id) = format_state_node_id("human:owner", STATE_MERGE_TRAIN_KEY) else {
-            return Ok(None);
-        };
-        let Some(node) = self.store.node_get(&owner_id)? else {
-            return Ok(None);
-        };
-        if node.deleted {
-            return Ok(None);
-        }
-        Ok(serde_json::from_value::<MergeTrainState>(node.body).ok())
-    }
-
-    fn load_owner_promote_train_state(&self) -> Result<Option<PromoteTrainState>, String> {
-        if self.caller.principal == "human:owner" {
-            return Ok(None);
-        }
-        let Ok(owner_id) = format_state_node_id("human:owner", STATE_PROMOTE_TRAIN_KEY) else {
-            return Ok(None);
-        };
-        let Some(node) = self.store.node_get(&owner_id)? else {
-            return Ok(None);
-        };
-        if node.deleted {
-            return Ok(None);
-        }
-        Ok(serde_json::from_value::<PromoteTrainState>(node.body).ok())
-    }
-
-    /// Loads this `PromoteTrain`'s [`MergeTrainState`] merged with any newer operator control
-    /// checkpoint (or genuinely newer active preparation lease when primary is absent or behind)
-    /// on canonical `state:human:owner:flywheel.merge_train.state`.
+    /// Loads the canonical [`MergeTrainState`] from `state:store:flywheel.merge_train.state`.
     pub fn effective_merge_train_state(&self) -> Result<MergeTrainState, String> {
-        let (mut eff, ver) = self.load_merge_train_state()?;
-        if let Some(owner_st) = self.load_owner_merge_train_state()? {
-            eff.merge_control_from(&owner_st);
-            if eff.active_prep.is_none() {
-                if let Some(owner_prep) = owner_st.active_prep {
-                    let owner_prep_is_newer = ver == 0
-                        || owner_prep.started_at_ms > eff.updated_at_ms
-                        || (owner_prep.batch_id > eff.next_batch_seq
-                            && owner_st.updated_at_ms >= eff.updated_at_ms);
-                    if owner_prep_is_newer {
-                        eff.active_prep = Some(owner_prep);
-                        eff.updated_at_ms = eff.updated_at_ms.max(owner_st.updated_at_ms);
-                    }
-                }
-            }
-        }
-        Ok(eff)
+        Ok(self.load_merge_train_state()?.0)
     }
 
     /// Returns `true` when the submit lane has an active operator `pause_train` hold.
@@ -2241,11 +2175,7 @@ impl PromoteTrain {
 
     /// Returns `true` when the promote lane has an active operator `pause_train` hold.
     pub fn is_promote_paused(&self) -> Result<bool, String> {
-        let (mut eff, _) = self.load_state()?;
-        if let Some(owner_st) = self.load_owner_promote_train_state()? {
-            eff.merge_control_from(&owner_st);
-        }
-        Ok(eff.paused)
+        Ok(self.load_state()?.0.paused)
     }
 
     pub fn wake_submit_lane(&self) {
@@ -2402,9 +2332,9 @@ impl PromoteTrain {
     }
 
     fn state_node_id(&self) -> String {
-        format_state_node_id(&self.caller.principal, STATE_PROMOTE_TRAIN_KEY).unwrap_or_else(|_| {
-            format!("state:{}:{STATE_PROMOTE_TRAIN_KEY}", self.caller.principal)
-        })
+        let owner = impromptu_core::state::STORE_PRINCIPAL;
+        format_state_node_id(owner, STATE_PROMOTE_TRAIN_KEY)
+            .unwrap_or_else(|_| format!("state:{owner}:{STATE_PROMOTE_TRAIN_KEY}"))
     }
 
     pub fn load_state(&self) -> Result<(PromoteTrainState, u64), String> {
@@ -2441,13 +2371,6 @@ impl PromoteTrain {
             }
         }
         merged.next_batch_seq = merged.next_batch_seq.max(self.current_batch_seq());
-        if let Some(owner_st) = self.load_owner_promote_train_state()? {
-            merged.merge_control_from(&owner_st);
-            merged.next_batch_seq = merged.next_batch_seq.max(owner_st.next_batch_seq);
-            merged.last_binary_promoted_at_ms = merged
-                .last_binary_promoted_at_ms
-                .max(owner_st.last_binary_promoted_at_ms);
-        }
         let mut expected = expected_version;
         for attempt in 0..4 {
             let tags = normalize_tags(["state", "flywheel"])?;
@@ -2476,13 +2399,6 @@ impl PromoteTrain {
                     return Ok(next_ver);
                 }
                 Err(CommitError::PreconditionFailed(_)) if attempt < 3 => {
-                    if let Some(owner_st) = self.load_owner_promote_train_state()? {
-                        merged.merge_control_from(&owner_st);
-                        merged.next_batch_seq = merged.next_batch_seq.max(owner_st.next_batch_seq);
-                        merged.last_binary_promoted_at_ms = merged
-                            .last_binary_promoted_at_ms
-                            .max(owner_st.last_binary_promoted_at_ms);
-                    }
                     let (latest, v) = self.load_state()?;
                     merged.merge_control_from(&latest);
                     merged.next_batch_seq = merged
@@ -2939,23 +2855,6 @@ impl PromoteTrain {
         }
 
         let (mut state, mut state_ver) = self.load_state()?;
-        if self.caller.principal != "human:owner" {
-            if let Ok(owner_id) = format_state_node_id("human:owner", STATE_PROMOTE_TRAIN_KEY) {
-                if let Some(node) = self.store.node_get(&owner_id)? {
-                    if !node.deleted {
-                        if let Ok(owner_st) =
-                            serde_json::from_value::<PromoteTrainState>(node.body)
-                        {
-                            let before = state.clone();
-                            state.merge_control_from(&owner_st);
-                            if state != before {
-                                state_ver = self.save_state_in_place(&mut state, state_ver)?;
-                            }
-                        }
-                    }
-                }
-            }
-        }
         if state.pending_restart.is_some() {
             return self
                 .reconcile_pending_restart(&mut state, &mut state_ver, &cfg)
@@ -6489,6 +6388,7 @@ mod tests {
     #[test]
     fn double_save_after_concurrent_control_mutations_preserves_control_state() {
         let store = in_memory_store();
+        store.seed_owner("human:owner").unwrap();
         let owner = Caller::new("human:owner");
         let cfg = FlywheelConfig {
             enabled: true,
@@ -6649,6 +6549,7 @@ mod tests {
 
         // (a) Non-owner caller merges newer owner control state on attempt 0 (no PreconditionFailed).
         let store = in_memory_store();
+        store.seed_owner("human:owner").unwrap();
         let owner = Caller::new("human:owner");
         let cfg = FlywheelConfig {
             enabled: true,
@@ -6685,7 +6586,7 @@ mod tests {
         let v1 = daemon_train
             .save_state_in_place(&mut daemon_state, 0)
             .unwrap();
-        assert_eq!(v1, 1);
+        assert_eq!(v1, 2);
         assert!(daemon_state.paused);
         assert_eq!(daemon_state.pause_reason.as_deref(), Some("owner freeze"));
         assert_eq!(daemon_state.control_seq, 5);
@@ -6697,7 +6598,7 @@ mod tests {
         let v2 = daemon_train
             .save_state_in_place(&mut daemon_state, v1)
             .unwrap();
-        assert_eq!(v2, 2);
+        assert_eq!(v2, 3);
         let (reloaded, _) = daemon_train.load_state().unwrap();
         assert!(reloaded.paused);
         assert_eq!(reloaded.control_seq, 5);
@@ -6868,6 +6769,7 @@ mod tests {
         }
 
         let store = in_memory_store();
+        store.seed_owner("human:owner").unwrap();
         let owner = Caller::new("human:owner");
         let mut cfg = FlywheelConfig {
             enabled: true,
@@ -7012,6 +6914,7 @@ mod tests {
         );
 
         let store = in_memory_store();
+        store.seed_owner("human:owner").unwrap();
         let owner = Caller::new("human:owner");
         let cfg = FlywheelConfig {
             enabled: true,
@@ -7520,6 +7423,7 @@ mod tests {
         };
 
         let store = in_memory_store();
+        store.seed_owner("human:owner").unwrap();
         let owner = Caller::new("human:owner");
         let cfg = FlywheelConfig { enabled: true, ..FlywheelConfig::default() };
         let train = PromoteTrain::new(

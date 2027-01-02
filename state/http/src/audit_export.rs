@@ -830,7 +830,6 @@ pub(crate) async fn handle_audit_export(
     };
     let caller_human = human_id.clone();
     let caller_identity = auth.identity.clone();
-    let server_multi_user = state.server_auth.is_multi_user();
     let store = state.store.clone();
     let invites_store = state.invites.clone();
     let scoped_tokens = state.scoped_tokens.clone();
@@ -839,10 +838,8 @@ pub(crate) async fn handle_audit_export(
 
     let bundle = run_blocking(move || {
         let backend = store.backend().as_ref();
-        let meta_mu = crate::auth::is_multi_user_store_meta(backend)?;
         let (role, _has_members) = require_active_owner_or_admin(
             backend,
-            server_multi_user || meta_mu,
             &caller_identity,
             "audit export requires active Owner role",
             Some("audit export requires active Owner role"),

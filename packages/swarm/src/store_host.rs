@@ -623,7 +623,6 @@ pub struct NodeVisibilityReq<'a> {
     pub store: &'a dyn StoreBackend,
     pub alias: &'a str,
     pub caller: &'a str,
-    pub multi_user: bool,
     pub is_human: bool,
     pub node: &'a Node,
     pub fallback_authorizer: Option<&'a ReadAuthorizerHandle>,
@@ -771,7 +770,7 @@ pub trait SwarmStoreHost: Send + Sync {
     }
 
     fn is_node_visible_for_principal(&self, req: NodeVisibilityReq<'_>) -> Result<bool, String> {
-        pure_is_node_visible_for_principal(req.store, req.caller, req.multi_user, req.node, req.fallback_authorizer)
+        pure_is_node_visible_for_principal(req.store, req.caller, req.node, req.fallback_authorizer)
     }
 
     fn mint_socket_principal_token(

@@ -1175,7 +1175,6 @@ async fn is_subscriber_member_live(
         && is_scoped_store_live_async(scoped).await
         && is_store_member_active_async(
             state.store.backend(),
-            state.server_auth.is_multi_user(),
             identity,
             scoped.is_some(),
         )
@@ -1621,8 +1620,7 @@ pub(crate) async fn handle_events(
                     }
                     if !is_store_member_active_async(
                         state.store.backend(),
-                        state.server_auth.is_multi_user(),
-                        &sub.identity,
+                                    &sub.identity,
                         sub.scoped_store.is_some(),
                     )
                     .await

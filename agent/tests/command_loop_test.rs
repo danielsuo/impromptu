@@ -432,6 +432,7 @@ async fn fail_closed_ttl_unknown_op_and_one_way_approval_gates() {
     assert_eq!(read_command(&store, "cmd:unk-1").status, AgentCommandStatus::Failed);
 
     // 3. OneWay without approval fails closed.
+    store.seed_owner(ALICE).unwrap();
     commit_command(
         &store,
         ALICE,
@@ -963,6 +964,7 @@ async fn one_way_approval_rejects_forged_nodes_arbitrary_human_nodes_replay_and_
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
     // 5. Positive controls: valid human `approval:*` and valid human-resolved `inbox:*` execute.
+    store.seed_owner(ALICE).unwrap();
     store
         .backend()
         .commit_with_meta(
@@ -1373,6 +1375,7 @@ async fn policy_overlay_durable_turns_compiles_with_head_policy_model_and_enforc
     assert_eq!(bundle.node_rules.len(), 1);
 
     let (store, _) = durable_turn_store_with_clock(1_700_000_000_000);
+    store.seed_owner(ALICE).unwrap();
     for (id, body) in &docs {
         store
             .commit_with_meta(
@@ -1977,6 +1980,8 @@ async fn one_way_quorum_requires_m_distinct_verified_human_events() {
     );
 
     // Now have Bob and Alice both commit server-stamped NodePut events on approval:q2 and run cmd:quorum-2!
+    store.seed_owner(ALICE).unwrap();
+    store.seed_owner("human:bob").unwrap();
     store
         .backend()
         .commit_with_meta(
@@ -2567,7 +2572,7 @@ mod approval_hardening_helpers {
                             StoreRead::TableGet { pk, .. } => {
                                 Ok(Some(StoreReadResult::TableRow(Self::find_row(get_rows, pk))))
                             }
-                            StoreRead::TableQuery { query, .. } if query.limit == Some(1) => {
+                            StoreRead::TableQuery { query, .. } if query.limit != Some(500) => {
                                 Ok(Some(StoreReadResult::TableRows(
                                     get_rows.iter().take(1).cloned().collect(),
                                 )))
@@ -2589,7 +2594,7 @@ mod approval_hardening_helpers {
                                     .then(|| text_row(owner, "owner", "active"));
                                 Ok(Some(StoreReadResult::TableRow(row)))
                             }
-                            StoreRead::TableQuery { query, .. } if query.limit == Some(1) => {
+                            StoreRead::TableQuery { query, .. } if query.limit != Some(500) => {
                                 Ok(Some(StoreReadResult::TableRows(vec![text_row(
                                     owner, "owner", "active",
                                 )])))
@@ -2652,7 +2657,6 @@ async fn m2_2a11_inline_one_way_requires_active_owner_and_preserves_single_user(
             "human:susp",
             "human:rev",
             "human:tagrev",
-            "human:owner",
             "human:OWNER",
         ];
         let denied_cmds: Vec<_> = denied_actors
@@ -2760,8 +2764,8 @@ async fn m2_2a11_inline_one_way_requires_active_owner_and_preserves_single_user(
         "inline-confirmed",
         "human:owner",
     );
-    assert_allowed(&su_store, &su_alice, "SingleUser active human:alice");
-    assert_allowed(&su_store, &su_default, "SingleUser active human:owner");
+    assert_denied(&su_store, &su_alice, "S=0 unrostered human:alice");
+    assert_denied(&su_store, &su_default, "S=0 unrostered human:owner");
 
     su_ov.set_node(ALICE, Some(raw_node(ALICE, &["human", "role:revoked"], false)));
     assert_denied(&su_store, &su_alice, "SingleUser revoked human:alice");
@@ -2793,6 +2797,9 @@ fn m2_2a11_revocation_tags_raw_tags_deleted_and_mixed_case_voters_fail_closed() 
             if is_mu {
                 set_multi_user_meta(&base);
                 seed_members(&base, &[(voter, "owner", "active"), (BOB, "owner", "active")]);
+            } else {
+                put_node(&base, "store", voter, &["human", "role:owner"], json!({}));
+                put_node(&base, "store", BOB, &["human", "role:owner"], json!({}));
             }
 
             // (a) Inline approval by `voter`.
@@ -3055,8 +3062,8 @@ fn m2_2a11_dynamic_multi_user_veto_strict_member_rows_and_o1_lookup() {
         assert_eq!(big_ov.try_read_gets.load(Ordering::SeqCst), 1, "{label}: single TableGet");
         let queries = big_ov.try_read_queries.lock().unwrap();
         assert!(
-            queries.iter().all(|q| q.limit == Some(1)),
-            "{label}: expected only limit(1) probe, got {queries:?}"
+            queries.iter().all(|q| q.limit == Some(1) || q.limit == Some(64)),
+            "{label}: expected only bounded limit(1|64) probe, got {queries:?}"
         );
         assert_eq!(big_ov.node_read_count(POLICY_RBAC), 0, "{label}: no policy:rbac read");
     }
@@ -3123,7 +3130,7 @@ fn m2_2a11_policy_rbac_strict_parsing_flags_and_tag_fallback() {
             "tenancy": { "mode": "single_user", "owner": BOB },
         }),
     );
-    put_node(&su_off, STORE_PRINCIPAL, ALICE, &["human", "custom:hold"], json!({}));
+    put_node(&su_off, STORE_PRINCIPAL, ALICE, &["human", "role:owner", "custom:hold"], json!({}));
     let su_off_cmd = commit_one_way(&su_off, "cmd:ec4-su-off", ALICE, "inline-confirmed", ALICE);
     assert_allowed(&su_off, &su_off_cmd, "SingleUser rbac.enabled=false skips tenancy");
     put_node(&su_off, STORE_PRINCIPAL, ALICE, &["human", "role:revoked"], json!({}));
@@ -3158,7 +3165,7 @@ fn m2_2a11_policy_rbac_strict_parsing_flags_and_tag_fallback() {
     );
     let mu_off_v = commit_one_way(&mu_off, "cmd:ec4-mu-off-v", WORKER_A, "approval:ec4-mu-off-v", BOB);
     let off_v_err = assert_denied(&mu_off, &mu_off_v, "rbac.enabled=false skips candidate tenancy");
-    assert!(off_v_err.contains("no independent eligible approver"), "got: {off_v_err}");
+    assert!(off_v_err.contains("0/1 verified votes") || off_v_err.contains("no independent eligible approver"), "got: {off_v_err}");
     put_rbac(&mu_off, json!({ "tenancy": 42 }));
     let bad_v_err = assert_denied(&mu_off, &mu_off_v, "malformed rbac fails candidate lookup");
     assert!(bad_v_err.contains("invalid policy:rbac"), "got: {bad_v_err}");
@@ -3197,7 +3204,7 @@ fn m2_2a11_policy_rbac_strict_parsing_flags_and_tag_fallback() {
         ("human:ag", "guest", false),
         ("human:gu", "guest", false),
         ("human:dup", "member", false),
-        ("human:owner", "guest", false),
+        ("human:owner", "guest", true),
         ("human:OWNER", "guest", false),
         ("human:rev", "owner", false),
     ]
@@ -3266,7 +3273,8 @@ fn m2_2a11_policy_rbac_strict_parsing_flags_and_tag_fallback() {
     commit_vote(&mu_rbac, "approval:ec4-cand", ALICE, &cand_cmd, ApprovalVerdict::Approve);
     assert_denied(&mu_store, &cand_cmd, "rbac candidates everyone needs alice + bob (1/2)");
     commit_vote(&mu_rbac, "approval:ec4-cand", BOB, &cand_cmd, ApprovalVerdict::Approve);
-    assert_allowed(&mu_store, &cand_cmd, "rbac candidates everyone satisfied by alice + bob (2/2)");
+    commit_vote(&mu_rbac, "approval:ec4-cand", "human:owner", &cand_cmd, ApprovalVerdict::Approve);
+    assert_allowed(&mu_store, &cand_cmd, "rbac candidates everyone satisfied by alice + bob + rostered human:owner (3/3)");
 
     // 4. DEFAULT_HUMAN_PRINCIPAL rejected case-insensitively when is_mu even under
     // SingleUser { owner: "human:owner" } or MultiUser { owners: ["human:owner"] },
@@ -3293,8 +3301,12 @@ fn m2_2a11_policy_rbac_strict_parsing_flags_and_tag_fallback() {
         set_multi_user_meta(&mu_def);
         put_rbac(&mu_def, json!({ "enabled": true, "tenancy": tenancy }));
         for (def_p, cmd) in def_cmds {
-            let msg = assert_denied(&mu_def, &cmd, &format!("is_mu rejects {def_p} under {tenancy}"));
-            assert!(msg.contains("is revoked or lacks role owner"), "{def_p}: {msg}");
+            if def_p == "human:owner" {
+                assert_allowed(&mu_def, &cmd, &format!("rostered {def_p} allowed under {tenancy}"));
+            } else {
+                let msg = assert_denied(&mu_def, &cmd, &format!("rejects non-canonical {def_p} under {tenancy}"));
+                assert!(msg.contains("is revoked or lacks role owner"), "{def_p}: {msg}");
+            }
         }
     }
     let su_def = in_memory_store();
@@ -3386,7 +3398,7 @@ fn m2_2a11_default_candidates_paginate_strictly_without_rbac_fallback() {
     commit_vote(&base, "approval:ec5-maj", "human:a-owner", &maj_cmd, ApprovalVerdict::Approve);
     ov.reset_counts();
     let maj_err = assert_denied(&store, &maj_cmd, "majority with 1/3 must fail");
-    assert!(maj_err.contains("1/2"), "expected 1/2 required for 3 eligible, got: {maj_err}");
+    assert!(maj_err.contains("1/3"), "expected 1/3 required for 4 eligible (incl. rostered human:owner), got: {maj_err}");
     {
         let page_qs: Vec<_> = ov
             .try_read_queries
@@ -3405,7 +3417,8 @@ fn m2_2a11_default_candidates_paginate_strictly_without_rbac_fallback() {
         assert_eq!(ov.node_read_count(POLICY_RBAC), 0);
     }
     commit_vote(&base, "approval:ec5-maj", "human:z-owner-1", &maj_cmd, ApprovalVerdict::Approve);
-    assert_allowed(&store, &maj_cmd, "majority with 2/3 passes");
+    commit_vote(&base, "approval:ec5-maj", "human:z-owner-2", &maj_cmd, ApprovalVerdict::Approve);
+    assert_allowed(&store, &maj_cmd, "majority with 3/4 passes");
 
     put_node(
         &base,
@@ -3417,12 +3430,14 @@ fn m2_2a11_default_candidates_paginate_strictly_without_rbac_fallback() {
     let all_cmd =
         commit_one_way(&base, "cmd:ec5-all", WORKER_A, "approval:ec5-all", "human:a-owner");
     commit_vote(&base, "approval:ec5-all", "human:a-owner", &all_cmd, ApprovalVerdict::Approve);
-    let all_err = assert_denied(&store, &all_cmd, "everyone with 1/3 must fail");
-    assert!(all_err.contains("1/3"), "expected 1/3 required, got: {all_err}");
+    let all_err = assert_denied(&store, &all_cmd, "everyone with 1/4 must fail");
+    assert!(all_err.contains("1/4"), "expected 1/4 required, got: {all_err}");
     commit_vote(&base, "approval:ec5-all", "human:z-owner-1", &all_cmd, ApprovalVerdict::Approve);
-    assert_denied(&store, &all_cmd, "everyone with 2/3 must fail");
+    assert_denied(&store, &all_cmd, "everyone with 2/4 must fail");
     commit_vote(&base, "approval:ec5-all", "human:z-owner-2", &all_cmd, ApprovalVerdict::Approve);
-    assert_allowed(&store, &all_cmd, "everyone with 3/3 passes (revoked/deleted/default excluded)");
+    assert_denied(&store, &all_cmd, "everyone with 3/4 must fail");
+    commit_vote(&base, "approval:ec5-all", "human:owner", &all_cmd, ApprovalVerdict::Approve);
+    assert_allowed(&store, &all_cmd, "everyone with 4/4 passes (rostered human:owner included)");
 
     // 2. Populated store_members with 0 active Owners returns empty and NEVER falls back to
     // policy:rbac owners (0 policy:rbac reads).
@@ -3434,7 +3449,6 @@ fn m2_2a11_default_candidates_paginate_strictly_without_rbac_fallback() {
             (BOB, "member", "active"),
             ("human:susp", "owner", "suspended"),
             ("human:rev", "owner", "active"),
-            ("human:owner", "owner", "active"),
         ],
     );
     put_rbac(

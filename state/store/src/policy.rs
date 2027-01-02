@@ -36,7 +36,7 @@ pub use model::{
     ForbidSelfExemptRule, NodePolicyRule, NodeSelector, PartyThresholds, PkPartKind,
     PolicyDocBundle, PolicyEdgeRulesDoc, PolicyGraphSchemaDoc, PolicyNodeRulesDoc,
     PolicyProtectedWritesDoc, PolicyProvenance, PolicyRbacDoc, PolicyRole, PolicyStateMachineDoc,
-    PolicyTableRulesDoc, PolicyTagRulesDoc, PolicyTenancyMode, RbacEventRule, RbacNodeRule,
+    PolicyTableRulesDoc, PolicyTagRulesDoc, RbacEventRule, RbacNodeRule,
     RbacTableRule, RequireFieldIfTagRule, RequireIncomingEdgesRule,
     RequireLinkedNodeOrFieldRule, RoleGatedKindsRule, SchemaFromFieldRule, ScopeAclRule,
     normalize_policy_rbac_body, resolve_solo_seed_owner_from_rbac, StateMachineRule, StoreRoster,
@@ -99,8 +99,7 @@ pub use impromptu_core::state::{
     controller_of_backend, controller_of_state, count_distinct_approvers_backend,
     effective_controller_backend, effective_controller_state, format_state_node_id,
     has_fork_suffix, host_protected_writes_rules, immediate_parent_agents,
-    is_authorized_self_target_caller, is_effective_multi_user_backend, is_multi_user_meta_body,
-    is_multi_user_meta_node, is_multi_user_state, is_reserved_member_id, is_valid_handle_segment,
+    is_authorized_self_target_caller, is_reserved_member_id, is_valid_handle_segment,
     node_has_visibility_marker, owned_agent_namespace_owner, parse_actor_state_node_id,
     parse_owned_agent_id, validate_member_id, validate_team_agent_id,
     value_has_visibility_marker, ProtectedWritesRules, DEFAULT_AUTH_SCOPE,
@@ -599,6 +598,20 @@ impl ProtectedWrites {
         )))
     }
 
+    fn check_state_namespace_for_commit(
+        &self,
+        id: &str,
+        caller: &str,
+        allow_owner_store_state: bool,
+    ) -> Result<(), CommitError> {
+        if allow_owner_store_state
+            && impromptu_core::state::is_owner_writable_store_state_id(id)
+        {
+            return Ok(());
+        }
+        self.check_state_namespace(id, caller)
+    }
+
     /// Validates a batch of [`CommitOp`]s for `caller` against existing node and tag-provenance
     /// lookups. Shared by the `ProtectedWrites` `store.commit.before` `Func` and direct checks.
     pub async fn validate_commit_async(
@@ -613,42 +626,55 @@ impl ProtectedWrites {
         let c = caller.trim();
         let auth = crate::hooks::current_commit_meta().caller_auth;
         if let Some(a) = auth {
+            let p = if is_human_principal(c) { a.privilege } else { CommitPrivilege::None };
             return self
-                .validate_commit_inner(c, preconditions, ops, delegated_tags, state, (a.multi_user, a.privilege))
+                .validate_commit_inner(c, preconditions, ops, delegated_tags, state, p)
                 .await;
         }
         if !is_human_principal(c) {
-            let has_struct_ev = !is_store_principal(c)
-                && ops.iter().any(|op| {
-                    matches!(op, CommitOp::EmitEvent { kind, .. } if is_structural_event_kind(kind))
-                });
-            let mu = has_struct_ev
-                && is_effective_multi_user_state(state).await.map_err(CommitError::Backend)?;
-            return self.validate_commit_inner(c, preconditions, ops, delegated_tags, state, (mu, CommitPrivilege::None)).await;
+            return self
+                .validate_commit_inner(
+                    c,
+                    preconditions,
+                    ops,
+                    delegated_tags,
+                    state,
+                    CommitPrivilege::None,
+                )
+                .await;
         }
-        // Strict-first so ordinary canonical human commits perform zero `store:meta` reads.
-        match self.validate_commit_inner(c, preconditions, ops, delegated_tags, state, (true, CommitPrivilege::None)).await {
+        // Strict-first so ordinary canonical human commits avoid reading `store_members`.
+        match self
+            .validate_commit_inner(
+                c,
+                preconditions,
+                ops,
+                delegated_tags,
+                state,
+                CommitPrivilege::None,
+            )
+            .await
+        {
             Err(CommitError::PermissionDenied(msg)) => {
                 crate::hooks::set_validator_error(None);
-                let (mu, mut p) = resolve_human_auth_from_state(c, state).await?;
+                let mut p = resolve_human_auth_from_state(c, state).await?;
                 let cm = crate::hooks::current_commit_meta();
-                if mu {
-                    if cm.provenance == Some(crate::backend::CommitProvenance::UntrustedData)
-                        || (p == CommitPrivilege::Owner
-                            && cm.provenance == Some(crate::backend::CommitProvenance::Request))
-                    {
-                        p = CommitPrivilege::None;
-                    }
-                    if let Some(cp) = cm.caller_privilege {
-                        p = p.min(cp);
-                    }
+                if cm.provenance == Some(crate::backend::CommitProvenance::UntrustedData)
+                    || (p == CommitPrivilege::Owner
+                        && cm.provenance == Some(crate::backend::CommitProvenance::Request))
+                {
+                    p = CommitPrivilege::None;
                 }
-                if mu && p == CommitPrivilege::None {
+                if let Some(cp) = cm.caller_privilege {
+                    p = p.min(cp);
+                }
+                if p == CommitPrivilege::None {
                     let err = CommitError::PermissionDenied(msg);
                     crate::hooks::set_validator_error(Some(err.clone()));
                     return Err(err);
                 }
-                self.validate_commit_inner(c, preconditions, ops, delegated_tags, state, (mu, p)).await
+                self.validate_commit_inner(c, preconditions, ops, delegated_tags, state, p)
+                    .await
             }
             other => other,
         }
@@ -661,7 +687,7 @@ impl ProtectedWrites {
         ops: &[CommitOp],
         delegated_tags: &BTreeSet<String>,
         state: &Option<StateFn>,
-        (multi_user, priv_tier): (bool, crate::backend::CommitPrivilege),
+        priv_tier: crate::backend::CommitPrivilege,
     ) -> Result<(), CommitError> {
         let caller = caller.trim();
         if !is_store_principal(caller) && !is_actor_principal(caller) {
@@ -676,7 +702,6 @@ impl ProtectedWrites {
         let (_, bundle) = self.policy_engine.0.load_bundle_with_state(state).await?;
         let active_rbac = bundle.rbac.as_ref().filter(|r| r.enabled);
         let subj_auth = engine::SubjectAuth {
-            ctx_multi_user: multi_user,
             auth_priv: priv_tier,
             priv_cap: cm.caller_privilege,
             explicit_prov: cm.provenance,
@@ -704,7 +729,7 @@ impl ProtectedWrites {
                 ops,
                 delegated_tags,
                 state,
-                (multi_user, is_store, is_human, is_privileged, is_admin),
+                (is_store, is_human, is_privileged, is_admin),
             )
             .await?;
         let scope_caller = scope_rbac::ScopePolicyCaller {
@@ -728,12 +753,7 @@ impl ProtectedWrites {
             caller: crate::backend::Caller::raw(caller.to_string()),
             server_now_ms,
             auth: crate::backend::CommitCallerAuth {
-                multi_user,
-                privilege: if is_human || multi_user {
-                    priv_tier
-                } else {
-                    crate::backend::CommitPrivilege::None
-                },
+                privilege: priv_tier,
                 provenance: cm.provenance,
                 initiating_principal: cm.initiating_principal.clone(),
             },
@@ -774,17 +794,13 @@ impl ProtectedWrites {
         ops: &[CommitOp],
         delegated_tags: &BTreeSet<String>,
         state: &Option<StateFn>,
-        (multi_user, is_store, is_human, is_privileged, is_admin): (
-            bool,
-            bool,
-            bool,
-            bool,
-            bool,
-        ),
+        (is_store, is_human, is_privileged, is_admin): (bool, bool, bool, bool),
     ) -> Result<(), CommitError> {
 
         // Snapshot the immutable graph schema registry once per commit (O(1) Arc clone, zero
         // lock held across awaits, zero extra `store.commit.before` hooks).
+        let allow_owner_store_state =
+            is_privileged && crate::hooks::current_commit_meta().scope_token.is_none();
         let schema_reg = self.schema_registry.snapshot();
         let schema_active = !schema_reg.is_inactive();
 
@@ -833,7 +849,7 @@ impl ProtectedWrites {
                     let norm_tags = normalize_tags(tags).map_err(CommitError::Validation)?;
                     let clean_id = id.as_deref().map(str::trim).filter(|s| !s.is_empty());
                     if let Some(nid) = clean_id {
-                        self.check_state_namespace(nid, caller)?;
+                        self.check_state_namespace_for_commit(nid, caller, allow_owner_store_state)?;
                         if nid == model::HOST_SEAL_KEY_NODE_ID
                             && !has_canonical_owner_only_tag(&norm_tags)
                         {
@@ -1055,7 +1071,7 @@ impl ProtectedWrites {
                         check_op_actor(caller, actor, is_store)?;
                     }
                     let nid = id.trim();
-                    self.check_state_namespace(nid, caller)?;
+                    self.check_state_namespace_for_commit(nid, caller, allow_owner_store_state)?;
                     if (nid.starts_with("human:") || nid.starts_with("agent:"))
                         && !is_privileged
                         && !crate::backend::is_self_or_owned_actor_node(caller, nid)
@@ -1156,7 +1172,7 @@ impl ProtectedWrites {
                 CommitOp::DeleteNode { id, actor } => {
                     check_op_actor(caller, actor, is_store)?;
                     let nid = id.trim();
-                    self.check_state_namespace(nid, caller)?;
+                    self.check_state_namespace_for_commit(nid, caller, allow_owner_store_state)?;
                     if self.is_protected_node_id(nid) && !is_privileged {
                         return Err(deny(format!(
                             "caller '{caller}' cannot delete protected node '{nid}'"
@@ -1246,7 +1262,7 @@ impl ProtectedWrites {
                 CommitOp::AddTags { id, tags, actor } => {
                     check_op_actor(caller, actor, is_store)?;
                     let nid = id.trim();
-                    self.check_state_namespace(nid, caller)?;
+                    self.check_state_namespace_for_commit(nid, caller, allow_owner_store_state)?;
                     let norm_tags = normalize_tags(tags).map_err(CommitError::Validation)?;
                     if !(is_privileged || is_human && nid == caller) && norm_tags.iter().any(|t| t == "human") {
                         return Err(deny(format!("caller '{caller}' cannot assign 'human' tag")));
@@ -1306,7 +1322,7 @@ impl ProtectedWrites {
                 CommitOp::RemoveTags { id, tags, actor } => {
                     check_op_actor(caller, actor, is_store)?;
                     let nid = id.trim();
-                    self.check_state_namespace(nid, caller)?;
+                    self.check_state_namespace_for_commit(nid, caller, allow_owner_store_state)?;
                     let norm_tags = normalize_tags(tags).map_err(CommitError::Validation)?;
                     if nid == model::HOST_SEAL_KEY_NODE_ID
                         && (tags_have_owner_only(&norm_tags) || tags_have_owner_only(tags))
@@ -1456,9 +1472,9 @@ impl ProtectedWrites {
                 }
                 CommitOp::EmitEvent { kind, actor, target, .. } => {
                     check_op_actor(caller, actor, is_store)?;
-                    if multi_user && !is_store && is_structural_event_kind(kind) {
+                    if !is_store && is_structural_event_kind(kind) {
                         return Err(deny(format!(
-                            "caller '{caller}' cannot emit raw '{kind}' event on multi-user store"
+                            "caller '{caller}' cannot emit raw '{kind}' event"
                         )));
                     }
                     let t = target.trim();
@@ -1484,8 +1500,7 @@ impl ProtectedWrites {
                     }
                     if self.is_human_only_table(table) && !is_privileged {
                         if !crate::backend::allows_scoped_human_only_table(table, caller, is_admin, preconditions, op) {
-                            let req = if multi_user { "owner" } else { "human" };
-                            return Err(deny(format!("table '{table}' requires {req} or store caller, got '{caller}'")));
+                            return Err(deny(format!("table '{table}' requires owner or store caller, got '{caller}'")));
                         }
                         if is_members {
                             if let Err(err) = validate_admin_store_members_op(caller, pk, op, state).await {
@@ -1496,8 +1511,7 @@ impl ProtectedWrites {
                             }
                         }
                     }
-                    let enforce_self_pk = if multi_user { !is_store } else { !is_privileged };
-                    if self.is_self_pk_table(table) && enforce_self_pk {
+                    if self.is_self_pk_table(table) && !is_store {
                         let pk_str = match pk { SqlVal::Text(s) => s.trim(), _ => "" };
                         if !crate::backend::self_pk_op_matches_caller(table, pk_str, caller, op) {
                             return Err(deny(format!("caller '{caller}' cannot modify row '{pk_str}' in self-pk table '{table}'")));
@@ -1769,17 +1783,6 @@ async fn lookup_tag_entries(
 // Canonical multi-user principal/handle grammar & O(1) `owned_by` ownership
 // ---------------------------------------------------------------------------
 
-/// `O(1)` lookup checking whether `store` declares a shared / `MultiUser` `store:meta` node.
-pub fn is_multi_user_store(store: &Store) -> Result<bool, String> {
-    impromptu_core::state::is_multi_user_backend(store.backend().as_ref()).map_err(String::from)
-}
-
-/// Returns `true` when `store` declares `MultiUser` via `store:meta` or holds at least one
-/// `store_members` row (DDL-free, `limit(1)`).
-pub fn is_effective_multi_user_store(store: &Store) -> Result<bool, String> {
-    is_effective_multi_user_backend(store.backend().as_ref())
-}
-
 fn is_structural_event_kind(kind: &str) -> bool {
     let low = kind.trim().to_ascii_lowercase();
     low.starts_with("node.") || low.starts_with("table.") || low.starts_with("edge.")
@@ -1816,7 +1819,7 @@ async fn validate_admin_store_members_op(
         _ => return Err(deny(format!("unsupported {STORE_MEMBERS_TABLE} write for '{caller}'"))),
     };
     if let Some((cols, is_put)) = incoming {
-        if engine::is_default_human(pk_str) {
+        if pk_str.eq_ignore_ascii_case(crate::backend::DEFAULT_HUMAN_PRINCIPAL) {
             return Err(deny(format!(
                 "caller '{caller}' cannot write reserved principal '{pk_str}' in '{STORE_MEMBERS_TABLE}'"
             )));
@@ -1887,14 +1890,6 @@ async fn validate_admin_store_members_op(
         None => {}
     }
     Ok(())
-}
-
-async fn is_effective_multi_user_state(state: &Option<StateFn>) -> Result<bool, String> {
-    if is_multi_user_state(state).await? {
-        return Ok(true);
-    }
-    let Some(sf) = state.as_ref() else { return Ok(false) };
-    crate::backend::store_members_is_populated_state(sf).await
 }
 
 /// Authoritative `O(1)` `controller_of(p)` using strictly the direct `owned_by -> human:<x>` edge
@@ -2035,7 +2030,6 @@ pub struct OwnershipBatchCtx<'a> {
     pub caller: &'a str,
     pub is_system: bool,
     pub is_store_owner: bool,
-    pub multi_user_cfg: bool,
     pub roster_humans: &'a BTreeSet<String>,
     pub meta: &'a serde_json::Value,
     pub state: &'a Option<StateFn>,
@@ -2072,7 +2066,6 @@ pub async fn validate_handles_and_ownership_batch_async(
         caller,
         is_system,
         is_store_owner,
-        multi_user_cfg,
         roster_humans: _,
         meta,
         state,
@@ -2160,8 +2153,6 @@ pub async fn validate_handles_and_ownership_batch_async(
         return Ok(());
     }
 
-    let is_multi_user = multi_user_cfg || is_multi_user_state(state).await?;
-
     if !is_system {
         if let Some(bare) = caller.strip_prefix("agent:") {
             if bare.contains(OWNER_HANDLE_DELIM) {
@@ -2180,7 +2171,7 @@ pub async fn validate_handles_and_ownership_batch_async(
                         }
                     }
                 }
-                if is_multi_user && state.is_some() {
+                if state.is_some() {
                     let expected = format!("human:{owner}");
                     let bound = controller_of_state(state, caller, ops).await?;
                     if bound.as_deref() != Some(expected.as_str()) {
@@ -2195,7 +2186,6 @@ pub async fn validate_handles_and_ownership_batch_async(
 
     let batch = ActorWriteBatch {
         ctx,
-        is_multi_user,
         staged_owned_by: &staged_owned_by,
         batch_humans: &batch_humans,
         batch_team_agents: &batch_team_agents,
@@ -2265,7 +2255,6 @@ pub async fn validate_handles_and_ownership_batch_async(
 
 struct ActorWriteBatch<'a> {
     ctx: &'a OwnershipBatchCtx<'a>,
-    is_multi_user: bool,
     staged_owned_by: &'a BTreeMap<String, String>,
     batch_humans: &'a BTreeSet<String>,
     batch_team_agents: &'a BTreeSet<String>,
@@ -2287,8 +2276,12 @@ async fn validate_actor_write_op_async(
                 "invalid human principal '{id}': '{OWNER_HANDLE_DELIM}' is reserved for user-owned agent handles"
             ));
         }
-        if batch.is_multi_user && fetch_live_actor_json(state, id).await?.is_none() {
-            validate_member_id(bare)?;
+        if fetch_live_actor_json(state, id).await?.is_none() {
+            if !(id == crate::backend::DEFAULT_HUMAN_PRINCIPAL
+                && (is_system || roster_humans.contains("owner")))
+            {
+                validate_member_id(bare)?;
+            }
             if batch.batch_team_agents.contains(&bare.to_ascii_lowercase())
                 || fetch_live_actor_json(state, &format!("agent:{bare}")).await?.is_some()
             {
@@ -2339,7 +2332,7 @@ async fn validate_actor_write_op_async(
                 "user-owned agent '{id}' requires an atomic direct '{EDGE_KIND_OWNED_BY}' edge to '{expected}'"
             ));
         }
-    } else if batch.is_multi_user && existing.is_none() {
+    } else if existing.is_none() {
         validate_team_agent_id(bare, is_fork)?;
         let low = bare.to_ascii_lowercase();
         if batch.batch_humans.contains(&low)
@@ -2401,13 +2394,13 @@ mod store_members_guard_tests {
                     std::slice::from_ref(op),
                     &tags,
                     &None,
-                    (true, CommitPrivilege::Admin),
+                    CommitPrivilege::Admin,
                 )
                 .await;
             assert!(matches!(res, Err(CommitError::PermissionDenied(_))), "{op:?}: {res:?}");
         }
         // Owner and SingleUser remain unaffected when state is absent.
-        for auth in [(true, CommitPrivilege::Owner), (false, CommitPrivilege::Owner)] {
+        for auth in [CommitPrivilege::Owner] {
             pw.validate_commit_inner("human:alice", &[], &[CommitOp::TableDelete {
                 table: "store_members".into(),
                 pk: SqlVal::Text("human:eve".into()),
@@ -2444,7 +2437,7 @@ mod store_members_guard_tests {
                     &[member_put("human:eve")],
                     &tags,
                     &sf,
-                    (true, CommitPrivilege::Admin),
+                    CommitPrivilege::Admin,
                 )
                 .await;
             if want_backend {

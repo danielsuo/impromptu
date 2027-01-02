@@ -26,6 +26,7 @@ use std::sync::Arc;
 async fn store_adapter_preserves_persisted_model_and_custom_handles_on_restart() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("restart.db");
+    impromptu_store::seed_store_owner_path(&db, "human:owner").unwrap();
     let cfg = dir.path().join("c.toml");
     std::fs::write(&cfg, format!("[store]\npath = \"{}\"\n", db.display())).unwrap();
     let spec = StoreAgentSpec {
@@ -1842,6 +1843,7 @@ async fn deferred_cursor_covers_chat_graceful_shutdown_lead_steer_order_and_quie
     // 3. Respawning an existing actor that has a `watcher_cursors` row and no legacy `meta.last_seq`
     //    must preserve its cursor instead of jumping `meta.last_seq` to `head_seq()`.
     let mem = impromptu_store::in_memory_store();
+    mem.seed_owner("human:owner").unwrap();
     actor_upsert(
         &mem,
         &human,
@@ -2156,6 +2158,7 @@ async fn store_plugin_state_io_namespace_policy_and_symmetric_human_agent_actors
     );
 
     let store = in_memory_store();
+    store.seed_owner("human:alice").unwrap();
     let alice = Caller::human("alice").unwrap();
     let w1 = Caller::new("agent:w1");
     let w2 = Caller::new("agent:w2");
@@ -2470,7 +2473,8 @@ fn assert_typed_dep_and_readiness(store: &Store) {
     link_dep("n2", "n4").unwrap();
 
     // Precondition::EdgeExists respects kind.
-    let err = store.commit(
+    let err = store.commit_as(
+        &Caller::new("human:alice"),
         &[Precondition::EdgeExists {
             src: "n3".into(),
             dst: Handle::Node("n2".into()),
@@ -2481,7 +2485,8 @@ fn assert_typed_dep_and_readiness(store: &Store) {
     );
     assert!(matches!(err, Err(CommitError::PreconditionFailed(_))));
     store
-        .commit(
+        .commit_as(
+            &Caller::new("human:alice"),
             &[Precondition::EdgeExists {
                 src: "n3".into(),
                 dst: Handle::Node("n2".into()),
@@ -3965,6 +3970,7 @@ fn watcher_cursor_persists_silently_without_emitting_events() {
     };
 
     let st = impromptu_store::in_memory_store();
+    st.seed_owner("human:owner").unwrap();
     st.install_hook_plugin(&impromptu_swarm::Swarm::default()).unwrap();
     let hooks = swarm_watcher_hooks();
     actor_upsert(
@@ -4065,6 +4071,7 @@ async fn conversational_turn_error_threads_on_root_for_nested_reply_and_wake_del
     let st = in_memory_store();
     st.install_hook_plugin(&impromptu_swarm::Swarm::default()).unwrap();
     let human = impromptu_store::human_caller();
+    st.seed_owner("human:owner").unwrap();
     let _ = channel_create(&st, &human, ChannelCreateReq { name: "jax-native".into(), description: None });
 
     let root_id = "msg-01a29a13-9c20-7019-b8fb-d1eb19c5a1ff";
@@ -4205,6 +4212,7 @@ async fn reply_in_store_auto_derives_root_thread_and_preserves_isolated_branch_c
     let st = in_memory_store();
     st.install_hook_plugin(&impromptu_swarm::Swarm::default()).unwrap();
     let human = impromptu_store::human_caller();
+    st.seed_owner("human:owner").unwrap();
     let _ = channel_create(&st, &human, ChannelCreateReq { name: "jax-native".into(), description: None });
 
     let root = st
@@ -4344,6 +4352,7 @@ async fn conversational_turn_error_routes_task_wake_to_flywheel_thread_and_skips
     let st = in_memory_store();
     st.install_hook_plugin(&impromptu_swarm::Swarm::default()).unwrap();
     let human = impromptu_store::human_caller();
+    st.seed_owner("human:owner").unwrap();
     let _ = channel_create(&st, &human, ChannelCreateReq { name: "jax-native".into(), description: None });
     let store_caller = Caller::raw("store");
     let _ = st
@@ -4728,6 +4737,7 @@ async fn retired_stopped_paged_and_deleted_actors_resist_resurrection_until_auth
     )
     .unwrap();
 
+    impromptu_store::seed_store_owner_path(&db, "human:owner").unwrap();
     let store = open_store_path(&db).unwrap();
     configure_swarm_store(&store);
 
@@ -4989,6 +4999,7 @@ async fn retired_stopped_paged_and_deleted_actors_resist_resurrection_until_auth
     )
     .is_err());
     assert!(is_retired_actor(&actor_get(&admin_rpc, wid).unwrap().unwrap()));
+    impromptu_store::seed_store_owner(rpc_opener.open(&impromptu_store::rpc::StoreOpenParams { target: ":memory:".into(), ..Default::default() }).unwrap().backend.as_ref(), "human:owner").unwrap();
     assert!(actor_delete(&admin_rpc, &human_caller(), wid).unwrap());
     assert!(actor_upsert_host_spawn(
         &child_rpc,
@@ -5005,8 +5016,8 @@ async fn retired_stopped_paged_and_deleted_actors_resist_resurrection_until_auth
     assert!(actor_delete(&store, &human_caller(), wid).unwrap());
     assert!(actor_get(&store, wid).unwrap().is_none());
 
-    // Forged `EmitEvent("node.put")` cannot clear the `node.deleted` tombstone.
-    store
+    // Forged `EmitEvent("node.put")` is rejected and cannot clear the `node.deleted` tombstone.
+    let forge_err = store
         .commit_as(
             &w_caller,
             &[],
@@ -5017,7 +5028,8 @@ async fn retired_stopped_paged_and_deleted_actors_resist_resurrection_until_auth
                 payload: json!({ "id": format!("agent:{wid}"), "version": 99 }),
             }],
         )
-        .unwrap();
+        .unwrap_err();
+    assert!(forge_err.to_string().contains("permission denied"), "{forge_err}");
     assert_all_late_writes_fenced(&store, &db, &tape, wid).await;
     assert!(run_scoped_child_probe(&db, wid, Some("worker"), "agent_upsert_tool").is_err());
     assert!(actor_get(&store, wid).unwrap().is_none());
@@ -5106,6 +5118,8 @@ async fn error_escalation_targets_initiating_human_and_role_owner_on_multi_user_
 
     let st = in_memory_store();
     configure_swarm_store(&st);
+    st.seed_owner("human:alice").unwrap();
+    st.seed_owner("human:bob").unwrap();
     let bob = Caller::new("human:bob");
     let alice = Caller::new("human:alice");
     let lead = Caller::new("agent:lead");
@@ -5181,10 +5195,27 @@ async fn error_escalation_targets_initiating_human_and_role_owner_on_multi_user_
     let cfg_path = tmp.path().join("mu.toml");
     std::fs::write(
         &cfg_path,
-        "[plugins.rbac]\nenabled = false\n[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = [\"human:alice\"]\n",
+        "[plugins.rbac]\nenabled = false\n[plugins.rbac.roster]\nowners = [\"human:alice\", \"human:bob\"]\n",
     )
     .unwrap();
     let cfg_st = in_memory_store();
+    cfg_st
+        .backend()
+        .commit_with_meta(
+            impromptu_store::STORE_PRINCIPAL,
+            &[],
+            &[impromptu_store::CommitOp::PutNode {
+                id: Some("policy:rbac".into()),
+                tags: vec!["kind:policy".into()],
+                owner: impromptu_store::STORE_PRINCIPAL.into(),
+                body: json!({
+                    "enabled": false,
+                    "roster": { "owners": ["human:alice", "human:bob"] }
+                }),
+            }],
+            &impromptu_store::CommitMeta::default(),
+        )
+        .unwrap();
     configure_swarm_store(&cfg_st);
     let cfg_post = cfg_st
         .node_put(
@@ -5422,7 +5453,7 @@ async fn m1_1_three_store_affinity_confinement_ro_steer_and_outage_harness() {
         for aid in ["peer", unique_actor] {
             actor_upsert(
                 st.as_ref(),
-                &Caller::new("human:alice"),
+                &Caller::new(aid),
                 ActorUpsertReq {
                     id: Some(aid.into()),
                     handles: vec![format!("agent:{aid}")],
@@ -5807,11 +5838,12 @@ async fn m1_1_three_store_affinity_confinement_ro_steer_and_outage_harness() {
     // --- Part 2: StoreAccessMode::Ro mount denies all mutations (even on origin wake) ---
     let ro_p_db = dir.path().join("ro_personal.db");
     let ro_b_db = dir.path().join("ro_team_b.db");
+    impromptu_store::seed_store_owner_path(&ro_b_db, "human:owner").unwrap();
     let ro_b_seed = impromptu_store::open_store_path(&ro_b_db).unwrap();
     configure_swarm_store(&ro_b_seed);
     actor_upsert(
         &ro_b_seed,
-        &Caller::new("human:alice"),
+        &Caller::new("human:owner"),
         ActorUpsertReq { id: Some("peer".into()), ..Default::default() },
     )
     .unwrap();
@@ -6104,6 +6136,7 @@ async fn m1_1_ro_primary_and_boot_replay_zero_writes() {
     //    effective_principal so imp's stores.is_empty() fallback cannot write to w.store), and
     //    boot replay of a stale automated wake does not call record_fork_consumed_wake.
     let ro_pri_db = dir.path().join("ro_pri.db");
+    impromptu_store::seed_store_owner_path(&ro_pri_db, "human:alice").unwrap();
     let ro_pri_seed = impromptu_store::open_store_path(&ro_pri_db).unwrap();
     configure_swarm_store(&ro_pri_seed);
     actor_upsert(
@@ -6759,6 +6792,9 @@ fn query_conversation_newest_tail_ordering_large_thread_and_channel_scoping() {
                 c.store(ts, Ordering::SeqCst);
             }
         };
+        if !st.backend().is_remote_rpc() {
+            st.seed_owner("human:owner").unwrap();
+        }
         configure_swarm_store(st);
         let owner = Caller::new("human:owner");
         let lead = Caller::new("agent:lead");
@@ -7124,7 +7160,9 @@ fn query_conversation_newest_tail_ordering_large_thread_and_channel_scoping() {
     run_tail_and_channel_suite(&mem_st, Some(&clock));
 
     let dir = tempfile::tempdir().unwrap();
-    let sqlite_st = impromptu_store::open_store_path(dir.path().join("conv_tail.db")).unwrap();
+    let conv_tail_db = dir.path().join("conv_tail.db");
+    impromptu_store::seed_store_owner_path(&conv_tail_db, "human:owner").unwrap();
+    let sqlite_st = impromptu_store::open_store_path(&conv_tail_db).unwrap();
     run_tail_and_channel_suite(&sqlite_st, None);
 }
 
@@ -7137,6 +7175,7 @@ fn query_conversation_filter_parity_edgeless_deleted_and_isolated_branches() {
     };
 
     let st = impromptu_store::in_memory_store();
+    st.seed_owner("human:owner").unwrap();
     configure_swarm_store(&st);
     let owner = Caller::new("human:owner");
     let alpha = Caller::new("agent:alpha");
@@ -7424,6 +7463,7 @@ async fn boot_replay_delivers_unconsumed_task_promoted_once_and_skips_after_cons
 
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("prom_replay.db");
+    impromptu_store::seed_store_owner_path(&db, "human:alice").unwrap();
     let seed = impromptu_store::open_store_path(&db).unwrap();
     configure_swarm_store(&seed);
     actor_upsert(
@@ -7561,6 +7601,7 @@ async fn live_post_boot_reply_triple_wake_collapses_to_single_turn_and_unpaired_
 
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("live_dedup.db");
+    impromptu_store::seed_store_owner_path(&db, "human:alice").unwrap();
     let seed = impromptu_store::open_store_path(&db).unwrap();
     configure_swarm_store(&seed);
     let worker = Caller::new("worker-1");
@@ -7725,6 +7766,7 @@ async fn m1_3d2_store_wiring_res_m_deploy_ro_sqlite_profile_and_in_progress_card
     let team_db = dir.path().join("team_a.db");
     let ro_db = dir.path().join("archive_ro.db");
 
+    impromptu_store::seed_store_owner_path(&pri_db, "human:alice").unwrap();
     let pri_seed = impromptu_store::open_store_path(&pri_db).unwrap();
     configure_swarm_store(&pri_seed);
     actor_upsert(
@@ -8094,8 +8136,10 @@ async fn m1_3d2_full_canary_secret_sweep_trunk_and_btw() {
     let pri_db = dir.path().join("personal.db");
     let team_db = dir.path().join("team_a.db");
 
+    impromptu_store::seed_store_owner_path(&pri_db, "human:alice").unwrap();
     let pri_seed = impromptu_store::open_store_path(&pri_db).unwrap();
     configure_swarm_store(&pri_seed);
+    impromptu_store::seed_store_owner_path(&team_db, "human:alice").unwrap();
     let team_seed = impromptu_store::open_store_path(&team_db).unwrap();
     configure_swarm_store(&team_seed);
 

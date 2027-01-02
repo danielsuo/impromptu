@@ -132,6 +132,7 @@ async fn new_swarm_store_with_lead(window_ms: i64) -> Store {
             deliver_leading_edge: true,
         })
         .expect("install AttentionCap");
+        st.seed_owner("human:admin").unwrap();
         actor_upsert(
             &st,
             &Caller::human("admin").unwrap(),

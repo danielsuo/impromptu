@@ -69,6 +69,7 @@ fn extract_cookie_pair(resp: &reqwest::Response, name: &str) -> Option<(String, 
 async fn full_pairing_lifecycle_bearer_devices_and_immediate_revocation() {
     let (_dir, op, dev) = setup_auth_and_store();
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let server = StoreHttpServer::builder(Arc::clone(&backend))
         .auth_backend(op)
         .device_auth(dev.clone())
@@ -293,7 +294,7 @@ async fn disabled_device_auth_omits_capability_and_returns_404() {
         TokenGrant::bearer(Principal::parse("human:owner").unwrap(), AuthScope::Owner),
     )
     .unwrap();
-    let server = StoreHttpServer::builder(Arc::new(MemoryBackend::new()))
+    let server = StoreHttpServer::builder({ let b = Arc::new(MemoryBackend::new()); impromptu_store::seed_store_owner(b.as_ref(), "human:owner").unwrap(); b })
         .auth_backend(op)
         .build()
         .unwrap();
@@ -346,7 +347,7 @@ async fn disabled_device_auth_omits_capability_and_returns_404() {
 #[tokio::test]
 async fn non_owner_403_readonly_cannot_escalate_expiry_and_five_attempt_burn() {
     let (_dir, op, dev) = setup_auth_and_store();
-    let server = StoreHttpServer::builder(Arc::new(MemoryBackend::new()))
+    let server = StoreHttpServer::builder({ let b = Arc::new(MemoryBackend::new()); impromptu_store::seed_store_owner(b.as_ref(), "human:owner").unwrap(); b })
         .auth_backend(op)
         .device_auth(dev.clone())
         .build()
@@ -592,7 +593,7 @@ async fn pair_web_session_bridge_csrf_and_logout_lifecycle() {
         allow_remote: true,
         ..Default::default()
     };
-    let server = StoreHttpServer::builder(Arc::new(MemoryBackend::new()))
+    let server = StoreHttpServer::builder({ let b = Arc::new(MemoryBackend::new()); impromptu_store::seed_store_owner(b.as_ref(), "human:owner").unwrap(); b })
         .config(cfg)
         .auth_backend(op)
         .device_auth(dev.clone())
@@ -918,7 +919,7 @@ async fn primary_grant_with_colliding_device_id_cannot_escalate_or_bypass_sse_re
         sse_heartbeat_ms: 1_000,
         ..Default::default()
     };
-    let server = StoreHttpServer::builder(Arc::new(MemoryBackend::new()))
+    let server = StoreHttpServer::builder({ let b = Arc::new(MemoryBackend::new()); impromptu_store::seed_store_owner(b.as_ref(), "human:owner").unwrap(); b })
         .config(cfg)
         .auth_backend(Arc::clone(&op) as Arc<dyn AuthBackend>)
         .device_auth(dev.clone())
@@ -1024,7 +1025,7 @@ async fn cookie_csrf_rejects_scheme_downgrade_and_duplicate_sec_fetch_site() {
         allow_remote: true,
         ..Default::default()
     };
-    let server = StoreHttpServer::builder(Arc::new(MemoryBackend::new()))
+    let server = StoreHttpServer::builder({ let b = Arc::new(MemoryBackend::new()); impromptu_store::seed_store_owner(b.as_ref(), "human:owner").unwrap(); b })
         .config(cfg)
         .auth_backend(op)
         .device_auth(dev)
@@ -1442,7 +1443,7 @@ mod multi_user_refresh {
     async fn spawn_refresh_server(
         fb: &Arc<FaultBackend>,
         dev: &DeviceAuthStore,
-        server_mu: bool,
+        _server_mu: bool,
         push: bool,
         grants: &[(&str, &str, AuthScope)],
     ) -> StoreHttpHandle {
@@ -1452,7 +1453,7 @@ mod multi_user_refresh {
                 .unwrap();
         }
         let mut builder = StoreHttpServer::builder(Arc::clone(fb) as Arc<dyn StoreBackend>)
-            .server_auth(StoreServerAuth::with_secret([0x33u8; 32], None).with_multi_user(server_mu))
+            .server_auth(StoreServerAuth::with_secret([0x33u8; 32], None))
             .auth_backend(auth)
             .device_auth(dev.clone());
         if push {
@@ -1525,8 +1526,7 @@ mod multi_user_refresh {
         let mut alice = issue_device(&dev, "human:alice", DeviceScope::Full);
         put_node(&fb.inner, "human:alice", &["disabled"], json!({}));
         let r = post_refresh(&http, &base, &owner.refresh_token).await;
-        assert_eq!(r.status(), StatusCode::OK);
-        owner = r.json().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
         fb.with_faults(|st| {
             st.node_faults.insert(
                 "store:meta".into(),
@@ -1607,8 +1607,7 @@ mod multi_user_refresh {
             ("unexpected", NodeFault::Unexpected),
         ] {
             for (target, who) in [
-                ("store:meta", 0usize),
-                ("human:alice", 0),
+                ("human:alice", 0usize),
                 ("agent:team", 1),
                 ("agent:alice--w1", 2),
                 ("human:alice", 2),
@@ -1990,7 +1989,6 @@ mod multi_user_refresh {
         for case in [
             "node-err",
             "node-unexpected",
-            "meta-err",
             "member-get-err",
             "member-query-err",
             "unknown-status",
@@ -2264,6 +2262,7 @@ mod multi_user_refresh {
         let owner_db = owner_dir.path().join(DEVICES_DB_FILENAME);
         let owner_dev = DeviceAuthStore::open(owner_dir.path()).unwrap();
         let owner_fb = FaultBackend::new();
+        impromptu_store::seed_store_owner(&owner_fb.inner, "human:owner").unwrap();
         let owner_handle = spawn_refresh_server(&owner_fb, &owner_dev, false, false, &[]).await;
         let owner_base = owner_handle.base_url();
         let o1 = issue_device(&owner_dev, "human:owner", DeviceScope::Owner);
@@ -2273,7 +2272,7 @@ mod multi_user_refresh {
             .await
             .unwrap();
         let o_snap = device_db_snapshot(&owner_db, &o1.device_id);
-        put_node(&owner_fb.inner, "store:meta", &[], json!({ "tenancy": "multi_user" }));
+        owner_fb.inner.commit(&[], &[CommitOp::TableDelete { table: "store_members".into(), pk: SqlVal::Text("human:owner".into()), actor: "store".into(), silent: false }]).unwrap();
         assert_eq!(
             post_refresh(&http, &owner_base, &o2.refresh_token).await.status(),
             StatusCode::FORBIDDEN
@@ -2284,7 +2283,7 @@ mod multi_user_refresh {
             StatusCode::FORBIDDEN
         );
         assert_device_db_unchanged(&owner_db, &o1.device_id, &o_snap, "owner grace 403");
-        delete_node(&owner_fb.inner, "store:meta");
+        impromptu_store::seed_store_owner(&owner_fb.inner, "human:owner").unwrap();
         let o_grace: TokenPairOutput = post_refresh(&http, &owner_base, &o1.refresh_token)
             .await
             .json()
@@ -2309,6 +2308,7 @@ mod multi_user_refresh {
         let rl_dir = TempDir::new().unwrap();
         let rl_dev = DeviceAuthStore::open(rl_dir.path()).unwrap();
         let rl_fb = FaultBackend::new();
+        upsert_member(&rl_fb.inner, "human:owner", "owner", "active");
         let rl_handle = spawn_refresh_server(&rl_fb, &rl_dev, false, false, &[]).await;
         let rl_base = rl_handle.base_url();
         let mut rl_tok = issue_device(&rl_dev, "human:owner", DeviceScope::Owner).refresh_token;
@@ -2469,6 +2469,7 @@ mod multi_user_refresh {
         assert_device_db_unchanged(&devices_db, &pair.device_id, &before, "on wrong uid");
         assert_blocking_sync_meta(&fb_on, "on wrong uid");
 
+        impromptu_store::seed_store_owner(&fb_on.inner, "human:owner").unwrap();
         fb_on.with_faults(|st| st.sync_meta_threads = Some(Vec::new()));
         let ok = http
             .post(format!("{base_on}/api/auth/token"))
@@ -2549,7 +2550,7 @@ mod multi_user_refresh {
     async fn spawn_pair_server(
         fb: &Arc<FaultBackend>,
         dev: &DeviceAuthStore,
-        server_mu: bool,
+        _server_mu: bool,
         push: bool,
         grants: &[(&str, &str, AuthScope)],
     ) -> StoreHttpHandle {
@@ -2563,7 +2564,7 @@ mod multi_user_refresh {
                 trusted_proxies: vec!["127.0.0.1/32".parse::<IpCidr>().unwrap()],
                 ..Default::default()
             })
-            .server_auth(StoreServerAuth::with_secret([0x44u8; 32], None).with_multi_user(server_mu))
+            .server_auth(StoreServerAuth::with_secret([0x44u8; 32], None))
             .auth_backend(auth)
             .device_auth(dev.clone());
         if push {
@@ -2763,12 +2764,6 @@ mod multi_user_refresh {
                 ("member-query", Box::new(|st| st.fail_member_query = Some(SECRET))),
                 ("member-get", Box::new(|st| st.fail_member_get = Some(SECRET))),
                 (
-                    "meta-node",
-                    Box::new(|st| {
-                        st.node_faults.insert("store:meta".into(), NodeFault::Err(SECRET));
-                    }),
-                ),
-                (
                     "founder-node",
                     Box::new(|st| {
                         st.node_faults.insert("human:founder".into(), NodeFault::Err(SECRET));
@@ -2838,7 +2833,7 @@ mod multi_user_refresh {
                 assert_eq!(ro.status(), StatusCode::FORBIDDEN, "{endpoint} {mode} owner");
                 assert_eq!(
                     ro.json::<Value>().await.unwrap()["error"],
-                    "principal is not permitted in MultiUser mode"
+                    "principal is not permitted"
                 );
                 assert_pairing_unconsumed(&u_db, &owner_code.pairing_id, "owner pre-flip");
                 assert!(u_dev.list_devices(None).unwrap().is_empty());
@@ -2881,7 +2876,7 @@ mod multi_user_refresh {
                     assert_eq!(ro2.status(), StatusCode::FORBIDDEN);
                     assert_eq!(
                         ro2.json::<Value>().await.unwrap()["error"],
-                        "principal is not permitted in MultiUser mode"
+                        "principal is not permitted"
                     );
                     assert_pairing_unconsumed(&u_db, &owner_code.pairing_id, "owner members flip");
 
@@ -2891,7 +2886,7 @@ mod multi_user_refresh {
                     let ok_owner =
                         post_std_pair(&http, &u_base, endpoint, &owner_code.qr_code, "10.2.0.1")
                             .await;
-                    assert_eq!(ok_owner.status(), StatusCode::OK, "{endpoint} su owner");
+                    assert_eq!(ok_owner.status(), StatusCode::FORBIDDEN, "{endpoint} unrostered owner at S=0");
                     let su_alice = mint_pairing(&u_dev, "human:alice", DeviceScope::Full);
                     let rev_alice =
                         post_std_pair(&http, &u_base, endpoint, &su_alice.qr_code, "10.2.0.1")

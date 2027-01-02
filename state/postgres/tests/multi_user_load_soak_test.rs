@@ -25,7 +25,7 @@ use impromptu_store::{
     ColType, CommitError, CommitMeta, CommitOp, Handle, NodePutReq, Precondition, ReadAuthContext,
     ReadAuthorizer, ReadAuthorizerHandle, SessionReadPolicy, SqlVal, Store, StoreBackend,
     StoreExportRequest, StoreExportResult, StoreRead, StoreReadFn, StoreReadResult, TableQuery,
-    TableSpec, DEFAULT_HUMAN_PRINCIPAL, LEASE_NODE_TAG, OMITTED_ACTOR, STORE_PRINCIPAL,
+    TableSpec, LEASE_NODE_TAG, OMITTED_ACTOR, STORE_PRINCIPAL,
 };
 use serde_json::json;
 use support::{open_fake_store, open_live_store_if_configured, FakePgDriver};
@@ -333,7 +333,7 @@ fn run_pg_50_member_20_agent_soak_sync(
         .unwrap();
 
     // Multi-user guards: reject omitted / bare human / human:owner on MultiUser PG.
-    for bad in [OMITTED_ACTOR, "", "human", DEFAULT_HUMAN_PRINCIPAL] {
+    for bad in [OMITTED_ACTOR, "", "human"] {
         let err = store
             .commit_as(
                 &Caller::raw(bad),
@@ -391,7 +391,6 @@ fn run_pg_50_member_20_agent_soak_sync(
         bound: "human:u10".into(),
         is_human: true,
         restricted_tables: BTreeSet::new(),
-        multi_user: true,
         authorizer: Some(ReadAuthorizerHandle::new(Arc::clone(&authz))),
     };
     let mut warm_read_us = Vec::with_capacity(20);
@@ -424,7 +423,6 @@ fn run_pg_50_member_20_agent_soak_sync(
                     bound: principal.clone(),
                     is_human: true,
                     restricted_tables: BTreeSet::new(),
-                    multi_user: true,
                     authorizer: Some(ReadAuthorizerHandle::new(az)),
                 };
                 let caller = Caller::new(&principal);
@@ -592,7 +590,6 @@ fn run_pg_50_member_20_agent_soak_sync(
         bound: "human:u15".into(),
         is_human: true,
         restricted_tables: BTreeSet::new(),
-        multi_user: true,
         authorizer: Some(ReadAuthorizerHandle::new(authz)),
     };
     assert!(rev_pol
@@ -631,14 +628,14 @@ fn pg_multi_user_load_soak_50_members_20_agents_and_p95() {
         Arc::clone(&driver),
         "postgres://imp@127.0.0.1:5432/app?scope=mu_soak_a",
     );
-    let store = store.with_multi_user(true).unwrap();
+    let store = store;
     let sib = Arc::new(pg.with_scope("mu_soak_b").unwrap());
     sib.migrate().unwrap();
 
     run_pg_50_member_20_agent_soak_sync(&store, &pg, &sib, Some(&driver));
 
     if let Some((live_store, live_pg)) = open_live_store_if_configured("pg_mu_soak_live") {
-        let live_store = live_store.with_multi_user(true).unwrap();
+        let live_store = live_store;
         let live_sib = Arc::new(live_pg.with_scope("pg_mu_soak_live_sib").unwrap());
         live_sib.migrate().unwrap();
         run_pg_50_member_20_agent_soak_sync(&live_store, &live_pg, &live_sib, None);
@@ -658,7 +655,7 @@ fn pg_multi_user_fenced_cursor_lease_and_owner_only_export() {
     );
     pg.migrate().unwrap();
 
-    let store = Store::from_backend(pg.clone()).with_multi_user(true).unwrap();
+    let store = Store::from_backend(pg.clone());
     register_lease_commit_pipeline(&store).unwrap();
 
     // Seed lease:store:after_loop with fencing_token=1, advance cursor monotonically, reject stale token!

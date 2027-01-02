@@ -933,7 +933,7 @@ export async function flywheelDirectGet(
       v1QueryNodes(client, ds, ['flywheel_binding'], sig, 200, fx),
       v1QueryNodes(client, ds, ['task'], sig, 200, fx),
       v1QueryNodes(client, ds, ['flywheel_health_snapshot'], sig, 200, fx),
-      v1ReadNode(client, ds, 'state:human:owner:flywheel.promote_train.state', sig, fx),
+      v1ReadNode(client, ds, 'state:store:flywheel.promote_train.state', sig, fx),
       v1ReadNode(client, ds, 'policy:swarm.task_dispatch.pause', sig, fx),
     ]);
     const subs = [bRes, tRes, hRes, trainRes, pauseRes];
@@ -963,7 +963,7 @@ export async function flywheelDirectGet(
       v1QueryNodes(client, ds, ['flywheel_health_snapshot'], sig, 200, fx),
       v1QueryNodes(client, ds, ['flywheel_health_snapshot_archived'], sig, 200, fx),
       v1QueryNodes(client, ds, ['flywheel_binding'], sig, 200, fx),
-      v1ReadNode(client, ds, 'state:human:owner:flywheel.promote_train.state', sig, fx),
+      v1ReadNode(client, ds, 'state:store:flywheel.promote_train.state', sig, fx),
     ]);
     const subs = [sRes, aRes, bRes, trainRes];
     for (const r of subs) {

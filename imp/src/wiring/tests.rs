@@ -43,11 +43,22 @@ fn apply_per_plugin_env_merges_only_matching_plugin() {
 
 #[test]
 fn wire_tool_access_projects_tools_and_registers_request_tool_access() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("wire_tools.db");
+    {
+        let seed = crate::builtins::open_sqlite_http_store_blocking(
+            db.to_string_lossy().into_owned(),
+            false,
+            impromptu_store::StoreServerAuth::default(),
+        )
+        .expect("open sqlite for seed");
+        seed.seed_owner("human:owner").expect("seed owner");
+    }
     let store = impromptu_store::StoreOpener::open(
         &impromptu_store::RpcStoreOpener::default(),
-        &impromptu_store::StoreTarget::Memory,
+        &impromptu_store::StoreTarget::Sqlite(db),
     )
-    .expect("open memory store via RPC");
+    .expect("open sqlite store via RPC");
     let w = store_wire_with(store.clone());
     let mut ctx = Context::default();
     impromptu_store::StoreRouter::new(store.clone(), impromptu_store::Caller::new("worker1"))
@@ -324,11 +335,10 @@ async fn wire_agent_supervisor_enforces_multi_user_control_auth_and_allows_owner
         r#"[plugins.rbac]
 enabled = true
 
-[plugins.rbac.tenancy]
-mode = "multi_user"
+[plugins.rbac.roster]
 owners = ["human:alice"]
 
-[plugins.rbac.tenancy.members]
+[plugins.rbac.roster.members]
 "human:viewer" = "guest"
 "#,
     )
@@ -1234,6 +1244,10 @@ impl ControlledStoreBackend {
 impl impromptu_store::StoreBackend for ControlledStoreBackend {
     fn ensure_table(&self, schema: &impromptu_store::TableSchema) -> Result<(), String> {
         self.inner.ensure_table(schema)
+    }
+
+    fn ensure_table_spec(&self, spec: &impromptu_store::TableSpec) -> Result<(), String> {
+        self.inner.ensure_table_spec(spec)
     }
 
     fn commit(
@@ -2169,6 +2183,7 @@ async fn register_for_run_wires_supervisor_before_registering_agent_online() {
     for multi_store in [false, true] {
         let primary_backend = Arc::new(ControlledStoreBackend::new(None));
         let primary_store = Store::from_backend(primary_backend.clone());
+        impromptu_store::seed_store_owner(&primary_backend.inner, "human:owner").unwrap();
         let secondary_backend = Arc::new(ControlledStoreBackend::new(None));
         let secondary_store = Store::from_backend(secondary_backend.clone());
 
@@ -2413,6 +2428,7 @@ fn register_for_run_scoped_child_token_fails_closed_without_commits_or_bg_tasks(
 
         let backend = Arc::new(ControlledStoreBackend::new(None));
         let store = Store::from_backend(backend.clone());
+        store.seed_owner("human:owner").unwrap();
         match mode.as_str() {
             "unregistered" => {}
             "fenced_retired" => {

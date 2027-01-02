@@ -2,14 +2,13 @@
 //! validator, and fail-closed principal read-visibility fallbacks (`0` `impromptu_store` deps).
 
 use crate::commit_policy::{
-    is_effective_multi_user_state, meta_forces_multi_user, node_is_revoked,
-    parse_provenance_field, resolve_caller_auth_state,
+    node_is_revoked, parse_provenance_field, resolve_caller_auth_state,
 };
 use crate::edges::swarm_protected_writes_rules;
 use impromptu_core::state::{
     entry_from_scope_acl_rule, evaluate_scope_chain, host_protected_writes_rules,
     is_actor_principal, is_agent_principal, is_authorized_self_target_caller,
-    is_declarative_policy_node_id, is_effective_multi_user_backend, is_human_principal,
+    is_declarative_policy_node_id, is_human_principal,
     is_store_principal, node_has_visibility_marker, normalize_tag, owned_agent_namespace_owner,
     parse_actor_state_node_id, parse_scope_acl_entry, resolve_store_members_caller_auth,
     sha256_hex_bytes, store_members_is_populated, validate_edge_kind, CommitError, CommitOp,
@@ -255,7 +254,11 @@ async fn state_get_tag_entries(
         .map_err(|e| CommitError::Backend(format!("decode tag_entries '{id}': {e}")))
 }
 
-fn check_namespace_write(caller: &str, id: &str) -> Result<(), CommitError> {
+fn check_namespace_write(
+    caller: &str,
+    id: &str,
+    allow_owner_store_state: bool,
+) -> Result<(), CommitError> {
     let clean = id.trim();
     let is_store = is_store_principal(caller);
     if clean.starts_with(STORE_NODE_ID_PREFIX) && clean != STORE_META_NODE_ID {
@@ -271,6 +274,11 @@ fn check_namespace_write(caller: &str, id: &str) -> Result<(), CommitError> {
         return Ok(());
     }
     if clean.starts_with(STATE_STORE_PREFIX) {
+        if allow_owner_store_state
+            && impromptu_core::state::is_owner_writable_store_state_id(clean)
+        {
+            return Ok(());
+        }
         return Err(deny(format!("reserved store state '{clean}' requires 'store' caller")));
     }
     if let Some((actor, key)) = parse_actor_state_node_id(clean) {
@@ -305,24 +313,14 @@ pub(crate) async fn validate_swarm_protected_writes_async(
 ) -> Result<(), CommitError> {
     let c = caller.trim();
     if !is_human_principal(c) {
-        let has_struct_ev = !is_store_principal(c)
-            && ops.iter().any(
-                |op| matches!(op, CommitOp::EmitEvent { kind, .. } if is_structural_event_kind(kind)),
-            );
-        let mu = has_struct_ev
-            && (meta_forces_multi_user(meta) || is_effective_multi_user_state(state).await?);
-        return validate_rules_inner(rules, c, preconditions, ops, state, (mu, CommitPrivilege::None)).await;
+        return validate_rules_inner(rules, c, preconditions, ops, state, CommitPrivilege::None).await;
     }
-    match validate_rules_inner(rules, c, preconditions, ops, state, (true, CommitPrivilege::None)).await {
+    match validate_rules_inner(rules, c, preconditions, ops, state, CommitPrivilege::None).await {
         Err(CommitError::PermissionDenied(msg)) => {
-            let meta_forces_mu = meta_forces_multi_user(meta);
-            let meta_malformed = !meta.is_null()
-                && !meta.as_object().is_some_and(|map| {
-                    matches!(map.get("multi_user"), None | Some(Value::Bool(_)))
-                });
-            let (state_mu, state_p) = match state.as_ref() {
+            let meta_malformed = !meta.is_null() && !meta.is_object();
+            let state_p = match state.as_ref() {
                 Some(sf) => resolve_caller_auth_state(sf, c).await?,
-                None => (false, CommitPrivilege::Owner),
+                None => CommitPrivilege::None,
             };
             let (prov, cp) = if meta_malformed {
                 (Some(CommitProvenance::UntrustedData), Some(CommitPrivilege::None))
@@ -334,32 +332,14 @@ pub(crate) async fn validate_swarm_protected_writes_async(
                 });
                 (parse_provenance_field(meta), cp)
             };
-            let (mu, p) = if state_mu {
-                let mut p = clamp_privilege_for_provenance(state_p, prov);
-                if let Some(cap) = cp {
-                    p = p.min(cap);
-                }
-                (true, p)
-            } else if meta_forces_mu {
-                let base = if state.is_none() || c.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
-                    CommitPrivilege::None
-                } else {
-                    cp.unwrap_or(CommitPrivilege::None)
-                };
-                let mut p = clamp_privilege_for_provenance(base, prov);
-                if p != CommitPrivilege::None
-                    && state_get_node(c, state).await?.as_ref().is_some_and(node_is_revoked)
-                {
-                    p = CommitPrivilege::None;
-                }
-                (true, p)
-            } else {
-                (false, state_p)
-            };
-            if mu && p == CommitPrivilege::None {
+            let mut p = clamp_privilege_for_provenance(state_p, prov);
+            if let Some(cap) = cp {
+                p = p.min(cap);
+            }
+            if p == CommitPrivilege::None {
                 return Err(CommitError::PermissionDenied(msg));
             }
-            validate_rules_inner(rules, c, preconditions, ops, state, (mu, p)).await
+            validate_rules_inner(rules, c, preconditions, ops, state, p).await
         }
         other => other,
     }
@@ -371,7 +351,7 @@ async fn validate_rules_inner(
     preconditions: &[Precondition],
     ops: &[CommitOp],
     state: &Option<StateFn>,
-    (multi_user, priv_tier): (bool, CommitPrivilege),
+    priv_tier: CommitPrivilege,
 ) -> Result<(), CommitError> {
     if !is_store_principal(caller) && !is_actor_principal(caller) {
         return Err(deny(format!(
@@ -380,8 +360,7 @@ async fn validate_rules_inner(
     }
     let is_store = is_store_principal(caller);
     let is_human = is_human_principal(caller);
-    let is_privileged = is_store
-        || (is_human && (!multi_user || priv_tier == CommitPrivilege::Owner));
+    let is_privileged = is_store || (is_human && priv_tier == CommitPrivilege::Owner);
     let mut staged_nodes: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
 
     for op in ops {
@@ -393,7 +372,7 @@ async fn validate_rules_inner(
                     .collect::<Result<_, _>>()?;
                 if let Some(raw_id) = id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     let nid = raw_id;
-                    check_namespace_write(caller, nid)?;
+                    check_namespace_write(caller, nid, is_privileged)?;
                     if !is_privileged && rules_is_protected_node_id(rules, nid) {
                         return Err(deny(format!(
                             "caller '{caller}' cannot modify protected node '{nid}'"
@@ -509,7 +488,7 @@ async fn validate_rules_inner(
             CommitOp::PatchNode { id, actor, .. } => {
                 check_op_actor(caller, actor, is_store)?;
                 let nid = id.trim();
-                check_namespace_write(caller, nid)?;
+                check_namespace_write(caller, nid, is_privileged)?;
                 if !is_privileged {
                     if rules_is_protected_node_id(rules, nid) {
                         return Err(deny(format!(
@@ -532,7 +511,7 @@ async fn validate_rules_inner(
             CommitOp::AddTags { id, actor, tags } => {
                 check_op_actor(caller, actor, is_store)?;
                 let nid = id.trim();
-                check_namespace_write(caller, nid)?;
+                check_namespace_write(caller, nid, is_privileged)?;
                 let norm_tags: Vec<String> = tags
                     .iter()
                     .map(|t| normalize_tag(t).map_err(CommitError::Validation))
@@ -573,7 +552,7 @@ async fn validate_rules_inner(
             CommitOp::RemoveTags { id, actor, tags } => {
                 check_op_actor(caller, actor, is_store)?;
                 let nid = id.trim();
-                check_namespace_write(caller, nid)?;
+                check_namespace_write(caller, nid, is_privileged)?;
                 let norm_tags: Vec<String> = tags
                     .iter()
                     .map(|t| normalize_tag(t).map_err(CommitError::Validation))
@@ -629,7 +608,7 @@ async fn validate_rules_inner(
             CommitOp::DeleteNode { id, actor } => {
                 check_op_actor(caller, actor, is_store)?;
                 let nid = id.trim();
-                check_namespace_write(caller, nid)?;
+                check_namespace_write(caller, nid, is_privileged)?;
                 if !is_privileged {
                     if rules_is_protected_node_id(rules, nid) {
                         return Err(deny(format!(
@@ -684,9 +663,9 @@ async fn validate_rules_inner(
             }
             CommitOp::EmitEvent { kind, actor, target, .. } => {
                 check_op_actor(caller, actor, is_store)?;
-                if multi_user && !is_store && is_structural_event_kind(kind) {
+                if !is_store && is_structural_event_kind(kind) {
                     return Err(deny(format!(
-                        "caller '{caller}' cannot emit raw '{kind}' event on multi-user store"
+                        "caller '{caller}' cannot emit raw '{kind}' event"
                     )));
                 }
                 let t = target.trim();
@@ -712,12 +691,11 @@ async fn validate_rules_inner(
                     ));
                 }
                 if rules_is_human_only_table(rules, table) && !is_privileged {
-                    let req = if multi_user { "owner" } else { "human" };
                     return Err(deny(format!(
-                        "table '{table}' requires {req} or store caller, got '{caller}'"
+                        "table '{table}' requires owner or store caller, got '{caller}'"
                     )));
                 }
-                let enforce_self_pk = if multi_user { !is_store } else { !is_privileged };
+                let enforce_self_pk = !is_store;
                 if rules_is_self_pk_table(rules, table) && enforce_self_pk {
                     let pk_str = match pk {
                         SqlVal::Text(s) => s.trim(),
@@ -820,19 +798,17 @@ fn principal_node_is_revoked(backend: &dyn StoreBackend, principal: &str) -> Res
 fn caller_is_active_owner(
     backend: &dyn StoreBackend,
     caller: &str,
-    multi_user: bool,
 ) -> Result<(bool, bool, Option<PolicyRole>), String> {
     if is_store_principal(caller) {
         return Ok((true, true, Some(PolicyRole::Owner)));
     }
     let is_human = is_human_principal(caller);
-    if !multi_user {
-        let role = if is_human { PolicyRole::Owner } else { PolicyRole::Agent };
-        return Ok((true, is_human, Some(role)));
-    }
     let members_pop = store_members_is_populated(backend)?;
     if is_human {
-        if !members_pop || caller.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+        if !members_pop
+            || (caller.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+                && caller != DEFAULT_HUMAN_PRINCIPAL)
+        {
             return Ok((false, false, None));
         }
         let Some(auth) = resolve_store_members_caller_auth(backend, caller)? else {
@@ -854,7 +830,10 @@ fn caller_is_active_owner(
         return Ok((true, role == PolicyRole::Owner, Some(role)));
     }
     if let Some(ctrl) = owned_agent_namespace_owner(caller) {
-        if !members_pop || ctrl.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+        if !members_pop
+            || (ctrl.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+                && ctrl != DEFAULT_HUMAN_PRINCIPAL)
+        {
             return Ok((false, false, None));
         }
         let active = resolve_store_members_caller_auth(backend, &ctrl)?.is_some_and(|a| {
@@ -1056,7 +1035,6 @@ fn check_rbac_node_read_pure(
 pub(crate) fn pure_is_node_visible_for_principal(
     backend: &dyn StoreBackend,
     caller: &str,
-    multi_user: bool,
     node: &Node,
     authorizer: Option<&ReadAuthorizerHandle>,
 ) -> Result<bool, String> {
@@ -1070,7 +1048,7 @@ pub(crate) fn pure_is_node_visible_for_principal(
     }
     let is_store = is_store_principal(c);
     let is_human = is_human_principal(c);
-    let (active_member, is_owner, role_opt) = caller_is_active_owner(backend, c, multi_user)?;
+    let (active_member, is_owner, role_opt) = caller_is_active_owner(backend, c)?;
     if !active_member {
         return Ok(false);
     }
@@ -1145,7 +1123,7 @@ pub(crate) fn pure_is_node_visible_for_principal(
         return Ok(false);
     }
     if let Some(authz) = authorizer {
-        let auth_ctx = ReadAuthContext { principal: c.to_string(), is_human, multi_user };
+        let auth_ctx = ReadAuthContext { principal: c.to_string(), is_human };
         let read_fn = |req: StoreRead| -> Result<StoreReadResult, String> { backend.read(req) };
         if !authz.can_read_node(&auth_ctx, node, Some(&read_fn))? {
             return Ok(false);
@@ -1156,7 +1134,6 @@ pub(crate) fn pure_is_node_visible_for_principal(
 
 struct EventCallerVis<'a> {
     caller: &'a str,
-    multi_user: bool,
     rbac: Option<&'a PolicyRbacDoc>,
     caller_role: PolicyRole,
     is_owner: bool,
@@ -1168,7 +1145,7 @@ fn event_is_visible_pure(
     vis: &EventCallerVis<'_>,
     ev: &StoreEvent,
 ) -> Result<bool, String> {
-    let EventCallerVis { caller, multi_user, rbac, caller_role, is_owner, authorizer } = *vis;
+    let EventCallerVis { caller, rbac, caller_role, is_owner, authorizer } = *vis;
     if ev.kind.starts_with("table.") {
         return Ok(is_owner);
     }
@@ -1211,7 +1188,7 @@ fn event_is_visible_pure(
         }
         if let Some(node) = backend.node_get(nid)? {
             if !node.deleted
-                && !pure_is_node_visible_for_principal(backend, caller, multi_user, &node, authorizer)?
+                && !pure_is_node_visible_for_principal(backend, caller, &node, authorizer)?
             {
                 return Ok(false);
             }
@@ -1232,7 +1209,6 @@ fn event_is_visible_pure(
         let auth_ctx = ReadAuthContext {
             principal: caller.to_string(),
             is_human: is_human_principal(caller),
-            multi_user,
         };
         let read_fn = |req: StoreRead| -> Result<StoreReadResult, String> { backend.read(req) };
         if !authz.can_read_event(&auth_ctx, ev, &read_fn)? {
@@ -1267,8 +1243,7 @@ pub(crate) fn pure_query_visible_events_page(
     if query.is_empty_range() {
         return Ok(EventsPageResult::default());
     }
-    let multi_user = is_effective_multi_user_backend(metadata_backend)?;
-    let (active, is_owner, role_opt) = caller_is_active_owner(metadata_backend, c, multi_user)?;
+    let (active, is_owner, role_opt) = caller_is_active_owner(metadata_backend, c)?;
     if !active {
         if backend_scoped {
             let _ = backend.read(StoreRead::HeadSeq)?;
@@ -1279,7 +1254,6 @@ pub(crate) fn pure_query_visible_events_page(
     let rbac = load_active_rbac_doc(metadata_backend)?;
     let vis = EventCallerVis {
         caller: c,
-        multi_user,
         rbac: rbac.as_ref(),
         caller_role,
         is_owner,
@@ -1414,7 +1388,6 @@ mod tests {
 
         let store = in_memory_store();
         store.install_hook_plugin(&ProtectedWrites::default()).unwrap();
-        store.set_multi_user(true).unwrap();
 
         let members_spec = TableSpec {
             name: STORE_MEMBERS_TABLE.into(),
@@ -1584,7 +1557,6 @@ mod tests {
                     store: bob_hooked.as_ref(),
                     alias: "default",
                     caller: BOB,
-                    multi_user: false,
                     is_human: true,
                     node: &a_pub,
                     fallback_authorizer: Some(&auth_handle),
@@ -1778,7 +1750,6 @@ mod tests {
         }
 
         let store = in_memory_store();
-        store.set_multi_user(true).unwrap();
         store
             .backend()
             .ensure_table_spec(&TableSpec {
@@ -1845,7 +1816,7 @@ mod tests {
         let pin = raw.node_get("store:owner_pin").unwrap().expect("store:owner_pin");
         for who in ["human:bob", "human:carol", "agent:alice--w1", "agent:lead"] {
             assert!(
-                !pure_is_node_visible_for_principal(raw, who, true, &pin, None).unwrap(),
+                !pure_is_node_visible_for_principal(raw, who, &pin, None).unwrap(),
                 "store:owner_pin must be hidden from {who}"
             );
             let page =
@@ -1862,7 +1833,7 @@ mod tests {
         }
         for who in ["human:alice", STORE_PRINCIPAL] {
             assert!(
-                pure_is_node_visible_for_principal(raw, who, true, &pin, None).unwrap(),
+                pure_is_node_visible_for_principal(raw, who, &pin, None).unwrap(),
                 "store:owner_pin must stay visible to {who}"
             );
             let page =
@@ -1880,9 +1851,9 @@ mod tests {
         // SingleUser also hides `store:owner_pin` from agents while allowing human and store.
         let su = in_memory_store();
         let su_raw = su.backend().as_ref();
-        assert!(!pure_is_node_visible_for_principal(su_raw, "agent:lead", false, &pin, None).unwrap());
-        assert!(pure_is_node_visible_for_principal(su_raw, "human:owner", false, &pin, None).unwrap());
-        assert!(pure_is_node_visible_for_principal(su_raw, STORE_PRINCIPAL, false, &pin, None).unwrap());
+        assert!(!pure_is_node_visible_for_principal(su_raw, "agent:lead", &pin, None).unwrap());
+        assert!(!pure_is_node_visible_for_principal(su_raw, "human:owner", &pin, None).unwrap());
+        assert!(pure_is_node_visible_for_principal(su_raw, STORE_PRINCIPAL, &pin, None).unwrap());
     }
 }
 

@@ -736,7 +736,6 @@ pub trait CommitNormalizer: Send + Sync + 'static {
 pub struct ReadAuthContext {
     pub principal: String,
     pub is_human: bool,
-    pub multi_user: bool,
 }
 
 /// Domain-free, monotonic read-authorization hook evaluated for principal-bound sessions.
@@ -1109,7 +1108,7 @@ mod tests {
         check_controller_conflict, compute_effective_eligible, controller_of_backend,
         count_distinct_approvers_backend, effective_controller_backend, evaluate_approval_tally,
         evaluate_scope_chain, host_protected_writes_rules, immediate_parent_agents,
-        is_authorized_self_target_caller, is_effective_multi_user_backend, parse_owned_agent_id,
+        is_authorized_self_target_caller, parse_owned_agent_id,
         parse_scope_acl_entry, validate_member_id, validate_team_agent_id,
         verify_one_way_approval_backend, ApprovalPolicy, ApprovalRule, ApprovalTallyOutcome,
         ApprovalVerdict, ApprovalVoteBody, BackendOneWayApprovalVerifier, ScopeOpKind,
@@ -1124,7 +1123,6 @@ mod tests {
     use crate::state::policy::PolicyRole;
     use crate::state::seam::{
         OneWayApprovalVerifier, StoreBackendExt, StoreProfile, STORE_MEMBERS_TABLE,
-        STORE_META_NODE_ID,
     };
     use crate::state::watch::{
         build_mid_turn_preview_event, build_wake_origin_for_profile, event_inline_tags,
@@ -1856,18 +1854,6 @@ mod tests {
 
         // Quorum approval + controller self-approval veto over `&dyn StoreBackend`.
         let backend = FakeBackend::tagged("mu");
-        backend
-            .node_put(
-                &store_caller(),
-                NodePutReq {
-                    id: Some(STORE_META_NODE_ID.into()),
-                    tags: vec!["meta".into()],
-                    body: json!({ "multi_user": true }),
-                    expected_version: Some(0),
-                },
-            )
-            .unwrap();
-        assert!(is_effective_multi_user_backend(backend.as_ref()).unwrap());
         for (p, role) in
             [("human:alice", "owner"), ("human:bob", "owner"), ("human:carol", "owner")]
         {

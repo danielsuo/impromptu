@@ -924,6 +924,7 @@ async fn local_cli_and_runner_live_revocation_e2e() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
     let store = Store::from_backend(Arc::new(MemoryBackend::new()));
+    store.seed_owner(ALICE).unwrap();
     let auth = DigestTokenAuthBackend::new("inst_s2b_http_test");
     auth.insert(
         ALICE_HTTP_TOK,
@@ -1357,6 +1358,7 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_attenuation_and_swarm_store_host_guards() {
     let store = Store::from_backend(Arc::new(MemoryBackend::new()));
+    store.seed_owner(ALICE).unwrap();
     let alice = Caller::human("alice").unwrap();
     store.create_scope(&alice, "proj-a", ALICE).unwrap();
     store.create_scope(&alice, "proj-a/bob-sub", BOB).unwrap();
@@ -1468,7 +1470,6 @@ async fn subagent_attenuation_and_swarm_store_host_guards() {
             alias: "primary",
             caller: "agent:lead",
             is_human: false,
-            multi_user: false,
             node: &a_node,
             fallback_authorizer: None,
         })
@@ -1479,7 +1480,6 @@ async fn subagent_attenuation_and_swarm_store_host_guards() {
             alias: "primary",
             caller: "agent:lead",
             is_human: false,
-            multi_user: false,
             node: &b_node,
             fallback_authorizer: None,
         })
@@ -1639,7 +1639,6 @@ async fn subagent_attenuation_and_swarm_store_host_guards() {
             alias: "primary",
             caller: "agent:lead",
             is_human: false,
-            multi_user: false,
             node: &a_node,
             fallback_authorizer: None,
         })
@@ -1662,7 +1661,6 @@ fn seeded_store_p2_1_reconciliation_e2e() {
         &SeedApplyOpts {
             profile: DEFAULT_SEED_PROFILE.into(),
             dry_run: false,
-            multi_user: Some(true),
             owner: Some(ALICE.into()),
         },
     )
@@ -1806,7 +1804,6 @@ fn seeded_store_p2_1_reconciliation_e2e() {
     let rctx = ReadAuthContext {
         principal: ALICE_WORKER.into(),
         is_human: false,
-        multi_user: true,
     };
     let read_fn = |r| store.backend().read(r);
     assert!(decl_auth
@@ -2149,7 +2146,6 @@ async fn seeded_multi_user_events_page_and_rpc_child_rbac_e2e() {
         &SeedApplyOpts {
             profile: DEFAULT_SEED_PROFILE.into(),
             dry_run: false,
-            multi_user: Some(true),
             owner: Some(ALICE.into()),
         },
     )
@@ -2297,7 +2293,6 @@ async fn seeded_multi_user_events_page_and_rpc_child_rbac_e2e() {
     let aw1_ctx = ReadAuthContext {
         principal: ALICE_WORKER.into(),
         is_human: false,
-        multi_user: false,
     };
     assert!(pinned_aw1
         .can_read_node(&aw1_ctx, &a_pub, Some(&empty_read))
@@ -2311,7 +2306,6 @@ async fn seeded_multi_user_events_page_and_rpc_child_rbac_e2e() {
     let bob_ctx = ReadAuthContext {
         principal: BOB.into(),
         is_human: true,
-        multi_user: false,
     };
     assert!(!pinned_bob
         .can_read_node(&bob_ctx, &a_oo, Some(&empty_read))

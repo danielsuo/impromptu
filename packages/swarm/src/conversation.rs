@@ -10,8 +10,8 @@ use crate::edges::{
 };
 use impromptu_core::StateFn;
 use impromptu_core::state::{
-    canonical_caller_principal, is_human_principal, next_node_id, normalize_tag, opt_trimmed,
-    validate_id, validate_multi_user_principal, Caller, CommitError, CommitOp, Edge, Handle,
+    is_human_principal, next_node_id, normalize_tag, opt_trimmed,
+    validate_caller_principal, validate_id, Caller, CommitError, CommitOp, Edge, Handle,
     IncomingTreeQuery, Node, NodeQuery, Precondition, StoreEvent, StoreRead, StoreReadResult,
     TagExclusion, DEFAULT_HUMAN_PRINCIPAL, MAX_SNAPSHOT_READS,
 };
@@ -821,23 +821,8 @@ pub fn reply_in_store_with_peers(
     req: ReplyReq,
     extra_allowed_peers: Option<&[String]>,
 ) -> Result<ReplyOutcome, StoreError> {
-    let mut cached_multi_user: Option<bool> = None;
-    let mut is_multi_user = || -> Result<bool, StoreError> {
-        if let Some(mu) = cached_multi_user {
-            return Ok(mu);
-        }
-        let mu = impromptu_core::state::is_effective_multi_user_backend(s)
-            .map_err(StoreError::Internal)?;
-        cached_multi_user = Some(mu);
-        Ok(mu)
-    };
-    let actor = match validate_multi_user_principal("caller", &c.principal) {
-        Ok(canon) => canon,
-        Err(err) if is_multi_user()? => {
-            return Err(StoreError::BadRequest(err.to_string()));
-        }
-        Err(_) => canonical_caller_principal(&c.principal).map_err(StoreError::BadRequest)?,
-    };
+    let actor = validate_caller_principal("caller", &c.principal)
+        .map_err(|err| StoreError::BadRequest(err.to_string()))?;
     let body = validate_message_body(&req.body)?;
     let source_view = req
         .source_view
@@ -1211,22 +1196,28 @@ pub fn reply_in_store_with_peers(
         });
     }
     // Replies inside an isolated branch with no explicit `to` target only `node:<branch_id>` so
-    // parent/human watchers do not wake on private branch activity. On `MultiUser` Stores, never
-    // fall back to `DEFAULT_HUMAN_PRINCIPAL` (`"human:owner"`).
+    // parent/human watchers do not wake on private branch activity. Never fall back to
+    // `DEFAULT_HUMAN_PRINCIPAL` on shared Stores (`S > 1`).
     let ev_target = if let Some(first) = to_strs.first() {
         first.clone()
     } else if let Some(tid) = thread_id.as_ref().filter(|_| isolated_branch) {
         Handle::Node(tid.clone()).as_str()
-    } else if is_multi_user()? {
-        if let Some(ref tid) = thread_id {
-            Handle::Node(tid.clone()).as_str()
-        } else if let Some(ref nid) = node_id {
-            Handle::Node(nid.clone()).as_str()
-        } else {
-            actor.clone()
-        }
     } else {
-        DEFAULT_HUMAN_PRINCIPAL.to_string()
+        let roster = impromptu_core::state::inspect_sovereign_roster(s)
+            .map_err(StoreError::Internal)?;
+        if roster.is_shared() {
+            if let Some(ref tid) = thread_id {
+                Handle::Node(tid.clone()).as_str()
+            } else if let Some(ref nid) = node_id {
+                Handle::Node(nid.clone()).as_str()
+            } else {
+                actor.clone()
+            }
+        } else if let Some(sole) = roster.sole_active_owner() {
+            sole.to_string()
+        } else {
+            DEFAULT_HUMAN_PRINCIPAL.to_string()
+        }
     };
     let mut ev_handles = to_strs.clone();
     for h in edge_dsts.iter().map(Handle::as_str) {
@@ -1785,16 +1776,8 @@ pub fn fork_node(
 /// with zero message duplication and strictly isolated wake handles.
 pub fn fork_conversation(s: &dyn StoreBackend, c: &Caller, req: ForkReq) -> Result<ForkOutcome, StoreError> {
     s.isolate_edge_kind(EDGE_KIND_FORKED_FROM);
-    let actor = match validate_multi_user_principal("caller", &c.principal) {
-        Ok(canon) => canon,
-        Err(err)
-            if impromptu_core::state::is_effective_multi_user_backend(s)
-                .map_err(StoreError::Internal)? =>
-        {
-            return Err(StoreError::BadRequest(err.to_string()));
-        }
-        Err(_) => canonical_caller_principal(&c.principal).map_err(StoreError::BadRequest)?,
-    };
+    let actor = validate_caller_principal("caller", &c.principal)
+        .map_err(|err| StoreError::BadRequest(err.to_string()))?;
     let parent_id = require_existing_node(s, "parent_id", "parent node", Some(&req.parent_id))?
         .ok_or_else(|| StoreError::BadRequest("parent_id must not be empty".into()))?;
     let anchor_node = require_existing_node_full(

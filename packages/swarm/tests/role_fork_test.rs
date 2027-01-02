@@ -136,9 +136,17 @@ fn write_tape(path: &Path, turn_id: &str) {
 }
 
 fn seed_trunk(store: &Store, bare: &str, role: &str, turn_id: Option<&str>, tape: Option<&Path>) {
+    let caller = if store.backend().is_remote_rpc() {
+        if let Some(p) = store.path() {
+            impromptu_store::seed_store_owner_path(p, "human:owner").unwrap();
+        }
+        Caller::new("human:owner")
+    } else {
+        Caller::store()
+    };
     actor_upsert(
         store,
-        &Caller::new("human:owner"),
+        &caller,
         ActorUpsertReq {
             id: Some(format!("agent:{bare}")),
             tags: vec![format!("role:{role}")],
@@ -1021,6 +1029,7 @@ async fn oop_tape_keep_alive_prefix_fork_and_session_rollover_e2e() {
     std::fs::create_dir_all(&state_root).unwrap();
 
     let store = new_store();
+    store.seed_owner("human:owner").unwrap();
     for id in ["t0", "t1", "t2", "t3", "t4"] {
         put_post(&store, id, "human:alice", &format!("post {id}"));
     }
@@ -2977,6 +2986,7 @@ fn role_fork_scoped_register_spec_probe_entry() {
     let cfg: Value = serde_json::from_str(&raw).unwrap();
     let principal = cfg["principal"].as_str().unwrap();
     let store = in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     configure_swarm_store(&store);
     if let Some(node) = cfg.get("node").filter(|v| !v.is_null()) {
         let tags: Vec<String> = serde_json::from_value(node["tags"].clone()).unwrap();
@@ -3047,7 +3057,6 @@ fn run_role_fork_scoped_register_spec(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retired_and_deleted_role_fork_resists_late_resurrection_until_host_respawn() {
-    use impromptu_store::human_caller;
     use impromptu_swarm::{
         actor_delete, actor_upsert_host_spawn, is_retired_actor, promote_turn_activity,
         promote_turn_thinking, record_turn_end, record_turn_start, register_agent_tools,
@@ -3177,7 +3186,7 @@ async fn retired_and_deleted_role_fork_resists_late_resurrection_until_host_resp
     assert!(still_retired.meta.get("last_committed_turn_id").is_none());
 
     // Delete the fork actor -> all late writes fail closed and leave `actor_get == None`.
-    assert!(actor_delete(&store, &human_caller(), &fork_id).unwrap());
+    assert!(actor_delete(&store, &Caller::store(), &fork_id).unwrap());
     exercise_late_writes(store.clone(), fork_id.clone(), late_cp.clone(), true).await;
     assert!(actor_get(&store, &fork_id).unwrap().is_none());
 
@@ -3660,6 +3669,7 @@ async fn prefix_fork_single_owner_records_consumed_and_recovers_aborted_fork_acr
     )
     .unwrap();
 
+    impromptu_store::seed_store_owner_path(&db_path, "human:alice").unwrap();
     let store = open_store_path(&db_path).unwrap();
     configure_swarm_store(&store);
 
@@ -4331,6 +4341,7 @@ async fn role_fork_with_empty_watch_kinds_suppresses_raw_companions_and_forks_wa
     )
     .unwrap();
 
+    impromptu_store::seed_store_owner_path(&db_path, "human:alice").unwrap();
     let store = open_store_path(&db_path).unwrap();
     configure_swarm_store(&store);
     actor_upsert(
@@ -4520,6 +4531,7 @@ async fn m1_3d2_btw_pins_store_and_thread_and_scopes_dry_run_auth_context() {
 
     let personal = new_store();
     let team_a = new_store();
+    team_a.seed_owner("human:alice").unwrap();
     seed_trunk(&personal, "lead", "lead", None, None);
     actor_upsert(
         &team_a,
@@ -4904,6 +4916,7 @@ async fn m1_3d2_partitioned_forks_seq_42_traversal_and_canary_sweep() {
     //    + team-a (shared secondary, remote=true, shared).
     let personal = new_store();
     let team_a = new_store();
+    team_a.seed_owner("human:alice").unwrap();
     let pri_uid = "11111111111111111111111111111111";
     let team_uid = "22222222222222222222222222222222";
     let team_db_target = dir.path().join("team_a.db").display().to_string();

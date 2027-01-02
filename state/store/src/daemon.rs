@@ -519,6 +519,43 @@ pub fn open_store_path(path: impl AsRef<Path>) -> Result<Store, String> {
     opener.open(&StoreTarget::Sqlite(path.as_ref().to_path_buf()))
 }
 
+/// Seeds `principal` as an active `owner` row in a local filesystem SQLite store at `path`
+/// (in-process when compiled with `feature = "sqlite"`, otherwise via `impromptu-store seed-owner`).
+pub fn seed_store_owner_path(path: impl AsRef<Path>, principal: &str) -> Result<(), String> {
+    let path = path.as_ref();
+    #[cfg(feature = "sqlite")]
+    {
+        let backend = crate::sqlite::SqliteBackend::open(path)?;
+        crate::backend::seed_store_owner(&backend, principal)
+    }
+    #[cfg(not(feature = "sqlite"))]
+    {
+        let bin = RpcStoreOpener::default()
+            .resolve_plugin_cmd(&StoreBackendKind::Sqlite)
+            .map(|(prog, _)| prog)
+            .unwrap_or_else(|| {
+                crate::rpc_backend::resolve_bare_store_exe("impromptu-store", false)
+            });
+        let out = std::process::Command::new(&bin)
+            .arg("seed-owner")
+            .arg("--dest")
+            .arg(path)
+            .arg("--owner")
+            .arg(principal)
+            .output()
+            .map_err(|e| format!("failed to run '{}' seed-owner: {e}", bin.display()))?;
+        if !out.status.success() {
+            return Err(format!(
+                "'{}' seed-owner failed ({}): {}",
+                bin.display(),
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Crate-local, zero-`unsafe` config/path I/O, process-group supervision, sensitive-env
 /// scrubbing, and death/shutdown signal helpers (kept inside `daemon.rs` to respect the frozen
 /// `state/store/src/` module list while `core/` drops legacy I/O modules).

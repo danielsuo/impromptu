@@ -40,6 +40,7 @@ use tokio_util::sync::CancellationToken;
 
 fn validated_store() -> (Arc<Store>, Arc<dyn StoreBackend>) {
     let store = in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     configure_swarm_backend(&store);
     store
         .register_graph_schemas(register_agent_graph_schemas)

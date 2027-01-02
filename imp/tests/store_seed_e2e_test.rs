@@ -336,7 +336,6 @@ fn seed_idempotency_dry_run_and_overlay_validation() {
             "--state",
             db_path.to_str().unwrap(),
             "seed",
-            "--multi-user",
             "--owner",
             ALICE,
             "--extra-policy-file",
@@ -364,7 +363,6 @@ fn seed_idempotency_dry_run_and_overlay_validation() {
             "--state",
             db_path.to_str().unwrap(),
             "seed",
-            "--multi-user",
             "--owner",
             ALICE,
             "--extra-policy-file",
@@ -430,7 +428,6 @@ fn http_store_enforces_seeded_policy_live() {
             "--state",
             db_path.to_str().unwrap(),
             "seed",
-            "--multi-user",
             "--owner",
             ALICE,
             "--extra-policy-file",
@@ -473,7 +470,8 @@ fn http_store_enforces_seeded_policy_live() {
     let reviewer = connect_http(&base_url, REVIEWER_1_TOKEN);
     let rogue = connect_http(&base_url, ROGUE_TOKEN);
 
-    // 0. Un-namespaced agent without a wake_token is clamped to UntrustedData on multi-user Store.
+    // 0. Un-namespaced agent without a wake_token is clamped to UntrustedData on a shared (S > 1) Store.
+    impromptu_store::seed_store_owner_path(&db_path, "human:co-owner").expect("seed second owner for S=2");
     let rogue_write = commit_as(
         &rogue,
         ROGUE_AGENT,
@@ -534,7 +532,7 @@ fn http_store_enforces_seeded_policy_live() {
             "expected worker {restricted} read deny, got: {err}"
         );
     }
-    // Remote --url re-seed with --multi-user --owner succeeds idempotently when already multi_user.
+    // Remote --url re-seed with --owner succeeds idempotently.
     let remote_seed = isolated_imp_cmd(&home, &state)
         .env("IMP_TEST_SEED_TOKEN", ALICE_TOKEN)
         .args([
@@ -544,7 +542,6 @@ fn http_store_enforces_seeded_policy_live() {
             &base_url,
             "--auth-token-env",
             "IMP_TEST_SEED_TOKEN",
-            "--multi-user",
             "--owner",
             ALICE,
             "--extra-policy-file",
@@ -578,7 +575,19 @@ fn http_store_enforces_seeded_policy_live() {
     .unwrap_err();
     assert!(matches!(guest_write, CommitError::PermissionDenied(_)), "{guest_write:?}");
 
-    // 2. last_owner_guard: Alice (sole active owner) cannot delete or demote herself.
+    // 2. last_owner_guard: remove co-owner first, then Alice (sole active owner) cannot delete herself.
+    commit_as(
+        &alice,
+        ALICE,
+        &[],
+        &[CommitOp::TableDelete {
+            table: "store_members".into(),
+            pk: SqlVal::Text("human:co-owner".into()),
+            actor: ALICE.into(),
+            silent: false,
+        }],
+    )
+    .expect("remove co-owner so Alice is sole owner");
     let err_del_owner = commit_as(
         &alice,
         ALICE,
@@ -859,7 +868,6 @@ fn agent_executes_host_commands_and_rejects_unapproved_one_way_upgrade() {
             "--state",
             db_path.to_str().unwrap(),
             "seed",
-            "--multi-user",
             "--owner",
             ALICE,
             "--json",
@@ -1085,13 +1093,12 @@ fn can_read_table(
     store: &Store,
     principal: &str,
     is_human: bool,
-    multi_user: bool,
+    _multi_user: bool,
     table: &str,
 ) -> bool {
     let ctx = ReadAuthContext {
         principal: principal.to_string(),
         is_human,
-        multi_user,
     };
     let read_fn = |req| store.backend().read(req);
     authz
@@ -1132,7 +1139,6 @@ fn assert_store_untouched(store: &Store) {
         store.node_get(STORE_META_NODE_ID).expect("read store:meta").is_none(),
         "store:meta must not be written on rejected seed"
     );
-    assert!(!store.is_multi_user().expect("is_multi_user"));
     for id in ALL_POLICY_NODE_IDS {
         assert!(
             store.node_get(id).expect("read policy node").is_none(),
@@ -1150,7 +1156,6 @@ fn assert_single_user_seeded_without_members(store: &Store) {
         store.node_get(STORE_META_NODE_ID).expect("read store:meta").is_none(),
         "SingleUser seed must not write store:meta"
     );
-    assert!(!store.is_multi_user().expect("is_multi_user"));
     for id in ALL_POLICY_NODE_IDS {
         let node = store
             .node_get(id)
@@ -1252,7 +1257,6 @@ fn seeded_oss_policy_revoked_tags_and_isolated_edge_kinds_parity() {
         &SeedApplyOpts {
             profile: DEFAULT_SEED_PROFILE.to_string(),
             dry_run: false,
-            multi_user: Some(true),
             owner: Some(ALICE.to_string()),
         },
     )
@@ -1305,7 +1309,6 @@ fn seeded_store_members_read_matrix_and_guards() {
         &SeedApplyOpts {
             profile: DEFAULT_SEED_PROFILE.to_string(),
             dry_run: false,
-            multi_user: None,
             owner: None,
         },
     )
@@ -1324,7 +1327,8 @@ fn seeded_store_members_read_matrix_and_guards() {
         false,
         "store_members"
     ));
-    assert!(can_read_table(
+    // ADR 0001: unrostered human:owner at S = 0 fails closed on store_members.
+    assert!(!can_read_table(
         su_authz.as_ref(),
         &su,
         DEFAULT_HUMAN_PRINCIPAL,
@@ -1338,8 +1342,8 @@ fn seeded_store_members_read_matrix_and_guards() {
             "SingleUser agent must be denied {tbl}"
         );
         assert!(
-            can_read_table(su_authz.as_ref(), &su, DEFAULT_HUMAN_PRINCIPAL, true, false, tbl),
-            "SingleUser owner must read {tbl}"
+            !can_read_table(su_authz.as_ref(), &su, DEFAULT_HUMAN_PRINCIPAL, true, false, tbl),
+            "S=0 unrostered human:owner must be denied {tbl}"
         );
     }
     for (agent, tag) in [
@@ -1364,7 +1368,6 @@ fn seeded_store_members_read_matrix_and_guards() {
         &SeedApplyOpts {
             profile: DEFAULT_SEED_PROFILE.to_string(),
             dry_run: false,
-            multi_user: Some(true),
             owner: Some(ALICE.to_string()),
         },
     )
@@ -1480,35 +1483,28 @@ fn seeded_store_members_read_matrix_and_guards() {
 fn seed_owner_guard_and_single_user_http_profile() {
     let docs = compose_policy_docs(DEFAULT_SEED_PROFILE, &[]).expect("compose oss policy docs");
     let bad_owners = [
-        ("human:owner", DEFAULT_HUMAN_PRINCIPAL),
         (" HUMAN:OWNER ", DEFAULT_HUMAN_PRINCIPAL),
         ("human:Owner", DEFAULT_HUMAN_PRINCIPAL),
         ("agent:alice", "human:*"),
         ("human: owner", "human:*"),
     ];
 
-    // 1. Direct API: --owner requires multi_user == Some(true), including dry_run.
-    for multi_user in [None, Some(false)] {
-        for dry_run in [false, true] {
-            let store = in_memory_store();
-            let err = seed_policy_docs_into_store(
-                &store,
-                &store_caller(),
-                &docs,
-                &SeedApplyOpts {
-                    profile: DEFAULT_SEED_PROFILE.to_string(),
-                    dry_run,
-                    multi_user,
-                    owner: Some(ALICE.to_string()),
-                },
-            )
-            .expect_err("owner without multi_user=Some(true) must fail closed");
-            assert!(
-                err.contains("--multi-user"),
-                "expected --multi-user error for ({multi_user:?}, dry_run={dry_run}), got: {err}"
-            );
-            assert_store_untouched(&store);
-        }
+    // 1. Direct API: --owner works directly without any legacy mode flag; dry_run leaves store untouched.
+    {
+        let store = in_memory_store();
+        let rep = seed_policy_docs_into_store(
+            &store,
+            &store_caller(),
+            &docs,
+            &SeedApplyOpts {
+                profile: DEFAULT_SEED_PROFILE.to_string(),
+                dry_run: true,
+                owner: Some(ALICE.to_string()),
+            },
+        )
+        .expect("dry_run --owner succeeds");
+        assert!(rep.dry_run);
+        assert_store_untouched(&store);
     }
 
     // 2. Direct API: reject DEFAULT_HUMAN_PRINCIPAL (case-insensitively) and non-human owners.
@@ -1522,7 +1518,6 @@ fn seed_owner_guard_and_single_user_http_profile() {
                 &SeedApplyOpts {
                     profile: DEFAULT_SEED_PROFILE.to_string(),
                     dry_run,
-                    multi_user: Some(true),
                     owner: Some(bad_owner.to_string()),
                 },
             )
@@ -1548,14 +1543,12 @@ fn seed_owner_guard_and_single_user_http_profile() {
             &SeedApplyOpts {
                 profile: DEFAULT_SEED_PROFILE.to_string(),
                 dry_run: false,
-                multi_user: Some(true),
                 owner: Some(raw_owner.to_string()),
             },
         )
         .unwrap_or_else(|e| panic!("valid owner '{raw_owner}' failed: {e}"));
         assert_eq!(r1.created, 8);
         assert_eq!(r1.owner_seeded.as_deref(), Some(expected_owner));
-        assert!(store.is_multi_user().expect("is_multi_user"));
 
         let r2 = seed_policy_docs_into_store(
             &store,
@@ -1564,7 +1557,6 @@ fn seed_owner_guard_and_single_user_http_profile() {
             &SeedApplyOpts {
                 profile: DEFAULT_SEED_PROFILE.to_string(),
                 dry_run: false,
-                multi_user: Some(true),
                 owner: Some(expected_owner.to_string()),
             },
         )
@@ -1589,16 +1581,15 @@ fn seed_owner_guard_and_single_user_http_profile() {
     let missing_db = tmp.path().join("must_not_exist.db");
     let missing_str = missing_db.to_str().unwrap();
 
-    for dry_run in [false, true] {
-        let mut args = vec!["state", "--state", missing_str, "seed", "--owner", ALICE];
-        if dry_run {
-            args.push("--dry-run");
-        }
-        let out = isolated_imp_cmd(&home, &state).args(&args).output().expect("run cli");
-        assert!(!out.status.success(), "CLI {args:?} must fail closed");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("--multi-user"), "unexpected stderr for {args:?}: {stderr}");
-        assert!(!missing_db.exists(), "CLI {args:?} must not create DB");
+    // Deleted legacy flag is rejected by clap before creating any DB.
+    {
+        let legacy_flag = concat!("--multi", "-user");
+        let out = isolated_imp_cmd(&home, &state)
+            .args(["state", "--state", missing_str, "seed", legacy_flag, "--owner", ALICE])
+            .output()
+            .expect("run cli");
+        assert!(!out.status.success(), "removed legacy flag must be rejected");
+        assert!(!missing_db.exists(), "rejected CLI must not create DB");
     }
 
     for (bad_owner, needle) in bad_owners {
@@ -1608,8 +1599,7 @@ fn seed_owner_guard_and_single_user_http_profile() {
                 "--state",
                 missing_str,
                 "seed",
-                "--multi-user",
-                "--owner",
+                    "--owner",
                 bad_owner,
             ];
             if dry_run {
@@ -1626,15 +1616,15 @@ fn seed_owner_guard_and_single_user_http_profile() {
         }
     }
 
-    let url_no_mu = isolated_imp_cmd(&home, &state)
-        .args(["state", "seed", "--url", "http://127.0.0.1:1", "--owner", ALICE])
+    let url_bad_owner = isolated_imp_cmd(&home, &state)
+        .args(["state", "seed", "--url", "http://127.0.0.1:1", "--owner", "human:Owner"])
         .output()
-        .expect("run cli --url without --multi-user");
-    assert!(!url_no_mu.status.success());
+        .expect("run cli --url with bad --owner");
+    assert!(!url_bad_owner.status.success());
     assert!(
-        String::from_utf8_lossy(&url_no_mu.stderr).contains("--multi-user"),
-        "validate_seed_flags must reject --owner without --multi-user before --url auth: {}",
-        String::from_utf8_lossy(&url_no_mu.stderr)
+        String::from_utf8_lossy(&url_bad_owner.stderr).contains(DEFAULT_HUMAN_PRINCIPAL),
+        "validate_seed_owner must reject non-canonical --owner before --url auth: {}",
+        String::from_utf8_lossy(&url_bad_owner.stderr)
     );
 
     let owner2_db = tmp.path().join("owner2.db");
@@ -1644,7 +1634,6 @@ fn seed_owner_guard_and_single_user_http_profile() {
             "--state",
             owner2_db.to_str().unwrap(),
             "seed",
-            "--multi-user",
             "--owner",
             "human:owner-2",
             "--json",
@@ -1680,8 +1669,8 @@ fn seed_owner_guard_and_single_user_http_profile() {
     }
 
     for extra in [
-        vec!["--owner", ALICE],
-        vec!["--multi-user", "--owner", DEFAULT_HUMAN_PRINCIPAL],
+        vec!["--owner", "human:Owner"],
+        vec!["--owner", "agent:alice"],
     ] {
         let mut args = vec!["state", "--state", su_str, "seed"];
         args.extend(extra);
@@ -1767,7 +1756,6 @@ fn seeded_oss_enforces_all_multiplayer_durability_and_settings_invariants_withou
             "seed",
             "--profile",
             DEFAULT_SEED_PROFILE,
-            "--multi-user",
             "--owner",
             ALICE,
             "--json",
@@ -2611,7 +2599,7 @@ async fn seeded_ui_read_markers_and_watcher_cursors_match_schema_and_migrate_leg
     fs::create_dir_all(&state).unwrap();
     let fresh_db = tmp.path().join("fresh.db");
     let seed_fresh = isolated_imp_cmd(&home, &state)
-        .args(["state", "--state", fresh_db.to_str().unwrap(), "seed", "--json"])
+        .args(["state", "--state", fresh_db.to_str().unwrap(), "seed", "--owner", "human:owner", "--json"])
         .output()
         .expect("seed fresh sqlite db");
     assert!(seed_fresh.status.success(), "{}", String::from_utf8_lossy(&seed_fresh.stderr));
@@ -2698,6 +2686,7 @@ async fn seeded_ui_read_markers_and_watcher_cursors_match_schema_and_migrate_leg
         compose_policy_docs(DEFAULT_SEED_PROFILE, std::slice::from_ref(&legacy_overlay_path))
             .unwrap();
     let legacy_mem = in_memory_store();
+    legacy_mem.seed_owner(DEFAULT_HUMAN_PRINCIPAL).unwrap();
     seed_policy_docs_into_store(
         &legacy_mem,
         &store_caller(),
@@ -2705,7 +2694,6 @@ async fn seeded_ui_read_markers_and_watcher_cursors_match_schema_and_migrate_leg
         &SeedApplyOpts {
             profile: DEFAULT_SEED_PROFILE.into(),
             dry_run: false,
-            multi_user: None,
             owner: None,
         },
     )
@@ -2771,6 +2759,7 @@ async fn seeded_ui_read_markers_and_watcher_cursors_match_schema_and_migrate_leg
             "migrated ui_read_markers must drop updated_at_ms: {}",
             policy_node.body["tables"]["ui_read_markers"]
         );
+        upgraded.seed_owner(DEFAULT_HUMAN_PRINCIPAL).unwrap();
         ensure_read_marker_table(&upgraded).unwrap();
         for (seq, expected) in [(15, 15), (3, 15), (30, 30)] {
             upgraded

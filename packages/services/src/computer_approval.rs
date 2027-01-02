@@ -11,8 +11,8 @@ use crate::rbac::members::{is_store_owner_caller, is_untrusted_or_revoked_in_sto
 use impromptu_core::redact::redact_secrets;
 use impromptu_core::state::{
     canonical_caller_principal, effective_controller_backend, is_agent_principal,
-    is_human_principal, is_multi_user_backend, owned_agent_namespace_owner,
-    store_members_is_populated, validate_multi_user_principal, Node, StoreBackend,
+    is_human_principal, owned_agent_namespace_owner,
+    store_members_is_populated, validate_caller_principal, Node, StoreBackend,
     StoreBackendExt, DEFAULT_HUMAN_PRINCIPAL, PERMISSION_DENIED_PREFIX, STORE_PRINCIPAL,
 };
 use serde::{Deserialize, Serialize};
@@ -38,7 +38,6 @@ pub const MAX_SAFETY_APPROVAL_ARGS_BYTES: usize = 16_384;
 const MAX_SAFETY_APPROVAL_PROMPT_ARGS_BYTES: usize = 6_144;
 const MAX_SESSION_ID_BYTES: usize = 64;
 const CLOCK_SKEW_GRACE_MS: i64 = 5_000;
-const ROLE_HUMAN_HANDLE: &str = "role:human";
 const ROLE_OWNER_HANDLE: &str = "role:owner";
 const CANONICAL_HOST_SCOPES: &[&str] = &["window", "display", "all_displays"];
 
@@ -553,13 +552,13 @@ fn actor_node_disabled_or_revoked(store: &dyn StoreBackend, id: &str) -> Result<
         .is_some_and(|n| is_actor_node_disabled_or_revoked(&n)))
 }
 
-fn authorize_multi_user_requester(
+fn authorize_requester(
     store: &dyn StoreBackend,
     has_members: bool,
     raw_req_by: &str,
     req_by: &str,
 ) -> Result<(), String> {
-    validate_multi_user_principal("requested_by", req_by).map_err(|e| e.to_string())?;
+    validate_caller_principal("requested_by", req_by).map_err(|e| e.to_string())?;
     if is_human_principal(req_by) {
         if !is_store_owner_caller(store, req_by)? || actor_node_disabled_or_revoked(store, req_by)?
         {
@@ -585,7 +584,8 @@ fn authorize_multi_user_requester(
     let ns_ctrl =
         owned_agent_namespace_owner(req_by).filter(|c| eff_ctrl.as_deref() != Some(c.as_str()));
     for ctrl in [eff_ctrl.as_deref(), ns_ctrl.as_deref()].into_iter().flatten() {
-        if ctrl.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+        if (ctrl.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+            && (ctrl != DEFAULT_HUMAN_PRINCIPAL || !has_members))
             || is_untrusted_or_revoked_in_store(store, ctrl)
         {
             return Err(deny_agent());
@@ -621,24 +621,22 @@ pub fn create_computer_approval_inbox_node(
         return Err("reserved 'store' principal cannot create computer approvals".into());
     }
     let has_members = store_members_is_populated(store)?;
-    let multi_user = has_members || is_multi_user_backend(store)?;
-    if multi_user {
-        authorize_multi_user_requester(store, has_members, raw_req_by, &req_by)?;
-    }
+    authorize_requester(store, has_members, raw_req_by, &req_by)?;
     let canon = build_canonical_computer_approval(req, store.now_ms())?;
-    if multi_user {
-        validate_multi_user_principal("principal", &canon.principal).map_err(|e| e.to_string())?;
+    validate_caller_principal("principal", &canon.principal).map_err(|e| e.to_string())?;
+    if canon.principal.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+        && canon.principal != DEFAULT_HUMAN_PRINCIPAL
+    {
+        return Err(format!(
+            "{PERMISSION_DENIED_PREFIX}non-canonical default human principal is forbidden"
+        ));
     }
     if req_by != canon.principal && !is_human_principal(&req_by) {
         return Err(
             "non-human requested_by must match the approval challenge principal".into(),
         );
     }
-    let role_handle = if multi_user {
-        ROLE_OWNER_HANDLE
-    } else {
-        ROLE_HUMAN_HANDLE
-    };
+    let role_handle = ROLE_OWNER_HANDLE;
     let (id, seq) = create_decision_inbox_node(
         store,
         DecisionInboxReq {
@@ -931,6 +929,7 @@ mod tests {
     #[test]
     fn create_inbox_node_enforces_caller_hygiene_and_emits_canonical_decision() {
         let store = in_memory_store();
+        store.seed_owner("human:alice").unwrap();
         let now = store.now_ms();
         let req = host_req(now);
 
@@ -952,7 +951,7 @@ mod tests {
         assert_eq!(node.body["inbox_kind"], "decision_request");
         assert_eq!(node.body["decision_kind"], "choice");
         assert_eq!(node.body["options"], json!(["approve", "deny"]));
-        assert_eq!(node.body["handles"], json!(["role:human", "agent:worker-1"]));
+        assert_eq!(node.body["handles"], json!(["role:owner", "agent:worker-1"]));
         assert_eq!(node.body["requested_by"], "human:alice");
         assert_eq!(node.body["title"], canon.title);
         assert_eq!(node.body["prompt"], canon.prompt);
@@ -978,7 +977,7 @@ mod tests {
             create_computer_approval_inbox_node(&store, "worker-1", &safety_req(now)).unwrap();
         let anode = store.node_get(&aid).unwrap().unwrap();
         assert_eq!(anode.owner, "agent:worker-1");
-        assert_eq!(anode.body["handles"], json!(["role:human", "agent:worker-1"]));
+        assert_eq!(anode.body["handles"], json!(["role:owner", "agent:worker-1"]));
     }
 
     #[test]
@@ -1154,7 +1153,7 @@ mod tests {
     #[test]
     fn create_inbox_node_scopes_multi_user_to_owner_and_rejects_untrusted_agents() {
         use crate::rbac::{
-            upsert_store_member, StoreMember, StoreMemberRole, StoreMemberStatus, TenancyMode,
+            upsert_store_member, StoreMember, StoreMemberRole, StoreMemberStatus, StoreRoster,
             TrustedContext,
         };
         use impromptu_core::state::CommitOp;
@@ -1162,6 +1161,7 @@ mod tests {
 
         // 1. Populated store_members WITHOUT store:meta (and no role:owner node for human:alice).
         let store = in_memory_store();
+        store.seed_owner("human:alice").unwrap();
         let now = store.now_ms();
         let alice = Caller::human("alice").unwrap();
         store
@@ -1219,7 +1219,7 @@ mod tests {
             "human:alice",
             None,
             false,
-            TenancyMode::multi_user(["human:alice"], BTreeMap::new()),
+            StoreRoster::new(["human:alice"], BTreeMap::new()),
         );
         for (p, role, status) in [
             ("human:alice", StoreMemberRole::Owner, StoreMemberStatus::Active),
@@ -1249,7 +1249,7 @@ mod tests {
 
         // Default human:owner cannot be the challenge principal on MultiUser.
         let mut owner_target = host_req(now);
-        owner_target.principal = "human:owner".into();
+        owner_target.principal = "human:OWNER".into();
         let err = create_computer_approval_inbox_node(&store, "human:alice", &owner_target)
             .unwrap_err();
         assert!(err.contains(PERMISSION_DENIED_PREFIX), "{err}");
@@ -1306,7 +1306,7 @@ mod tests {
         let mnow = meta_store.now_ms();
         meta_store
             .commit_as(
-                &alice,
+                &Caller::store(),
                 &[],
                 &[
                     CommitOp::PutNode {
@@ -1635,6 +1635,7 @@ mod tests {
 
         // Live Store materialization with 256-B principal and 16,384-B single-URL args succeeds.
         let store = in_memory_store();
+        store.seed_owner("human:alice").unwrap();
         let mut live = mk_url_req(MAX_SAFETY_APPROVAL_ARGS_BYTES);
         live.principal = format!("agent:{}", "p".repeat(250));
         live.session_id = Some("s".repeat(MAX_SESSION_ID_BYTES));

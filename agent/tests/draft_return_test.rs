@@ -168,7 +168,6 @@ fn install_multi_user_policy(store: &Store) {
                 }
             },
             "reject_untrusted_writes": false,
-            "enforce_owner_only_in_multi_user": true
         }),
     );
     // Validate compilation directly on HEAD `CompiledPolicyBundle`.
@@ -217,12 +216,11 @@ fn seed_turn_checkpoint(store: &Store, agent: &str, turn_id: &str) {
         .expect("seed turn_checkpoint");
 }
 
-fn read_policy_for(principal: &str, multi_user: bool) -> SessionReadPolicy {
+fn read_policy_for(principal: &str, _multi_user: bool) -> SessionReadPolicy {
     SessionReadPolicy::Principal {
         bound: principal.to_string(),
         is_human: principal.starts_with("human:"),
         restricted_tables: BTreeSet::new(),
-        multi_user,
         authorizer: None,
     }
 }

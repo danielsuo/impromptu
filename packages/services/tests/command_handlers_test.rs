@@ -314,6 +314,7 @@ async fn services_commands_via_real_command_executor_and_security_gates() {
     register_services_command_handlers(&mut reg, Arc::clone(&rt)).expect("register");
 
     let store = Store::from_backend(Arc::new(MemoryBackend::new()));
+    store.seed_owner("human:alice").unwrap();
     store
         .register_graph_schemas(register_agent_command_graph_schema)
         .expect("agent schemas");
@@ -769,6 +770,8 @@ impl OverlayBackend {
                     ColSpec::new("principal", ColType::Text),
                     ColSpec::new("role", ColType::Text),
                     ColSpec::new("status", ColType::Text),
+                    ColSpec::new("joined_at_ms", ColType::Int),
+                    ColSpec::new("updated_at_ms", ColType::Int),
                 ],
                 indexes: Vec::new(),
                 versioned: true,
@@ -788,6 +791,8 @@ impl OverlayBackend {
                         ("principal".into(), SqlVal::Text(principal.into())),
                         ("role".into(), SqlVal::Text(role.into())),
                         ("status".into(), SqlVal::Text(status.into())),
+                        ("joined_at_ms".into(), SqlVal::Int(1)),
+                        ("updated_at_ms".into(), SqlVal::Int(1)),
                     ]),
                     actor: STORE_PRINCIPAL.into(),
                     silent: false,
@@ -1078,7 +1083,7 @@ impl SvcHarness {
         store
             .register_graph_schemas(register_agent_command_graph_schema)
             .expect("agent schemas");
-        upsert_plugin_spec(&store, &Caller::new("human:alice"), &spec, "external")
+        upsert_plugin_spec(&store, &Caller::store(), &spec, "external")
             .expect("register plugin");
         let lease_backend = Arc::new(StoreCommandLeaseBackend::new(
             store.clone(),
@@ -1355,6 +1360,8 @@ async fn m2_2a29_ec1_multi_user_roles_revocation_and_single_user_parity() {
 
     // SingleUser parity: human:alice and human:owner succeed; revoked human and agent fail closed.
     let h_solo = SvcHarness::new();
+    h_solo.overlay.seed_member("human:alice", "owner", "active");
+    h_solo.overlay.seed_member("human:owner", "owner", "active");
     assert_all_two_way(&h_solo, "solo-alice", "human:alice", true).await;
     assert_all_two_way(&h_solo, "solo-owner", "human:owner", true).await;
     assert_all_two_way(&h_solo, "solo-agent", "agent:peer", false).await;
@@ -1394,13 +1401,11 @@ async fn m2_2a29_ec1_multi_user_roles_revocation_and_single_user_parity() {
     );
     h_solo.overlay.set_fail_store_members(None);
 
+    // store:meta is no longer probed for tenancy (ADR 0001).
     h_solo
         .overlay
         .set_node_override(STORE_META_NODE_ID, NodeOverride::Err("meta read boom".into()));
-    assert_eq!(
-        verify_handler.execute(&vctx, vparams.clone()).await.unwrap_err().code,
-        E_APPROVAL_REQUIRED
-    );
+    assert!(verify_handler.execute(&vctx, vparams.clone()).await.is_ok());
     h_solo.overlay.clear_node_override(STORE_META_NODE_ID);
 
     h_solo
@@ -1444,8 +1449,8 @@ fn simulate_executor_claim(overlay: &OverlayBackend, cmd_id: &str) {
 async fn m2_2a29_ec3_provenance_tampering_pinning_and_pagination() {
     for multi_user in [false, true] {
         let h = SvcHarness::new();
+        h.overlay.seed_member("human:alice", "owner", "active");
         if multi_user {
-            h.overlay.seed_member("human:alice", "owner", "active");
             h.overlay.seed_member("human:bob", "member", "active");
         }
         let handler = h.reg.resolve(OP_PLUGIN_RESTART).unwrap();
@@ -2498,6 +2503,7 @@ async fn m2_2a29_ec4_one_way_min_approver_role_quorum_and_direct_calls() {
 
     // SingleUser human:alice direct + executor OneWay parity with agent-owned command.
     let h_solo = SvcHarness::new();
+    h_solo.overlay.seed_member("human:alice", "owner", "active");
     let params = json!({ "plugin": "demo", "binary": "demo-cli" });
     let sha = sha256_hex_json(&params);
     commit_raw_approval(
@@ -2636,6 +2642,7 @@ description = "Registered provider key"
     register_services_command_handlers(&mut reg, Arc::clone(&rt)).expect("register");
 
     let store = Store::from_backend(Arc::new(MemoryBackend::new()));
+    store.seed_owner("human:owner").unwrap();
     store
         .register_graph_schemas(register_agent_command_graph_schema)
         .expect("agent schemas");
@@ -3161,6 +3168,7 @@ label = "Helper Token"
     register_services_command_handlers(&mut reg, Arc::clone(&rt)).expect("register");
 
     let store = Store::from_backend(Arc::new(MemoryBackend::new()));
+    store.seed_owner("human:owner").unwrap();
     store
         .register_graph_schemas(register_agent_command_graph_schema)
         .expect("agent schemas");
@@ -3672,6 +3680,7 @@ label = "{key}"{opt}
     let mut reg = DefaultCommandHandlerRegistry::new();
     register_services_command_handlers(&mut reg, Arc::clone(&rt)).expect("register");
     let store = Store::from_backend(Arc::new(MemoryBackend::new()));
+    store.seed_owner("human:owner").unwrap();
     store
         .register_graph_schemas(register_agent_command_graph_schema)
         .expect("agent schemas");

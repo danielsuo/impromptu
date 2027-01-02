@@ -10,7 +10,7 @@ use impromptu_cos::{
 };
 use impromptu_store::policy::{
     apply_bundle_overlay_strict, commit_policy_bundle_cas, parse_policy_overlay_value,
-    register_declarative_policy_pipeline, PolicyDocBundle, PolicyProvenance, PolicyTenancyMode,
+    register_declarative_policy_pipeline, PolicyDocBundle, PolicyProvenance, StoreRoster,
 };
 use impromptu_store::SqlVal::Text;
 use impromptu_store::{
@@ -327,9 +327,7 @@ fn policy_overlay_enforces_prefix_provenance_rbac_and_monotonicity_in_store() {
     bundle.graph_schema.require_non_empty_edge_kinds = true;
     bundle.rbac.enabled = true;
     bundle.rbac.members_table = Some("store_members".to_string());
-    bundle.rbac.tenancy = Some(PolicyTenancyMode::SingleUser {
-        owner: "human:carol".to_string(),
-    });
+    bundle.rbac.roster = Some(StoreRoster::solo("human:carol".to_string()));
     apply_bundle_overlay_strict(&mut bundle, COS_NAMESPACE, &parsed).unwrap();
     commit_policy_bundle_cas(&store, &Caller::new("human:carol"), &bundle, true)
         .expect("commit policy bundle");
@@ -438,7 +436,6 @@ fn policy_overlay_enforces_prefix_provenance_rbac_and_monotonicity_in_store() {
             bound: principal.to_string(),
             is_human,
             restricted_tables: Default::default(),
-            multi_user: true,
             authorizer: Some(ReadAuthorizerHandle::new(authz.clone())),
         }
         .execute_read(

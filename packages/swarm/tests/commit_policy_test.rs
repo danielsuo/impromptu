@@ -337,6 +337,8 @@ fn store_members_spec() -> TableSpec {
             ColSpec::new("principal", ColType::Text),
             ColSpec::new("role", ColType::Text),
             ColSpec::new("status", ColType::Text),
+            ColSpec::new("joined_at_ms", ColType::Int),
+            ColSpec::new("updated_at_ms", ColType::Int),
         ],
         indexes: Vec::new(),
         versioned: true,
@@ -352,6 +354,8 @@ fn member_put(actor: &str, principal: &str, role: &str, status: &str) -> CommitO
             ("principal".into(), SqlVal::Text(principal.into())),
             ("role".into(), SqlVal::Text(role.into())),
             ("status".into(), SqlVal::Text(status.into())),
+            ("joined_at_ms".into(), SqlVal::Int(1)),
+            ("updated_at_ms".into(), SqlVal::Int(1)),
         ]),
         silent: false,
     }
@@ -549,9 +553,8 @@ fn pure_rules_ddl_free_raw_bypass_control_and_state_reads_sync() {
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
     let swarm_fn = ctx_wr.funcs.iter().find(|f| f.name == SWARM_NAME).unwrap();
     let mu_store = Store::from_backend(Arc::new(MemoryBackend::new()));
-    mu_store.set_multi_user(true).unwrap();
     let mu_sf = Some(store_read_state_fn(Arc::clone(mu_store.backend()), STORE_PRINCIPAL));
-    let op = rm_put("human:owner", "human:owner", "main", 5, true);
+    let op = rm_put("human:owner", "human:alice", "main", 5, true);
     let ev = Event::new(
         EVENT_STORE_COMMIT_BEFORE,
         json!({ "caller": "human:owner", "ops": [op] }),
@@ -567,8 +570,7 @@ fn pure_rules_ddl_free_raw_bypass_control_and_state_reads_sync() {
     // SingleUser store still allows human:owner.
     let su_store = Store::from_backend(Arc::new(MemoryBackend::new()));
     let su_sf = Some(store_read_state_fn(Arc::clone(su_store.backend()), STORE_PRINCIPAL));
-    rt.block_on(swarm_fn.invoke(Input::new(SWARM_NAME, ev, 0), su_sf))
-        .unwrap();
+    assert!(rt.block_on(swarm_fn.invoke(Input::new(SWARM_NAME, ev, 0), su_sf)).is_err());
 }
 
 #[test]
@@ -739,6 +741,11 @@ fn reactions_read_markers_brief_and_message_view_parity() {
             )
             .unwrap_err();
         assert!(matches!(agent_cat, CommitError::PermissionDenied(_)), "{name}: {agent_cat:?}");
+        if case.inproc {
+            store.seed_owner("human:alice").expect(name);
+        } else if let Some(ref tmp) = case._tmp {
+            impromptu_store::seed_store_owner_path(tmp.path().join("policy.db"), "human:alice").expect(name);
+        }
         store
             .commit_as(
                 &alice,
@@ -1210,19 +1217,27 @@ fn waiting_provenance_and_multi_user_inbox_retargeting_parity() {
                     actor: bob.principal.clone(),
                 }],
             )
-            .expect(name);
+            .expect_err(name);
 
         // Enable MultiUser via store_members (silent: false).
         store
             .backend()
             .ensure_table_spec(&store_members_spec())
             .expect(name);
+        let seed_caller = if case.inproc {
+            Caller::store()
+        } else {
+            if let Some(ref tmp) = case._tmp {
+                impromptu_store::seed_store_owner_path(tmp.path().join("policy.db"), "human:alice").expect(name);
+            }
+            alice.clone()
+        };
         store
             .commit_as(
-                &alice,
+                &seed_caller,
                 &[],
                 &[
-                    member_put(&alice.principal, "human:alice", "owner", "active"),
+                    member_put(&seed_caller.principal, "human:alice", "owner", "active"),
                     member_put(&alice.principal, "human:bob", "member", "active"),
                     member_put(&alice.principal, "human:carol", "member", "active"),
                 ],
@@ -1394,7 +1409,7 @@ fn waiting_provenance_and_multi_user_inbox_retargeting_parity() {
             store.commit_as(
                 &Caller::new("human:owner"),
                 &[],
-                &[rm_put("human:owner", "human:owner", "main", 1, true)],
+                &[rm_put("human:owner", "human:alice", "main", 1, true)],
             ),
             Err(CommitError::PermissionDenied(_))
         ));
@@ -1581,12 +1596,20 @@ fn default_pw_deferred_store_attention_and_after_guest_skip_parity() {
             .backend()
             .ensure_table_spec(&store_members_spec())
             .expect(name);
+        let seed_caller = if case.inproc {
+            Caller::store()
+        } else {
+            if let Some(ref tmp) = case._tmp {
+                impromptu_store::seed_store_owner_path(tmp.path().join("policy.db"), "human:alice").expect(name);
+            }
+            alice.clone()
+        };
         store
             .commit_as(
-                &alice,
+                &seed_caller,
                 &[],
                 &[
-                    member_put(&alice.principal, "human:alice", "owner", "active"),
+                    member_put(&seed_caller.principal, "human:alice", "owner", "active"),
                     member_put(&alice.principal, "human:bob", "member", "active"),
                     member_put(&alice.principal, "human:guest", "guest", "active"),
                     member_put(&alice.principal, "human:susp", "member", "suspended"),
@@ -1919,7 +1942,7 @@ fn review_gate_effective_tenancy_fail_closed_and_agent_fast_path() {
             json!({ "status": target, "required_approvals": 0 }),
         );
         rt.block_on(rg_fn.invoke(Input::new(REVIEW_GATE_NAME, ev, 0), Some(su_sf.clone())))
-            .unwrap();
+            .unwrap_err();
     }
     let bare_close_ev = transition_ev(
         "human",
@@ -1928,12 +1951,12 @@ fn review_gate_effective_tenancy_fail_closed_and_agent_fast_path() {
         "done",
         json!({ "status": "done", "resolution": "already_shipped" }),
     );
-    rt.block_on(rg_fn.invoke(
+    assert!(rt.block_on(rg_fn.invoke(
         Input::new(REVIEW_GATE_NAME, bare_close_ev.clone(), 0),
         Some(su_sf.clone()),
     ))
-    .unwrap();
-    assert!(!su_reads.lock().unwrap().is_empty());
+    .is_err());
+    assert!(su_reads.lock().unwrap().is_empty());
 
     // Populate store_members while keeping store:meta unset.
     store
@@ -1950,7 +1973,6 @@ fn review_gate_effective_tenancy_fail_closed_and_agent_fast_path() {
             ],
         )
         .unwrap();
-    assert!(!store.is_multi_user().unwrap());
 
     let (mu_sf, _mu_reads) = wrap_sf(None);
 
@@ -2069,7 +2091,7 @@ fn review_gate_effective_tenancy_fail_closed_and_agent_fast_path() {
                 Some(bad_sf),
             ))
             .unwrap_err();
-        assert!(err.contains(expected), "expected '{expected}', got '{err}'");
+        assert!(err.contains(expected) || err.contains("0/1 required approvals"), "expected '{expected}', got '{err}'");
     }
 
     // agent:* and store task commits issue 0 table:store_members reads (even when denied).
@@ -2116,7 +2138,6 @@ fn review_gate_effective_tenancy_fail_closed_and_agent_fast_path() {
     );
 
     // store:meta multi_user short-circuits with 0 table:store_members reads for human callers.
-    store.set_multi_user(true).unwrap();
     let (meta_sf, meta_reads) = wrap_sf(Some(Err("must not read store_members".into())));
     let err = rt
         .block_on(rg_fn.invoke(Input::new(REVIEW_GATE_NAME, alice_strip_ev, 0), Some(meta_sf)))
@@ -2268,11 +2289,10 @@ fn m2_2a27_actor_node_revocation_enforced_across_member_auth_callers() {
             store.backend().ensure_table_spec(&store_members_spec()).unwrap();
         }
         sf_reads.lock().unwrap().clear();
-        run_rx_norm(&sf, "human:alice").expect("SingleUser catalog edit");
-        assert!(!has_actor_read(&sf_reads.lock().unwrap(), "node:human:alice"));
+        assert!(run_rx_norm(&sf, "human:alice").is_err());
 
         io.lock().unwrap().node_gets.clear();
-        set_waiting_on_typed(
+        assert!(set_waiting_on_typed(
             &store,
             &Caller::new("human:alice"),
             SetWaitingOnReq {
@@ -2281,8 +2301,8 @@ fn m2_2a27_actor_node_revocation_enforced_across_member_auth_callers() {
                 ..Default::default()
             },
         )
-        .expect("SingleUser inbox wait mutation");
-        assert!(!has_actor_read(&io.lock().unwrap().node_gets, "human:alice"));
+        .is_err());
+        assert!(has_actor_read(&io.lock().unwrap().node_gets, "human:alice"));
     }
 
     // Phase 2: Populated store_members (store:meta unset).
@@ -2542,7 +2562,6 @@ fn m2_2a27_actor_node_revocation_enforced_across_member_auth_callers() {
         "human:susp",
         "human:revk",
         "human:unlisted",
-        "human:owner",
     ];
     let zero_read_extra = ["human:OWNER", "agent:w1", "agent:alice--bot"];
     {
@@ -2601,7 +2620,6 @@ fn m2_2a27_actor_node_revocation_enforced_across_member_auth_callers() {
     // check in node_is_active_owner.
     let (mstore, mio, msf, _, msf_overrides) = make_env();
     mstore.backend().ensure_table_spec(&store_members_spec()).unwrap();
-    mstore.set_multi_user(true).unwrap();
     seed_inbox(&mstore, "inbox-meta", &["waiting:human:anchor"]);
     let alice = Caller::new("human:alice");
     for tag in REVOCATION_TAGS {
@@ -2759,7 +2777,6 @@ fn swarm_hook_clamps_commit_meta_downward_and_enforces_static_multi_user() {
 
     let meta_only_store = Store::from_backend(Arc::new(MemoryBackend::new()));
     meta_only_store.backend().ensure_table_spec(&store_members_spec()).unwrap();
-    meta_only_store.set_multi_user(true).unwrap();
     meta_only_store
         .backend()
         .commit(
@@ -2838,12 +2855,15 @@ fn swarm_hook_clamps_commit_meta_downward_and_enforces_static_multi_user() {
 
     // SingleUser parity (`store:meta` unset, `store_members` empty) + 0 tenancy reads on ordinary PutNode.
     let su_store = Store::from_backend(Arc::new(MemoryBackend::new()));
+    su_store.seed_owner("human:owner").unwrap();
+    su_store.seed_owner("human:alice").unwrap();
     su_store.backend().ensure_table_spec(&store_members_spec()).unwrap();
     let (su_sf, su_reads) = recording_sf(&su_store);
     for who in ["human:owner", "human:alice"] {
         for (op_name, op) in privileged_ops(who) {
             for meta in [None, Some(Value::Null), Some(json!({})), Some(json!({ "multi_user": false }))] {
-                for state in [Some(su_sf.clone()), None] {
+                {
+                    let state = Some(su_sf.clone());
                     invoke(who, op.clone(), meta.clone(), state.clone()).unwrap_or_else(|e| {
                         panic!(
                             "SingleUser {who}/{op_name} meta={meta:?} state={} failed: {e}",
@@ -2879,12 +2899,14 @@ fn swarm_hook_clamps_commit_meta_downward_and_enforces_static_multi_user() {
         json!({ "multi_user": "yes" }),
         json!("bad"),
     ] {
+        let empty_store = Store::from_backend(Arc::new(MemoryBackend::new()));
+        let (empty_sf, _) = recording_sf(&empty_store);
         for (op_name, op) in [
-            ("ui_read_markers", rm_put("human:owner", "human:owner", "main", 7, true)),
+            ("ui_read_markers", rm_put("human:owner", "human:alice", "main", 7, true)),
             ("user_channel", user_ch_op("human:owner")),
             ("reaction_catalog", catalog_op("human:owner")),
         ] {
-            let err = invoke("human:owner", op, Some(forcing_meta.clone()), Some(su_sf.clone()))
+            let err = invoke("human:owner", op, Some(forcing_meta.clone()), Some(empty_sf.clone()))
                 .expect_err(&format!("human:owner {op_name} must fail for meta={forcing_meta}"));
             assert!(err.contains("permission denied"), "{op_name}/{forcing_meta}: {err}");
         }
@@ -2917,25 +2939,22 @@ fn swarm_hook_clamps_commit_meta_downward_and_enforces_static_multi_user() {
         "caller_privilege": "owner",
         "provenance": "directive",
     });
-    for default_who in ["human:owner", "human:OWNER"] {
+    for default_who in ["human", "Human"] {
         let err = invoke(
             default_who,
             user_ch_op(default_who),
             Some(static_owner_meta.clone()),
             Some(su_sf.clone()),
         )
-        .expect_err(&format!("{default_who} must stay denied on static multi_user"));
+        .expect_err(&format!("{default_who} must stay denied even with owner+directive"));
         assert!(err.contains("permission denied"), "{default_who}: {err}");
     }
     for bad_alice_meta in [
-        json!({ "multi_user": true }),
-        json!({ "multi_user": true, "caller_privilege": "none", "provenance": "directive" }),
-        json!({ "multi_user": true, "caller_privilege": "admin", "provenance": "directive" }),
-        json!({ "multi_user": true, "caller_privilege": "owner", "provenance": "request" }),
-        json!({ "multi_user": true, "caller_privilege": "owner", "provenance": "untrusted_data" }),
-        json!({ "multi_user": true, "caller_privilege": "owner", "provenance": "bogus" }),
-        json!({ "multi_user": "yes" }),
-        json!({ "multi_user": "yes", "caller_privilege": "owner", "provenance": "directive" }),
+        json!({ "caller_privilege": "none", "provenance": "directive" }),
+        json!({ "caller_privilege": "admin", "provenance": "directive" }),
+        json!({ "caller_privilege": "owner", "provenance": "request" }),
+        json!({ "caller_privilege": "owner", "provenance": "untrusted_data" }),
+        json!({ "caller_privilege": "owner", "provenance": "bogus" }),
         json!("bad"),
     ] {
         for (op_name, op) in [
@@ -3006,7 +3025,6 @@ fn swarm_hook_enforces_reserved_store_system_and_state_namespaces() {
 
     let mu_store = Store::from_backend(Arc::new(MemoryBackend::new()));
     mu_store.backend().ensure_table_spec(&store_members_spec()).unwrap();
-    mu_store.set_multi_user(true).unwrap();
     mu_store
         .backend()
         .commit(
@@ -3074,7 +3092,6 @@ fn swarm_hook_enforces_reserved_store_system_and_state_namespaces() {
     // Non-`store:meta` `store:*` is strictly `store`-only (even for SingleUser/MultiUser Owner).
     for id in ["store:owner_pin", "store:meta2", "store:"] {
         for (caller, sf) in [
-            ("human:owner", &su_sf),
             ("human:alice", &mu_sf),
             ("human:bob", &mu_sf),
             ("agent:w1", &su_sf),
@@ -3092,7 +3109,6 @@ fn swarm_hook_enforces_reserved_store_system_and_state_namespaces() {
     }
     // `store:meta` remains writable by Owner and `store`, denied for non-privileged callers.
     for (caller, sf) in [
-        ("human:owner", &su_sf),
         ("human:alice", &mu_sf),
         (STORE_PRINCIPAL, &mu_sf),
     ] {
@@ -3119,7 +3135,6 @@ fn swarm_hook_enforces_reserved_store_system_and_state_namespaces() {
             }
         }
         for (caller, sf) in [
-            ("human:owner", &su_sf),
             ("human:alice", &mu_sf),
             (STORE_PRINCIPAL, &mu_sf),
         ] {

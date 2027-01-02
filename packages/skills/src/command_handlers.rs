@@ -8,7 +8,7 @@ use crate::store::{
 };
 use crate::watch::validate_skill_name;
 use impromptu_core::state::{
-    is_human_principal, is_multi_user_backend, redact_uri_passwords_in_text,
+    is_human_principal, redact_uri_passwords_in_text,
     resolve_command_backend, resolve_store_members_caller_auth, AgentCommandError,
     AgentCommandNode, AgentCommandResult, Caller, CommandContext, CommandHandler,
     CommandHandlerRegistry, CommitPrivilege, CommitProvenance, DefaultCommandHandlerRegistry,
@@ -149,13 +149,7 @@ fn verify_active_human_owner(
     if let Some(auth) = resolve_store_members_caller_auth(store, p)
         .map_err(|e| err_approval(format!("owner authorization failed: {e}")))?
     {
-        if p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
-            return Err(err_approval(
-                "multi-user Store forbids implicit human:owner principal",
-            ));
-        }
-        let ok = auth.multi_user
-            && auth.privilege == CommitPrivilege::Owner
+        let ok = auth.privilege == CommitPrivilege::Owner
             && auth.provenance == Some(CommitProvenance::Directive);
         if !ok {
             return Err(err_approval(format!(
@@ -164,19 +158,12 @@ fn verify_active_human_owner(
         }
         return Ok(());
     }
-    if is_multi_user_backend(store)
-        .map_err(|e| err_approval(format!("tenancy lookup failed: {e}")))?
+    if p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+        || !actor_node.is_some_and(|n| n.has_tag("role:owner"))
     {
-        if p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
-            return Err(err_approval(
-                "multi-user Store forbids implicit human:owner principal",
-            ));
-        }
-        if !actor_node.is_some_and(|n| n.has_tag("role:owner")) {
-            return Err(err_approval(format!(
-                "human principal '{p}' is not an active Store Owner"
-            )));
-        }
+        return Err(err_approval(format!(
+            "human principal '{p}' is not an active Store Owner"
+        )));
     }
     Ok(())
 }

@@ -1754,17 +1754,31 @@ fn migrate_cli_enforces_store_members_only_multi_user_and_preserves_single_user(
             assert!(store.node_get(STORE_META_NODE_ID).unwrap().is_none());
         }
         let db_arg = db_path.to_string_lossy().into_owned();
-        let out = run_migrate_cli_with_host(
+        let err = run_migrate_cli_with_host(
             &[
                 "--store".into(),
-                db_arg,
+                db_arg.clone(),
                 "--config".into(),
                 cfg_arg.clone(),
                 "--apply".into(),
             ],
             &DefaultPluginStoreHost,
         )
-        .unwrap_or_else(|e| panic!("{name}: expected SingleUser default to succeed, got {e}"));
+        .expect_err("S = 0 store must require explicit --principal");
+        assert!(err.contains("permission denied") && err.contains("--principal"), "{name}: {err}");
+        let out = run_migrate_cli_with_host(
+            &[
+                "--store".into(),
+                db_arg,
+                "--config".into(),
+                cfg_arg.clone(),
+                "--principal".into(),
+                DEFAULT_HUMAN_PRINCIPAL.into(),
+                "--apply".into(),
+            ],
+            &DefaultPluginStoreHost,
+        )
+        .unwrap_or_else(|e| panic!("{name}: explicit --principal must succeed, got {e}"));
         assert!(out.contains("\"dry_run\": false"), "{name}: {out}");
         let reopened = open_store_path(&db_path).expect("reopen sqlite store");
         let marker = reopened
@@ -1778,6 +1792,7 @@ fn migrate_cli_enforces_store_members_only_multi_user_and_preserves_single_user(
     //    [plugins.rbac.tenancy] in config.toml enforces MultiUser principal validation.
     let mu_db = dir.path().join("members_only.db");
     {
+        impromptu_store::seed_store_owner_path(&mu_db, "human:alice").unwrap();
         let store = open_store_path(&mu_db).expect("open sqlite store");
         store
             .ensure_table_spec(&members_spec)
@@ -1794,12 +1809,15 @@ fn migrate_cli_enforces_store_members_only_multi_user_and_preserves_single_user(
                         ("principal".into(), SqlVal::Text("human:alice".into())),
                         ("role".into(), SqlVal::Text("owner".into())),
                         ("status".into(), SqlVal::Text("active".into())),
+                        ("joined_at_ms".into(), SqlVal::Int(1)),
+                        ("updated_at_ms".into(), SqlVal::Int(1)),
                     ]),
                     actor: "human:alice".into(),
                     silent: false,
                 }],
             )
             .expect("seed store_members row");
+        impromptu_store::seed_store_owner_path(&mu_db, "human:bob").expect("seed second owner for S=2");
         assert!(store.node_get(STORE_META_NODE_ID).unwrap().is_none());
     }
     let mu_arg = mu_db.to_string_lossy().into_owned();
@@ -1819,7 +1837,7 @@ fn migrate_cli_enforces_store_members_only_multi_user_and_preserves_single_user(
         "{err_missing}"
     );
 
-    for bad in ["human", "Human", DEFAULT_HUMAN_PRINCIPAL, "HUMAN:OWNER"] {
+    for bad in ["human", "Human", "HUMAN:OWNER"] {
         let err = run_migrate_cli_with_host(
             &[
                 "--store".into(),
@@ -1833,8 +1851,8 @@ fn migrate_cli_enforces_store_members_only_multi_user_and_preserves_single_user(
         )
         .unwrap_err();
         assert!(
-            err.contains("permission denied"),
-            "{bad}: expected permission denied, got {err}"
+            err.contains("permission denied") || err.contains("invalid principal"),
+            "{bad}: expected permission denied or invalid principal, got {err}"
         );
     }
 

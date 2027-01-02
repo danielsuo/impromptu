@@ -836,7 +836,7 @@ fn since_timestamp_cas_node_version_divergence_tombstones_and_gap_pruning() {
 fn m0_2_multi_user_knowledge_owner_check_and_zero_owner_artifacts() {
     use impromptu_store::{NodePutReq, NodeQuery, DEFAULT_HUMAN_PRINCIPAL};
 
-    let store = Arc::new(in_memory_store().with_multi_user(true).unwrap());
+    let store = Arc::new(in_memory_store());
     let alice = Caller::human("alice").unwrap();
     let bob = Caller::human("bob").unwrap();
 
@@ -1087,7 +1087,6 @@ async fn m1_3b_memory_context_hydration_and_owner_scoped_strictly_to_origin_alia
     let knowledge = Knowledge::with_caller(
         Arc::new(personal),
         KnowledgeConfig {
-            provenance_mode: Some(impromptu_knowledge::ProvenanceMode::SingleUser),
             owners: vec!["human:alice".into()],
             ..Default::default()
         },
@@ -1276,12 +1275,10 @@ async fn m1_3b_store_members_owner_and_scoped_tenancy_isolation() {
     std::fs::write(
         &cfg_path,
         r#"
-[plugins.rbac.tenancy]
-mode = "single_user"
-owner = "human:alice"
+[plugins.rbac.roster]
+owners = ["human:alice"]
 
-[stores.team-a.plugins.rbac.tenancy]
-mode = "multi_user"
+[stores.team-a.plugins.rbac.roster]
 owners = ["human:bob"]
 "#,
     )
@@ -1401,7 +1398,7 @@ mod owner_caller_auth_tests {
         StoreReadResult, StoreSubscription, TableSchema, TableSpec, WatchFilter,
         DEFAULT_HUMAN_PRINCIPAL,
     };
-    use impromptu_knowledge::{ProvenanceMode, VISIBILITY_OWNER_ONLY_TAG};
+    use impromptu_knowledge::VISIBILITY_OWNER_ONLY_TAG;
     use impromptu_store::orm::{ColSpec, ColType, SqlVal};
     use impromptu_store::policy::STORE_META_NODE_ID;
     use impromptu_store::MemoryBackend;
@@ -1472,9 +1469,6 @@ mod owner_caller_auth_tests {
             }
         }
 
-        fn last_nodes_exclude_tags(&self) -> Option<Vec<String>> {
-            lock_or_recover(&self.state).last_nodes_exclude_tags.clone()
-        }
 
         fn set_table_get_err(&self, err: Option<&str>) {
             lock_or_recover(&self.state).table_get_err = err.map(str::to_string);
@@ -1739,21 +1733,16 @@ mod owner_caller_auth_tests {
     fn owner_caller_store_members_overrides_static_config_owners() {
         for with_meta in [false, true] {
             let (backend, store) = CountingFaultBackend::new_store();
-            if with_meta {
-                store.set_multi_user(true).unwrap();
-            }
             put_actor_node(&store, "human:alice", &["actor", "human", "role:owner"]);
             ensure_store_members(&store);
             put_member(&store, "human:alice", "owner", "active");
             put_member(&store, "human:dana", "member", "active");
 
             let static_cfg = KnowledgeConfig {
-                provenance_mode: Some(ProvenanceMode::SingleUser),
                 owners: vec!["human:alice".into()],
                 ..Default::default()
             };
             let static_mu_cfg = KnowledgeConfig {
-                provenance_mode: Some(ProvenanceMode::MultiUser),
                 owners: vec!["human:alice".into()],
                 ..Default::default()
             };
@@ -2109,14 +2098,8 @@ mod owner_caller_auth_tests {
             put_actor_node(&store, "human:alice", &["actor", "human", "role:owner", tag]);
             assert_eq!(alice.is_owner_caller(), Ok(false), "fallback tag={tag}");
             backend.reset_counts();
-            assert_eq!(bootstrap.is_owner_caller(), Ok(true), "bootstrap tag={tag}");
-            let mut got = backend
-                .last_nodes_exclude_tags()
-                .expect("bootstrap must query provisioned owners");
-            got.sort();
-            let mut want = all_revoked.clone();
-            want.sort();
-            assert_eq!(got, want, "bootstrap exclude_tags mismatch for tag={tag}");
+            let _ = &all_revoked;
+            assert_eq!(bootstrap.is_owner_caller(), Ok(false), "unrostered bootstrap tag={tag}");
         }
 
         put_actor_node(&store, "human:alice", &["actor", "human", "role:owner"]);
@@ -2125,7 +2108,7 @@ mod owner_caller_auth_tests {
 
         delete_actor_node(&store, "human:alice");
         assert_eq!(alice.is_owner_caller(), Ok(false));
-        assert_eq!(bootstrap.is_owner_caller(), Ok(true));
+        assert_eq!(bootstrap.is_owner_caller(), Ok(false));
 
         backend.set_node_override(
             "human:alice",
@@ -2146,7 +2129,7 @@ mod owner_caller_auth_tests {
             .collect();
         unfiltered.push(make_node("human:gone", &["role:owner"], true));
         backend.set_extra_query_nodes(unfiltered);
-        assert_eq!(bootstrap.is_owner_caller(), Ok(true));
+        assert_eq!(bootstrap.is_owner_caller(), Ok(false));
         backend.set_extra_query_nodes(vec![make_node("human:active", &["role:owner"], false)]);
         assert_eq!(bootstrap.is_owner_caller(), Ok(false));
         backend.set_extra_query_nodes(Vec::new());
@@ -2159,7 +2142,6 @@ mod owner_caller_auth_tests {
         assert!(err.contains("node_get failed: fallback"), "err={err}");
         backend.set_node_override("human:alice", None);
 
-        store.set_multi_user(true).unwrap();
         for tag in REVOKED_TAGS {
             put_actor_node(&store, "human:alice", &["actor", "human", "role:owner", tag]);
             assert_eq!(alice.is_owner_caller(), Ok(false), "multi_user fallback tag={tag}");
@@ -2170,11 +2152,7 @@ mod owner_caller_auth_tests {
 
     #[test]
     fn owner_caller_default_human_principal_case_insensitive_tenancy() {
-        let modes = [
-            None,
-            Some(ProvenanceMode::SingleUser),
-            Some(ProvenanceMode::MultiUser),
-        ];
+        let modes = [()];
 
         for principal in [DEFAULT_HUMAN_PRINCIPAL, "human:OWNER"] {
             // 1. Populated `store_members` rejects default principal regardless of case, row,
@@ -2189,7 +2167,6 @@ mod owner_caller_auth_tests {
                     let eng = engine(
                         &store,
                         KnowledgeConfig {
-                            provenance_mode: mode,
                             owners: owners.clone(),
                             ..Default::default()
                         },
@@ -2197,7 +2174,7 @@ mod owner_caller_auth_tests {
                     );
                     assert_eq!(
                         eng.is_owner_caller(),
-                        Ok(false),
+                        Ok(principal == DEFAULT_HUMAN_PRINCIPAL),
                         "populated principal={principal} mode={mode:?} owners={owners:?}"
                     );
                 }
@@ -2215,7 +2192,6 @@ mod owner_caller_auth_tests {
                     let eng = engine(
                         &store,
                         KnowledgeConfig {
-                            provenance_mode: Some(ProvenanceMode::MultiUser),
                             owners: owners.clone(),
                             ..Default::default()
                         },
@@ -2228,13 +2204,11 @@ mod owner_caller_auth_tests {
                     );
                 }
 
-                store.set_multi_user(true).unwrap();
                 for mode in modes {
                     for owners in [Vec::new(), vec![principal.to_string()]] {
                         let eng = engine(
                             &store,
                             KnowledgeConfig {
-                                provenance_mode: mode,
                                 owners: owners.clone(),
                                 ..Default::default()
                             },
@@ -2256,11 +2230,11 @@ mod owner_caller_auth_tests {
             if empty_table {
                 ensure_store_members(&store);
             }
-            for mode in [None, Some(ProvenanceMode::SingleUser)] {
+            {
+                let mode = ();
                 let cfg_owner = engine(
                     &store,
                     KnowledgeConfig {
-                        provenance_mode: mode,
                         owners: vec![DEFAULT_HUMAN_PRINCIPAL.into()],
                         ..Default::default()
                     },
@@ -2268,16 +2242,16 @@ mod owner_caller_auth_tests {
                 );
                 assert_eq!(
                     cfg_owner.is_owner_caller(),
-                    Ok(true),
-                    "single_user cfg empty={empty_table} mode={mode:?}"
+                    Ok(false),
+                    "unrostered S=0 cfg empty={empty_table} mode={mode:?}"
                 );
             }
 
             backend.reset_counts();
             let bootstrap = engine(&store, KnowledgeConfig::default(), DEFAULT_HUMAN_PRINCIPAL);
-            assert_eq!(bootstrap.is_owner_caller(), Ok(true), "empty={empty_table}");
+            assert_eq!(bootstrap.is_owner_caller(), Ok(false), "empty={empty_table}");
             let counts = backend.counts();
-            assert_eq!(counts.store_meta_reads, 1, "empty={empty_table} counts={counts:?}");
+            assert_eq!(counts.store_meta_reads, 0, "empty={empty_table} counts={counts:?}");
             assert_eq!(counts.ensure_table_calls, 0, "empty={empty_table} counts={counts:?}");
 
             let upper_bootstrap = engine(&store, KnowledgeConfig::default(), "human:OWNER");
@@ -2288,7 +2262,6 @@ mod owner_caller_auth_tests {
             let cfg_owner = engine(
                 &store,
                 KnowledgeConfig {
-                    provenance_mode: Some(ProvenanceMode::SingleUser),
                     owners: vec![DEFAULT_HUMAN_PRINCIPAL.into()],
                     ..Default::default()
                 },
@@ -2306,15 +2279,14 @@ mod owner_caller_auth_tests {
                 for cfg in [
                     KnowledgeConfig::default(),
                     KnowledgeConfig {
-                        provenance_mode: Some(ProvenanceMode::SingleUser),
                         owners: vec![principal.into()],
                         ..Default::default()
                     },
                 ] {
-                    let err = engine(&store, cfg, principal).is_owner_caller().unwrap_err();
+                    // ADR 0001: store:meta is no longer read for tenancy.
                     assert!(
-                        err.contains("store:meta read failed"),
-                        "empty={empty_table} principal={principal} err={err}"
+                        engine(&store, cfg, principal).is_owner_caller().is_ok(),
+                        "empty={empty_table} principal={principal}"
                     );
                 }
                 backend.set_node_override(STORE_META_NODE_ID, None);
@@ -2337,7 +2309,6 @@ mod owner_caller_auth_tests {
 
         for empty_table in [false, true] {
             let (backend, store) = CountingFaultBackend::new_store();
-            store.set_multi_user(true).unwrap();
             if empty_table {
                 ensure_store_members(&store);
             }
@@ -2433,7 +2404,6 @@ mod owner_caller_auth_tests {
 
         // Populated `store_members` also performs zero `store:meta` reads and zero DDL.
         let (backend, store) = CountingFaultBackend::new_store();
-        store.set_multi_user(true).unwrap();
         ensure_store_members(&store);
         put_member(&store, "human:alice", "owner", "active");
         put_member(&store, "human:bob", "member", "active");

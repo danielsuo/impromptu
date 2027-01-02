@@ -142,7 +142,32 @@ impl Fixture {
         let now_ref = Arc::clone(&now);
         let clock: ClockFn = Arc::new(move || now_ref.load(Ordering::SeqCst));
         let backend = Arc::new(MemoryBackend::new().with_clock(Arc::clone(&clock)));
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:alice").unwrap();
         let store = Store::from_backend(backend);
+        store.seed_owner("human:alice").expect("seed alice");
+        store.seed_owner("human:bob").expect("seed bob");
+        store
+            .commit_as(
+                &Caller::store(),
+                &[],
+                &[CommitOp::TablePut {
+                    table: "store_members".into(),
+                    pk: SqlVal::Text("human:carol".into()),
+                    values: BTreeMap::from([
+                        ("principal".into(), SqlVal::Text("human:carol".into())),
+                        ("external_iss".into(), SqlVal::Null),
+                        ("external_sub".into(), SqlVal::Null),
+                        ("role".into(), SqlVal::Text("member".into())),
+                        ("status".into(), SqlVal::Text("active".into())),
+                        ("invited_by".into(), SqlVal::Text("store".into())),
+                        ("joined_at_ms".into(), SqlVal::Int(BASE_NOW_MS)),
+                        ("updated_at_ms".into(), SqlVal::Int(BASE_NOW_MS)),
+                    ]),
+                    actor: "store".into(),
+                    silent: false,
+                }],
+            )
+            .expect("seed carol");
         let store_uid = store.sync_meta().expect("sync_meta").store_uid;
         let mut builder = StoreHttpServer::from_store(store.clone())
             .auth_backend(make_auth(Some(Arc::clone(&clock))))
@@ -1337,6 +1362,7 @@ async fn sse_filters_out_of_scope_and_tears_down_instantly_on_epoch_bump() {
 #[tokio::test]
 async fn sse_tears_down_instantly_on_token_expiry() {
     let backend = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:alice").unwrap();
     let server = StoreHttpServer::builder(backend)
         .auth_backend(make_auth(None))
         .server_auth(StoreServerAuth::with_secret(SECRET_A, None))
@@ -2247,10 +2273,13 @@ async fn scope_bound_attenuate_blocks_cross_actor_and_foreign_child_scopes() {
     let now_ref = Arc::clone(&now);
     let clock: ClockFn = Arc::new(move || now_ref.load(Ordering::SeqCst));
     let backend = Arc::new(MemoryBackend::new().with_clock(Arc::clone(&clock)));
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:alice").unwrap();
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:bob").unwrap();
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:carol").unwrap();
     let store = Store::from_backend(backend);
     let store_uid = store.sync_meta().expect("sync_meta").store_uid;
     let server = StoreHttpServer::from_store(store.clone())
-        .server_auth(StoreServerAuth::default().with_multi_user(true))
+        .server_auth(StoreServerAuth::default())
         .auth_backend(make_auth(Some(Arc::clone(&clock))))
         .auth_clock(clock)
         .scope_token_secret(SECRET_A)
@@ -2834,10 +2863,13 @@ async fn start_multi_user_fixture(
     let now_ref = Arc::clone(&now);
     let clock: ClockFn = Arc::new(move || now_ref.load(Ordering::SeqCst));
     let backend = Arc::new(MemoryBackend::new().with_clock(Arc::clone(&clock)));
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:alice").unwrap();
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:bob").unwrap();
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:carol").unwrap();
     let store = Store::from_backend(backend);
     let store_uid = store.sync_meta().expect("sync_meta").store_uid;
     let server = StoreHttpServer::from_store(store.clone())
-        .server_auth(StoreServerAuth::default().with_multi_user(true))
+        .server_auth(StoreServerAuth::default())
         .read_authorizer(authorizer)
         .auth_backend(make_auth(Some(Arc::clone(&clock))))
         .auth_clock(clock)
@@ -4110,8 +4142,8 @@ async fn scoped_http_blocks_global_control_plane_and_atomic_store_members_ensure
 
     for mode in ["hooked", "unhooked", "remote_rpc"] {
         let (fx, backing, spy) = start_control_plane_http_fixture(mode).await;
-        fx.create_scope(ALICE_TOKEN, "proj-a").await;
-        fx.create_scope(ALICE_TOKEN, "default").await;
+        backing.create_scope(&Caller::store(), "proj-a", "human:alice").expect("create proj-a");
+        backing.create_scope(&Caller::store(), "default", "human:alice").expect("create default");
 
         let mut tokens = Vec::new();
         for scope in ["proj-a", "default"] {
@@ -4180,6 +4212,7 @@ async fn scoped_http_blocks_global_control_plane_and_atomic_store_members_ensure
         let mut expected_403: Option<Value> = None;
         for phase in ["absent", "present"] {
             if phase == "present" {
+                backing.seed_owner("human:alice").unwrap();
                 let r = fx
                     .commit_bearer(
                         LEAD_TOKEN,

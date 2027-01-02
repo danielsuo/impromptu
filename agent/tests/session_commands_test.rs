@@ -562,6 +562,7 @@ async fn session_full_lifecycle_and_one_way_approval_pinning() {
     );
 
     // 9. session.stop with valid human approval pinning BOTH op and params_sha256 succeeds!
+    store.seed_owner(ALICE).unwrap();
     let stop_params = json!({ "session_id": active_sid, "reason": "done" });
     store
         .backend()
@@ -755,6 +756,7 @@ async fn session_commands_enforce_mcp_mount_approval_caller_auth_and_prevalidati
     );
 
     // 2. Approved OneWay session.start with Stdio mcp_mounts + op & params_sha256 pinning succeeds.
+    store.seed_owner(ALICE).unwrap();
     store
         .backend()
         .commit_with_meta(

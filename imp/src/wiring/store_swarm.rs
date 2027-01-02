@@ -987,27 +987,23 @@ pub(crate) fn build_control_authorizer(
         if actor == impromptu_store::STORE_PRINCIPAL {
             return true;
         }
-        let tenancy = control_rbac
+        if actor.is_empty() || actor.eq_ignore_ascii_case("human") {
+            return false;
+        }
+        let roster = control_rbac
             .config
-            .tenancy
+            .roster
             .clone()
-            .unwrap_or_else(|| impromptu_services::TenancyMode::single_user("human:owner"));
-        let owner = match &tenancy {
-            impromptu_services::TenancyMode::SingleUser { owner } => owner.clone(),
-            impromptu_services::TenancyMode::MultiUser { owners, .. } => {
-                owners.iter().next().cloned().unwrap_or_else(|| "human:owner".into())
-            }
-        };
-        let acting = if actor.is_empty() || actor.eq_ignore_ascii_case("human") {
-            owner.clone()
-        } else if actor.starts_with("human:") || actor.starts_with("agent:") {
+            .unwrap_or_else(|| impromptu_services::StoreRoster::solo("human:owner"));
+        let owner = roster.owners.iter().next().cloned().unwrap_or_else(|| "human:owner".into());
+        let acting = if actor.starts_with("human:") || actor.starts_with("agent:") {
             actor.to_string()
         } else {
             format!("agent:{actor}")
         };
         let initiating = if acting.starts_with("human:") { acting.clone() } else { owner };
         let tctx =
-            impromptu_services::TrustedContext::for_turn(acting, initiating, None, false, tenancy);
+            impromptu_services::TrustedContext::for_turn(acting, initiating, None, false, roster);
         impromptu_services::ScopedStoreGuard::new(&auth_st)
             .check(&tctx, &impromptu_services::StoreOperation::ManageAgents, auth_st.now_ms())
             .map(|d| d.is_allowed())

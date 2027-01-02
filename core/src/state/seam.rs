@@ -15,7 +15,7 @@ use super::orm::{
 };
 use super::wire::{
     is_human_principal, opt_trimmed, Caller, CommitCallerAuth, CommitError, CommitMeta, CommitOp,
-    CommitPrivilege, CommitProvenance, CommitResult, Handle, Node, Precondition, StoreEvent,
+    CommitPrivilege, CommitProvenance, CommitResult, Handle, Precondition, StoreEvent,
     StoreRead, StoreReadResult, StoreSubscription, DEFAULT_HUMAN_PRINCIPAL,
 };
 use crate::rpc::{RpcError, RpcErrorCode};
@@ -55,10 +55,10 @@ pub const STORE_BACKEND_ENV_TARGET: &str = "IMP_STORE_TARGET";
 /// Reserved delimiter separating `<owner>` from `<name>` on user-owned agent principals.
 pub const OWNER_HANDLE_DELIM: &str = "--";
 
-/// Store metadata node declaring `profile = "shared" | "personal"` (or `tenancy = "multi_user"`).
+/// Store metadata graph node (legacy tenancy keys are stripped on boot migration; ADR 0001 §4.1).
 pub const STORE_META_NODE_ID: &str = "store:meta";
 
-/// Canonical multi-user membership table name.
+/// Canonical membership table name.
 pub const STORE_MEMBERS_TABLE: &str = "store_members";
 
 /// `store_meta` key recording completion of the one-shot ADR 0001 Phase 1 tenancy migration.
@@ -66,6 +66,13 @@ pub const TENANCY_MIGRATION_VERSION_KEY: &str = "tenancy_migration_version";
 
 /// Current `store_meta['tenancy_migration_version']` marker value.
 pub const TENANCY_MIGRATION_VERSION_V1: &str = "1";
+
+/// `store_meta` key recording completion of the one-shot ADR 0001 §5.4 store-wide
+/// `state:human:owner:*` key migration (and post-1a `store:meta`/`policy:rbac` strip).
+pub const STORE_WIDE_STATE_MIGRATION_VERSION_KEY: &str = "store_wide_state_migration_version";
+
+/// Current `store_meta['store_wide_state_migration_version']` marker value.
+pub const STORE_WIDE_STATE_MIGRATION_VERSION_V1: &str = "1";
 
 /// Legacy `store:meta` tag marking a shared / multi-user Store (stripped by tenancy migration).
 pub const LEGACY_MULTI_USER_META_TAG: &str = "mode:multi-user";
@@ -1265,12 +1272,8 @@ pub struct CommitValidateContext {
 ///
 /// Implementations must be idempotent: for human callers without pre-resolved
 /// [`CommitCallerAuth`], `ProtectedWrites` validates strictly first with
-/// `(multi_user = true, privilege = None)` and retries once with the resolved
-/// `(multi_user, privilege)` on [`CommitError::PermissionDenied`]. For
-/// non-human callers without pre-resolved [`CommitCallerAuth`],
-/// `ctx.auth.multi_user` defaults to `false` (avoiding a `store:meta` read on
-/// ordinary commits), so validators that depend on tenancy should inspect
-/// `store:meta` via `state` when `!ctx.auth.multi_user`.
+/// `privilege = None` and retries once with the resolved `privilege` on
+/// [`CommitError::PermissionDenied`].
 pub trait CommitValidator: Send + Sync + 'static {
     /// Stable, non-empty identifier used to reject duplicate registrations.
     fn name(&self) -> &str;
@@ -1308,10 +1311,10 @@ pub fn owned_agent_namespace_owner(principal: &str) -> Option<String> {
         .then(|| format!("human:{}", owner.to_ascii_lowercase()))
 }
 
-/// Returns `true` when `body` (`store:meta`) marks a Store as shared / `MultiUser`
-/// under any of the four legacy JSON body encodings (trimmed, ASCII case-insensitive).
-// Phase 1b deletion (retain only inside one-shot migration once callers are removed).
-pub fn is_multi_user_meta_body(body: &Value) -> bool {
+/// Migration-only check returning `true` when a live `store:meta` node's `body`
+/// or `tags` carries any of the five legacy shared tenancy encodings (four body
+/// fields or the `mode:multi-user` tag, trimmed and ASCII case-insensitive).
+pub fn has_legacy_shared_store_meta(body: &Value, tags: &[String]) -> bool {
     let eq_ci = |v: Option<&Value>, want: &str| {
         v.and_then(Value::as_str).is_some_and(|s| s.trim().eq_ignore_ascii_case(want))
     };
@@ -1319,19 +1322,7 @@ pub fn is_multi_user_meta_body(body: &Value) -> bool {
         || eq_ci(body.get("tenancy"), "multi_user")
         || eq_ci(body.pointer("/tenancy/mode"), "multi_user")
         || body.get("multi_user").and_then(Value::as_bool) == Some(true)
-}
-
-/// Returns `true` when `tags` carries the legacy `mode:multi-user` tag
-/// (trimmed, ASCII case-insensitive).
-pub fn has_legacy_multi_user_meta_tag(tags: &[String]) -> bool {
-    tags.iter().any(|t| t.trim().eq_ignore_ascii_case(LEGACY_MULTI_USER_META_TAG))
-}
-
-/// Returns `true` when a live `store:meta` [`Node`] carries any of the five legacy
-/// shared / `MultiUser` encodings (four body fields or the `mode:multi-user` tag).
-pub fn is_multi_user_meta_node(node: &Node) -> bool {
-    !node.deleted
-        && (is_multi_user_meta_body(&node.body) || has_legacy_multi_user_meta_tag(&node.tags))
+        || tags.iter().any(|t| t.trim().eq_ignore_ascii_case(LEGACY_MULTI_USER_META_TAG))
 }
 
 /// Strips all legacy tenancy body keys (`profile`, `tenancy`, `multi_user`) and the
@@ -1351,16 +1342,212 @@ pub fn strip_legacy_store_meta_tenancy(body: &mut Value, tags: &mut Vec<String>)
     changed || tags.len() != before
 }
 
-/// `O(1)` lookup checking whether `backend` declares a live shared / `MultiUser` `store:meta`
-/// node, propagating read/decode errors as [`CommitError::Backend`] so callers fail closed.
-// Phase 1b deletion.
-pub fn is_multi_user_backend(backend: &dyn StoreBackend) -> Result<bool, CommitError> {
-    match backend.read(StoreRead::Node { id: STORE_META_NODE_ID.to_string() }) {
-        Ok(StoreReadResult::Node(n)) => Ok(n.is_some_and(|n| is_multi_user_meta_node(&n))),
-        Ok(other) => Err(CommitError::Backend(format!(
-            "unexpected {STORE_META_NODE_ID} read result: {other:?}"
-        ))),
-        Err(e) => Err(CommitError::Backend(e)),
+/// Merge strategy for a legacy store-wide `state:human:owner:*` node (ADR 0001 §5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyStateKeyMerge {
+    /// Fail-safe OR on `paused`: if either node is paused, the result stays paused.
+    PauseOr,
+    /// Fail-safe union of `stopped` map entries and `deleted_legacy` role set.
+    PoolStoppedUnion,
+    /// Non-empty target wins if strictly newer `updated_at`; else copy legacy.
+    NewerNonEmpty,
+}
+
+/// One of the six legacy store-wide operational keys migrated by ADR 0001 §5.4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LegacyStoreWideStateKey {
+    pub legacy_id: &'static str,
+    pub target_id: &'static str,
+    pub target_tag: &'static str,
+    pub merge: LegacyStateKeyMerge,
+}
+
+/// Canonical table of the six store-wide `state:human:owner:*` keys (ADR 0001 §5.4).
+pub const LEGACY_STORE_WIDE_STATE_KEYS: [LegacyStoreWideStateKey; 6] = [
+    LegacyStoreWideStateKey {
+        legacy_id: "state:human:owner:swarm.task_dispatch.pause",
+        target_id: "policy:swarm.task_dispatch.pause",
+        target_tag: "kind:policy",
+        merge: LegacyStateKeyMerge::PauseOr,
+    },
+    LegacyStoreWideStateKey {
+        legacy_id: "state:human:owner:swarm.pool.stopped",
+        target_id: "policy:swarm.pool.stopped",
+        target_tag: "kind:policy",
+        merge: LegacyStateKeyMerge::PoolStoppedUnion,
+    },
+    LegacyStoreWideStateKey {
+        legacy_id: "state:human:owner:swarm.task_dispatch.state",
+        target_id: "state:store:swarm.task_dispatch.state",
+        target_tag: "state",
+        merge: LegacyStateKeyMerge::NewerNonEmpty,
+    },
+    LegacyStoreWideStateKey {
+        legacy_id: "state:human:owner:flywheel.merge_train.state",
+        target_id: "state:store:flywheel.merge_train.state",
+        target_tag: "state",
+        merge: LegacyStateKeyMerge::NewerNonEmpty,
+    },
+    LegacyStoreWideStateKey {
+        legacy_id: "state:human:owner:flywheel.promote_train.state",
+        target_id: "state:store:flywheel.promote_train.state",
+        target_tag: "state",
+        merge: LegacyStateKeyMerge::NewerNonEmpty,
+    },
+    LegacyStoreWideStateKey {
+        legacy_id: "state:human:owner:flywheel.ui_lane.state",
+        target_id: "state:store:flywheel.ui_lane.state",
+        target_tag: "state",
+        merge: LegacyStateKeyMerge::NewerNonEmpty,
+    },
+];
+
+/// Returns `true` for the exact store-wide operational `state:store:*` node IDs
+/// migrated from `state:human:owner:*` (ADR 0001 §5.4) that a verified,
+/// unscoped active Store Owner may mutate directly over RPC without claiming
+/// the reserved `store` principal. All other `state:store:*` keys remain
+/// strictly `store`-only.
+pub fn is_owner_writable_store_state_id(id: &str) -> bool {
+    let clean = id.trim();
+    clean.starts_with("state:store:")
+        && LEGACY_STORE_WIDE_STATE_KEYS
+            .iter()
+            .any(|k| k.target_id == clean)
+}
+
+fn is_non_empty_json_body(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Object(m) => !m.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        _ => true,
+    }
+}
+
+/// Computes the replacement target body when migrating a live legacy store-wide
+/// node onto `target` (ADR 0001 §5.4). Returns `Ok(None)` when the existing live
+/// `target` body already wins unchanged, or `Ok(Some(body))` to insert/update it.
+pub fn merge_legacy_store_wide_state(
+    rule: LegacyStateKeyMerge,
+    legacy_body: &Value,
+    legacy_updated_at: i64,
+    target: Option<(&Value, i64)>,
+) -> Result<Option<Value>, String> {
+    let Some((target_body, target_updated_at)) = target else {
+        return Ok(Some(legacy_body.clone()));
+    };
+    match rule {
+        LegacyStateKeyMerge::PauseOr => {
+            let lp = legacy_body.get("paused").and_then(Value::as_bool) == Some(true);
+            let tp = target_body.get("paused").and_then(Value::as_bool) == Some(true);
+            match (lp, tp) {
+                (true, false) => {
+                    let mut out = legacy_body.clone();
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("paused".into(), Value::Bool(true));
+                        obj.remove("reset_circuit");
+                    }
+                    Ok(Some(out))
+                }
+                (false, true) => Ok(None),
+                (true, true) => {
+                    if target_updated_at >= legacy_updated_at {
+                        Ok(None)
+                    } else {
+                        Ok(Some(legacy_body.clone()))
+                    }
+                }
+                (false, false) => {
+                    if is_non_empty_json_body(target_body)
+                        && (target_updated_at >= legacy_updated_at
+                            || !is_non_empty_json_body(legacy_body))
+                    {
+                        Ok(None)
+                    } else {
+                        Ok(Some(legacy_body.clone()))
+                    }
+                }
+            }
+        }
+        LegacyStateKeyMerge::PoolStoppedUnion => {
+            let as_obj = |v: &Value, label: &str| -> Result<serde_json::Map<String, Value>, String> {
+                match v {
+                    Value::Null => Ok(serde_json::Map::new()),
+                    Value::Object(m) => Ok(m.clone()),
+                    _ => Err(format!("invalid {label} swarm.pool.stopped body: expected object")),
+                }
+            };
+            let l_obj = as_obj(legacy_body, "legacy")?;
+            let t_obj = as_obj(target_body, "target")?;
+            let target_newer = target_updated_at >= legacy_updated_at;
+            let mut merged = if target_newer { t_obj.clone() } else { l_obj.clone() };
+            let read_stopped =
+                |o: &serde_json::Map<String, Value>, label: &str| -> Result<serde_json::Map<String, Value>, String> {
+                    match o.get("stopped") {
+                        None | Some(Value::Null) => Ok(serde_json::Map::new()),
+                        Some(Value::Object(m)) => Ok(m.clone()),
+                        Some(_) => Err(format!("invalid {label} swarm.pool.stopped.stopped: expected object")),
+                    }
+                };
+            let mut stopped = read_stopped(&l_obj, "legacy")?;
+            for (role, t_entry) in read_stopped(&t_obj, "target")? {
+                match stopped.get(&role) {
+                    None => {
+                        stopped.insert(role, t_entry);
+                    }
+                    Some(l_entry) => {
+                        let l_ts = l_entry.get("stopped_at_ms").and_then(Value::as_i64);
+                        let t_ts = t_entry.get("stopped_at_ms").and_then(Value::as_i64);
+                        let pick_target = match (l_ts, t_ts) {
+                            (Some(a), Some(b)) if a != b => b > a,
+                            _ => target_newer,
+                        };
+                        if pick_target {
+                            stopped.insert(role, t_entry);
+                        }
+                    }
+                }
+            }
+            if !stopped.is_empty() {
+                merged.insert("stopped".into(), Value::Object(stopped));
+            }
+            let mut deleted = std::collections::BTreeSet::new();
+            for (o, label) in [(&l_obj, "legacy"), (&t_obj, "target")] {
+                match o.get("deleted_legacy") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Array(arr)) => {
+                        for item in arr {
+                            let s = item.as_str().ok_or_else(|| {
+                                format!("invalid {label} swarm.pool.stopped.deleted_legacy entry")
+                            })?;
+                            deleted.insert(s.to_string());
+                        }
+                    }
+                    Some(_) => {
+                        return Err(format!(
+                            "invalid {label} swarm.pool.stopped.deleted_legacy: expected array"
+                        ));
+                    }
+                }
+            }
+            if !deleted.is_empty() {
+                merged.insert(
+                    "deleted_legacy".into(),
+                    Value::Array(deleted.into_iter().map(Value::String).collect()),
+                );
+            }
+            let out = Value::Object(merged);
+            Ok((&out != target_body).then_some(out))
+        }
+        LegacyStateKeyMerge::NewerNonEmpty => {
+            if is_non_empty_json_body(target_body)
+                && (target_updated_at > legacy_updated_at || !is_non_empty_json_body(legacy_body))
+            {
+                Ok(None)
+            } else {
+                Ok(Some(legacy_body.clone()))
+            }
+        }
     }
 }
 
@@ -1602,7 +1789,6 @@ pub fn resolve_store_members_caller_auth(
             return Ok(None);
         };
         return Ok(Some(CommitCallerAuth {
-            multi_user: true,
             privilege,
             provenance: Some(prov),
             initiating_principal: Some(p.to_string()),
@@ -1613,44 +1799,21 @@ pub fn resolve_store_members_caller_auth(
             return Ok(None);
         };
         return Ok(Some(CommitCallerAuth {
-            multi_user: true,
             privilege: CommitPrivilege::None,
             provenance: Some(ctrl_prov.min(CommitProvenance::Request)),
             initiating_principal: Some(ctrl),
         }));
     }
     Ok(store_members_is_populated(backend)?.then_some(CommitCallerAuth {
-        multi_user: true,
         privilege: CommitPrivilege::None,
         provenance: None,
         initiating_principal: None,
     }))
 }
 
-fn store_meta_forces_shared(body: &Value) -> bool {
-    let Some(obj) = body.as_object() else {
-        return true;
-    };
-    if is_multi_user_meta_body(body) {
-        return true;
-    }
-    if obj.get("profile").is_some_and(|v| !v.is_null() && v.as_str() != Some("personal")) {
-        return true;
-    }
-    if !matches!(obj.get("multi_user"), None | Some(Value::Null | Value::Bool(false))) {
-        return true;
-    }
-    match obj.get("tenancy") {
-        None | Some(Value::Null) => false,
-        Some(Value::String(s)) => s != "single_user",
-        Some(Value::Object(m)) => m.get("mode").and_then(Value::as_str) != Some("single_user"),
-        Some(_) => true,
-    }
-}
-
 /// Resolves the effective [`StoreProfile`] for an attachment against `backend`, returning a
-/// redacted `Err` on `store:meta` or `store_members` probe failure so callers can fail closed
-/// without latching transient errors. Performs zero Store reads when the host disallows `Personal`.
+/// redacted `Err` on `store_members` probe failure so callers can fail closed without latching
+/// transient errors. Performs zero Store reads when the host disallows `Personal`.
 pub fn try_resolve_store_profile_backend(
     backend: &dyn StoreBackend,
     primary: bool,
@@ -1667,16 +1830,6 @@ pub fn try_resolve_store_profile_backend(
             || configured == Some(StoreProfile::Personal)
             || eff_target.is_some_and(is_loopback_store_target));
     if !host_allows_personal {
-        return Ok(StoreProfile::Shared);
-    }
-    let meta_shared = backend
-        .node_get(STORE_META_NODE_ID)
-        .map_err(|e| format!("read {STORE_META_NODE_ID}: {}", redact_uri_passwords_in_text(&e)))?
-        .filter(|n| !n.deleted)
-        .is_some_and(|n| {
-            store_meta_forces_shared(&n.body) || has_legacy_multi_user_meta_tag(&n.tags)
-        });
-    if meta_shared {
         return Ok(StoreProfile::Shared);
     }
     let roster = inspect_sovereign_roster(backend)

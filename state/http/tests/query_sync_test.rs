@@ -88,6 +88,7 @@ fn decode_gzip_json(bytes: &[u8]) -> Value {
 #[tokio::test]
 async fn events_page_cursor_resync_fences_and_etag_304() {
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let acl = Arc::new(TestAclAuthorizer::new());
     let server = StoreHttpServer::builder(Arc::clone(&backend))
         .auth_backend(make_auth("inst_ep_fence"))
@@ -376,6 +377,7 @@ async fn events_page_cursor_resync_fences_and_etag_304() {
 #[tokio::test]
 async fn events_page_acl_filtered_pagination_and_max_bytes_progress() {
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let server = StoreHttpServer::builder(Arc::clone(&backend))
         .auth_backend(make_auth("inst_ep_page"))
         .rev_epoch("ep-page-1")
@@ -536,6 +538,7 @@ async fn events_page_acl_filtered_pagination_and_max_bytes_progress() {
 #[tokio::test]
 async fn incoming_trees_bounds_dedup_missing_parity_splitting_and_etag_parity() {
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let acl = Arc::new(TestAclAuthorizer::new());
     let server = StoreHttpServer::builder(Arc::clone(&backend))
         .auth_backend(make_auth("inst_it_batch"))
@@ -889,6 +892,7 @@ async fn incoming_trees_bounds_dedup_missing_parity_splitting_and_etag_parity() 
 #[tokio::test]
 async fn gzip_negotiation_vary_and_304_on_query_sync() {
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let server = StoreHttpServer::builder(Arc::clone(&backend))
         .auth_backend(make_auth("inst_gzip_qs"))
         .rev_epoch("gz-epoch-1")

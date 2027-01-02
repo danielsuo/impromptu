@@ -4606,8 +4606,6 @@ mod tests {
                     return None;
                 }
                 let backend = self.0.backend();
-                let multi_user = self.0.is_multi_user().ok()?
-                    || impromptu_store::backend::store_members_is_populated(backend.as_ref()).ok()?;
                 let decl_authz = self
                     .0
                     .declarative_policy_read_authorizer()
@@ -4623,7 +4621,6 @@ mod tests {
                     bound: principal.to_string(),
                     is_human: is_human_principal(principal),
                     restricted_tables: BTreeSet::new(),
-                    multi_user,
                     authorizer: Some(impromptu_store::ReadAuthorizerHandle::new(
                         impromptu_store::pipeline::compose_read_authorizers(ext_authz, decl_authz),
                     )),
@@ -4699,6 +4696,7 @@ mod tests {
 
         let backend = Arc::new(MemoryBackend::new());
         let store = Store::from_backend(Arc::clone(&backend) as Arc<dyn impromptu_store::StoreBackend>);
+        impromptu_store::seed_store_owner(store.backend().as_ref(), "human:alice").unwrap();
         let alice = Caller::from_external("human:alice").unwrap();
         let bob = Caller::from_external("human:bob").unwrap();
         let agent = Caller::from_external("agent:worker1").unwrap();
@@ -4842,10 +4840,12 @@ mod tests {
         );
         commit_frame_state(&TestFrameStore(&store), &alice, &mv_pol, &mv_req, None).unwrap();
 
-        // Multi-user store without active RBAC fails closed on owner_only for all humans
-        // while keeping cross-user private enforcement (including on unhooked handles).
-        store.set_multi_user(true).unwrap();
-        assert_eq!(resolve_frame_confirm_target(&TestFrameStore(&store), &alice, &mk_req("race:oo")), opaque("race:oo"));
+        // ADR 0001: rostered owner alice sees owner_only on the hooked store; non-owner bob
+        // and unhooked handles (without a ReadAuthorizer) fail closed, keeping private enforcement.
+        assert_eq!(
+            resolve_frame_confirm_target(&TestFrameStore(&store), &alice, &mk_req("race:oo")).unwrap().title.as_deref(),
+            Some("Owner Only")
+        );
         assert_eq!(resolve_frame_confirm_target(&TestFrameStore(&store), &bob, &mk_req("race:oo")), opaque("race:oo"));
         assert_eq!(
             resolve_frame_confirm_target(&TestFrameStore(&store), &alice, &mk_req("race:priv")).unwrap().title.as_deref(),
@@ -4855,7 +4855,7 @@ mod tests {
 
         let unhooked = Store::from_backend_unhooked(Arc::clone(&backend) as Arc<dyn impromptu_store::StoreBackend>);
         assert_eq!(resolve_frame_confirm_target(&TestFrameStore(&unhooked), &bob, &mk_req("race:priv")), opaque("race:priv"));
-        assert_eq!(resolve_frame_confirm_target(&TestFrameStore(&unhooked), &alice, &mk_req("race:oo")), opaque("race:oo"));
+        assert_eq!(resolve_frame_confirm_target(&TestFrameStore(&unhooked), &bob, &mk_req("race:oo")), opaque("race:oo"));
 
         // Hook-context ReadAuthorizer composes monotonically and errors fail closed to opaque.
         store

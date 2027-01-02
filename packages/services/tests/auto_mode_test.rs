@@ -705,7 +705,7 @@ fn auto_mode_tier3_shell_wrappers_git_flags_find_and_protected_moves() {
 #[tokio::test]
 async fn auto_mode_rbac_blocks_forged_policy_audit_writes_and_audits_restricted_callers() {
     use impromptu_core::Plugin;
-    use impromptu_services::{Rbac, RbacConfig, TenancyMode};
+    use impromptu_services::{Rbac, RbacConfig, StoreRoster};
     use impromptu_store::{Caller, CommitOp, Store};
 
     let store = Store::from_backend(Arc::new(impromptu_store::MemoryBackend::new()))
@@ -714,7 +714,7 @@ async fn auto_mode_rbac_blocks_forged_policy_audit_writes_and_audits_restricted_
     impromptu_services::policy::ensure_policy_audit_table(&store).unwrap();
     let rbac = Rbac::new(RbacConfig {
         enabled: true,
-        tenancy: Some(TenancyMode::single_user("alice")),
+        roster: Some(StoreRoster::solo("alice")),
         ..RbacConfig::default()
     });
     store
@@ -909,6 +909,7 @@ async fn computer_use_taint_pending_auto_mode_and_approval_producer_guards() {
 
     // 3. Canonical approval producer scrubs typed text, rejects reserved 'store', expired TTL, and bad digest.
     let store = in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     let now = store.now_ms();
     let base = ComputerApprovalReq {
         trigger: TRIGGER_SAFETY_DECISION.into(),

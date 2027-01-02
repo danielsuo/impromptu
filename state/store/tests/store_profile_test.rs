@@ -376,7 +376,7 @@ fn m1_3a_adapter_stamps_trusted_profile_and_validates_config() {
         assert_eq!(stores["default"]["remote"], json!(true), "{uri}");
         assert_eq!(stores["default"]["profile"], json!("personal"), "{uri}");
         assert_eq!(stores["team-a"]["profile"], json!("shared"), "{uri}");
-        assert_eq!((pri_spy.reads(), sec_spy.reads()), ((1, 1), (0, 0)));
+        assert_eq!((pri_spy.reads(), sec_spy.reads()), ((0, 1), (0, 0)));
     }
 
     let tmp = tempfile::tempdir().unwrap();
@@ -427,7 +427,8 @@ fn m1_3a_adapter_stamps_trusted_profile_and_validates_config() {
     assert_eq!(pathless_spy.reads(), (0, 0));
 
     let (_, mu_st) = spy_store(Some("https://team.example.com:7710"), true);
-    put_store_meta(&mu_st, json!({"multi_user": true}));
+    seed_store_member(&mu_st, "human:alice", "owner", "active");
+    seed_store_member(&mu_st, "human:bob", "member", "active");
     let (sec_spy, sec_st) = spy_store(Some("http://127.0.0.1:7710"), true);
     let mut mctx = Context::new();
     StoreAdapter::from_attached(vec![
@@ -526,7 +527,7 @@ fn m1_3a_loopback_target_and_resolve_store_profile_edge_cases() {
     assert_eq!(spy.reads(), (0, 0));
     assert_eq!(resolve_store_profile(&st, true, true, remote, Some(personal)), personal);
     assert_eq!(resolve_store_profile(&st, true, false, None, Some(shared)), shared);
-    assert_eq!(spy.meta_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(spy.meta_reads.load(Ordering::SeqCst), 0);
 
     for bad_meta in [
         json!({"multi_user": true}),
@@ -543,7 +544,7 @@ fn m1_3a_loopback_target_and_resolve_store_profile_edge_cases() {
         put_store_meta(&st, bad_meta.clone());
         assert_eq!(
             resolve_store_profile(&st, true, true, None, Some(personal)),
-            shared,
+            personal,
             "{bad_meta}"
         );
     }
@@ -551,7 +552,8 @@ fn m1_3a_loopback_target_and_resolve_store_profile_edge_cases() {
     // Read errors fail closed to Shared and redact embedded URI credentials.
     put_store_meta(&st, json!({"profile": null}));
     spy.set_fail_msg("dial postgres://alice:topsecret@127.0.0.1:5432/db failed");
-    for flag in [&spy.fail_meta, &spy.fail_members] {
+    {
+        let flag = &spy.fail_members;
         flag.store(true, Ordering::SeqCst);
         let err = try_resolve_store_profile(&st, true, true, None, Some(personal)).unwrap_err();
         assert!(!err.contains("topsecret") && err.contains("alice:<redacted>@"), "{err}");
@@ -586,7 +588,7 @@ fn m1_3a_loopback_target_and_resolve_store_profile_edge_cases() {
         StoreAdapter::from_config_with_opener(&mk_cfg(&real_uid), &opener).unwrap().unwrap();
     assert_eq!(
         *uid_spy.read_order.lock().unwrap(),
-        vec!["sync_meta", "store:meta", "store_members"]
+        vec!["sync_meta", "store_members"]
     );
     let mut uctx = Context::new();
     adapter.register(&mut uctx);
@@ -623,12 +625,12 @@ fn m1_3g_tenancy_object_and_try_resolve_store_profile() {
         put_store_meta(&st, bad_meta.clone());
         assert_eq!(
             try_resolve_store_profile(&st, true, true, None, Some(personal)),
-            Ok(shared),
+            Ok(personal),
             "{bad_meta}"
         );
         assert_eq!(
             resolve_store_profile(&st, true, true, None, Some(personal)),
-            shared,
+            personal,
             "{bad_meta}"
         );
     }
@@ -637,10 +639,7 @@ fn m1_3g_tenancy_object_and_try_resolve_store_profile() {
     put_store_meta(&st, json!({"tenancy": {"mode": "single_user"}}));
     spy.set_fail_msg("connect postgres://bob:hunter2@127.0.0.1:5432/db?password=pw2 timed out");
     spy.fail_meta.store(true, Ordering::SeqCst);
-    let meta_err = try_resolve_store_profile(&st, true, true, None, None).unwrap_err();
-    assert!(meta_err.contains(STORE_META_NODE_ID), "{meta_err}");
-    assert!(!meta_err.contains("hunter2") && !meta_err.contains("pw2"), "{meta_err}");
-    assert!(meta_err.contains("bob:<redacted>@"), "{meta_err}");
+    assert_eq!(try_resolve_store_profile(&st, true, true, None, None), Ok(personal));
     spy.fail_meta.store(false, Ordering::SeqCst);
 
     spy.fail_members.store(true, Ordering::SeqCst);
@@ -756,15 +755,15 @@ fn m1_3g_adapter_single_startup_probe_and_with_profiles_override() {
     // from_config_with_opener + register probes a Personal primary once (not twice).
     spy.reset_counts();
     let (adapter, _) = StoreAdapter::from_config_with_opener(&cfg, &opener).unwrap().unwrap();
-    assert_eq!(spy.reads(), (1, 1));
+    assert_eq!(spy.reads(), (0, 1));
     let mut ctx = Context::new();
     adapter.register(&mut ctx);
     assert_eq!(ctx.trusted()["stores"]["p"]["profile"], json!("personal"));
     assert_eq!(ctx.trusted()["stores"]["t"]["profile"], json!("shared"));
-    assert_eq!(spy.reads(), (1, 1), "register must not duplicate startup probe");
+    assert_eq!(spy.reads(), (0, 1), "register must not duplicate startup probe");
     assert_eq!(
         *spy.read_order.lock().unwrap(),
-        vec!["sync_meta", "store:meta", "store_members"]
+        vec!["sync_meta", "store_members"]
     );
 
     // Overwriting a sibling alias via with_profiles preserves the primary's probed mark.
@@ -776,7 +775,7 @@ fn m1_3g_adapter_single_startup_probe_and_with_profiles_override() {
         .register(&mut sib_ctx);
     assert_eq!(sib_ctx.trusted()["stores"]["p"]["profile"], json!("personal"));
     assert_eq!(sib_ctx.trusted()["stores"]["t"]["profile"], json!("shared"));
-    assert_eq!(spy.reads(), (1, 1));
+    assert_eq!(spy.reads(), (0, 1));
 
     // Overwriting the primary alias via with_profiles clears the probed mark and re-probes.
     spy.reset_counts();
@@ -787,9 +786,10 @@ fn m1_3g_adapter_single_startup_probe_and_with_profiles_override() {
         .with_profiles(BTreeMap::from([("p".into(), StoreProfile::Personal)]))
         .register(&mut ov_ok_ctx);
     assert_eq!(ov_ok_ctx.trusted()["stores"]["p"]["profile"], json!("personal"));
-    assert_eq!(spy.reads(), (2, 2));
+    assert_eq!(spy.reads(), (0, 2));
 
-    for (flag, expected_reads) in [(&spy.fail_meta, (1, 0)), (&spy.fail_members, (1, 1))] {
+    {
+        let (flag, expected_reads) = (&spy.fail_members, (0, 1));
         spy.reset_counts();
         flag.store(true, Ordering::SeqCst);
         let mut err_ctx = Context::new();
@@ -802,14 +802,15 @@ fn m1_3g_adapter_single_startup_probe_and_with_profiles_override() {
         flag.store(false, Ordering::SeqCst);
     }
 
-    put_store_meta(&st, json!({"multi_user": true}));
+    seed_store_member(&st, "human:alice", "owner", "active");
+    seed_store_member(&st, "human:bob", "member", "active");
     spy.reset_counts();
     let mut ov_mu_ctx = Context::new();
     adapter
         .with_profiles(BTreeMap::from([("p".into(), StoreProfile::Personal)]))
         .register(&mut ov_mu_ctx);
     assert_eq!(ov_mu_ctx.trusted()["stores"]["p"]["profile"], json!("shared"));
-    assert_eq!(spy.reads(), (1, 0));
+    assert_eq!(spy.reads(), (0, 1));
 
     // StoreAdapter::from_attached(...).with_profiles(Personal).register(...) always probes and
     // fails closed on MultiUser or probe error.
@@ -823,8 +824,9 @@ fn m1_3g_adapter_single_startup_probe_and_with_profiles_override() {
         c.trusted()["stores"]["p"]["profile"].clone()
     };
     assert_eq!(reg_attached(), json!("personal"));
-    assert_eq!(att_spy.reads(), (1, 1));
-    for (flag, expected_reads) in [(&att_spy.fail_meta, (1, 0)), (&att_spy.fail_members, (1, 1))] {
+    assert_eq!(att_spy.reads(), (0, 1));
+    {
+        let (flag, expected_reads) = (&att_spy.fail_members, (0, 1));
         att_spy.reset_counts();
         flag.store(true, Ordering::SeqCst);
         assert_eq!(reg_attached(), json!("shared"));
@@ -834,11 +836,11 @@ fn m1_3g_adapter_single_startup_probe_and_with_profiles_override() {
     seed_store_member(&att_st, "human:alice", "owner", "active");
     att_spy.reset_counts();
     assert_eq!(reg_attached(), json!("personal"));
-    assert_eq!(att_spy.reads(), (1, 1));
+    assert_eq!(att_spy.reads(), (0, 1));
     seed_store_member(&att_st, "human:bob", "member", "active");
     att_spy.reset_counts();
     assert_eq!(reg_attached(), json!("shared"));
-    assert_eq!(att_spy.reads(), (1, 1));
+    assert_eq!(att_spy.reads(), (0, 1));
 }
 
 #[test]
@@ -940,7 +942,8 @@ async fn m1_3a_watcher_loopback_primary_live_flip_and_shared_node_put_fallback()
             seed_store_member(&st, "human:alice", "owner", "active");
             seed_store_member(&st, "human:bob", "member", "active");
         } else {
-            put_store_meta(&st, json!({"multi_user": true}));
+            seed_store_member(&st, "human:alice", "owner", "active");
+            seed_store_member(&st, "human:carol", "member", "active");
         }
         st.emit_event(&Caller::new("human:alice"), "msg", "agent:lead", Some(json!({"text": "3"})))
             .unwrap();
@@ -1138,12 +1141,12 @@ async fn m1_3a_watcher_profile_cache_sticky_shared_and_transient_err() {
     assert_eq!(spy.reads(), (0, 0));
 
     spy.reset_counts();
-    spy.fail_meta.store(true, Ordering::SeqCst);
+    spy.fail_members.store(true, Ordering::SeqCst);
     st.emit_event(&Caller::new("human:alice"), "msg", "agent:lead", Some(json!({"t": 1})))
         .unwrap();
     let err_wo = recv_one(&q).await;
     assert_eq!(err_wo.origin_profile, "shared");
-    spy.fail_meta.store(false, Ordering::SeqCst);
+    spy.fail_members.store(false, Ordering::SeqCst);
 
     spy.reset_counts();
     st.emit_event(&Caller::new("human:alice"), "msg", "agent:lead", Some(json!({"t": 2})))
@@ -1151,7 +1154,7 @@ async fn m1_3a_watcher_profile_cache_sticky_shared_and_transient_err() {
     let ok_wo = recv_one(&q).await;
     assert_eq!(ok_wo.origin_profile, "personal", "transient Err must not be cached");
     assert_eq!(ok_wo.provenance, WakeProvenance::Directive);
-    assert_eq!(spy.reads(), (1, 1));
+    assert_eq!(spy.reads(), (0, 1));
 
     // Idle tick + Personal node.put add 0 store:meta and 0 store_members reads.
     spy.reset_counts();
@@ -1173,7 +1176,8 @@ async fn m1_3a_watcher_profile_cache_sticky_shared_and_transient_err() {
 
     // Excluded store:meta event invalidates cache (0 reads on quiet tick), flips on next wake.
     spy.reset_counts();
-    put_store_meta(&st, json!({"profile": "shared"}));
+    seed_store_member(&st, "human:alice", "owner", "active");
+    seed_store_member(&st, "human:bob", "member", "active");
     let meta_seq = st.head_seq().unwrap();
     wait_until("cursor past excluded store:meta", || {
         spy.max_since_seq.load(Ordering::SeqCst) >= meta_seq
@@ -1192,7 +1196,7 @@ async fn m1_3a_watcher_profile_cache_sticky_shared_and_transient_err() {
     .unwrap();
     let flip_wo = recv_one(&q).await;
     assert_eq!(flip_wo.origin_profile, "shared");
-    assert_eq!(spy.reads(), (1, 0));
+    assert_eq!(spy.reads(), (0, 1));
 
     // Sticky Shared: reverting store:meta to personal does not re-probe or upgrade.
     spy.reset_counts();
@@ -1250,7 +1254,7 @@ async fn m1_3g_watcher_seq_gap_filtered_store_members_live_flip() {
             let wo1 = recv_one(&q).await;
             assert_eq!(wo1.origin_profile, "personal", "{label}");
             assert_eq!(wo1.provenance, WakeProvenance::Directive, "{label}");
-            assert_eq!(spy.reads(), (1, 1), "{label}");
+            assert_eq!(spy.reads(), (0, 1), "{label}");
 
             // Simulate a newly unlisted principal: store_members:* at seq = 2 is filtered out
             // without touching store:meta.
@@ -1282,7 +1286,7 @@ async fn m1_3g_watcher_seq_gap_filtered_store_members_live_flip() {
                 let wo_flip = recv_one(&q).await;
                 assert_eq!(wo_flip.origin_profile, "shared", "{label}");
                 assert_eq!(wo_flip.provenance, WakeProvenance::Request, "{label}");
-                assert_eq!(spy.reads(), (1, 1), "{label}");
+                assert_eq!(spy.reads(), (0, 1), "{label}");
                 assert!(spy.batches().contains(&(4, vec![5])), "{label}: {:?}", spy.batches());
             } else {
                 // seq = 4 matches on the same tick as the 1 -> 4 gap.
@@ -1291,7 +1295,7 @@ async fn m1_3g_watcher_seq_gap_filtered_store_members_live_flip() {
                 let wo_flip = recv_one(&q).await;
                 assert_eq!(wo_flip.origin_profile, "shared", "{label}");
                 assert_eq!(wo_flip.provenance, WakeProvenance::Request, "{label}");
-                assert_eq!(spy.reads(), (1, 1), "{label}");
+                assert_eq!(spy.reads(), (0, 1), "{label}");
                 assert!(spy.batches().contains(&(1, vec![4])), "{label}: {:?}", spy.batches());
             }
 
@@ -1303,7 +1307,7 @@ async fn m1_3g_watcher_seq_gap_filtered_store_members_live_flip() {
                 let wo_next = recv_one(&q).await;
                 assert_eq!(wo_next.origin_profile, "shared", "{label}");
                 assert_eq!(wo_next.provenance, WakeProvenance::UntrustedData, "{label}");
-                assert_eq!(spy.meta_reads.load(Ordering::SeqCst), 1, "{label}");
+                assert_eq!(spy.meta_reads.load(Ordering::SeqCst), 0, "{label}");
             } else {
                 st.emit_event(&alice, "msg", "agent:lead", dir_payload()).unwrap();
                 let wo_next = recv_one(&q).await;
@@ -1354,7 +1358,7 @@ async fn m1_3g_watcher_seq_gap_contiguous_compaction_and_sticky_shared() {
         st.emit_event(&alice, "msg", "agent:lead", dir_payload()).unwrap();
         let wo1 = recv_one(&q).await;
         assert_eq!((wo1.seq, wo1.origin_profile.as_str()), (h + 1, "personal"));
-        assert_eq!(spy.reads(), (1, 1));
+        assert_eq!(spy.reads(), (0, 1));
 
         spy.reset_counts();
         st.emit_event(&alice, "msg", "agent:lead", dir_payload()).unwrap();
@@ -1403,7 +1407,7 @@ async fn m1_3g_watcher_seq_gap_contiguous_compaction_and_sticky_shared() {
         st.emit_event(&alice, "msg", "agent:lead", dir_payload()).unwrap();
         let wo = recv_one(&q).await;
         assert_eq!((wo.seq, wo.origin_profile.as_str()), (7, "personal"));
-        assert_eq!(spy.reads(), (1, 1));
+        assert_eq!(spy.reads(), (0, 1));
 
         spy.reset_counts();
         st.emit_event(&alice, "msg", "agent:lead", dir_payload()).unwrap();
@@ -1435,7 +1439,7 @@ async fn m1_3g_watcher_seq_gap_contiguous_compaction_and_sticky_shared() {
 
         st.emit_event(&alice, "msg", "agent:lead", dir_payload()).unwrap();
         assert_eq!(recv_one(&q).await.origin_profile, "personal");
-        assert_eq!(spy.reads(), (1, 1));
+        assert_eq!(spy.reads(), (0, 1));
         spy.reset_counts();
         st.emit_event(&alice, "msg", "agent:lead", dir_payload()).unwrap();
         assert_eq!(recv_one(&q).await.origin_profile, "personal");
@@ -1459,7 +1463,7 @@ async fn m1_3g_watcher_seq_gap_contiguous_compaction_and_sticky_shared() {
         st.emit_event(&alice, "msg", "agent:lead", dir_payload()).unwrap();
         let wo_reprobe = recv_one(&q).await;
         assert_eq!((wo_reprobe.seq, wo_reprobe.origin_profile.as_str()), (9, "personal"));
-        assert_eq!(spy.reads(), (1, 1), "compacted gap must re-probe once lazily");
+        assert_eq!(spy.reads(), (0, 1), "compacted gap must re-probe once lazily");
 
         spy.reset_counts();
         st.emit_event(&alice, "msg", "agent:lead", dir_payload()).unwrap();
@@ -1467,7 +1471,8 @@ async fn m1_3g_watcher_seq_gap_contiguous_compaction_and_sticky_shared() {
         assert_eq!(spy.reads(), (0, 0));
 
         // Flip to sticky Shared, revert store:meta, prune a gap, and verify 0 probe reads.
-        put_store_meta(&st, json!({"profile": "shared"}));
+        seed_store_member(&st, "human:alice", "owner", "active");
+        seed_store_member(&st, "human:bob", "member", "active");
         st.emit_event(&alice, "msg", "agent:lead", dir_payload()).unwrap();
         assert_eq!(recv_one(&q).await.origin_profile, "shared");
         let before_gap = st.head_seq().unwrap();
@@ -1547,7 +1552,8 @@ async fn m1_3g_watcher_register_source_monotonic_profile_clamp() {
     ) -> (WakeOrigin, (usize, usize)) {
         let (spy, st) = spy_store(Some(uri), true);
         if multi_user {
-            put_store_meta(&st, json!({"multi_user": true}));
+            seed_store_member(&st, "human:alice", "owner", "active");
+            seed_store_member(&st, "human:bob", "member", "active");
         }
         st.emit_event(
             &Caller::new("human:alice"),
@@ -1631,24 +1637,24 @@ async fn m1_3g_watcher_register_source_monotonic_profile_clamp() {
         let (wo, reads) = run_case(remote, base, Some(json!("personal")), false).await;
         assert_eq!(
             (wo.origin_profile.as_str(), wo.provenance, reads),
-            ("personal", WakeProvenance::Directive, (1, 1)),
+            ("personal", WakeProvenance::Directive, (0, 1)),
             "base={base:?}"
         );
     }
     let (wo_mu, reads_mu) = run_case(remote, None, Some(json!("personal")), true).await;
     assert_eq!(
         (wo_mu.origin_profile.as_str(), wo_mu.provenance, reads_mu),
-        ("shared", WakeProvenance::Request, (1, 0))
+        ("shared", WakeProvenance::Request, (0, 1))
     );
 
     // null and absent leave base profile untouched across all three starting states.
     for ignored in [None, Some(Value::Null)] {
         let (wo, reads) = run_case(loopback, None, ignored.clone(), false).await;
-        assert_eq!((wo.origin_profile.as_str(), reads), ("personal", (1, 1)), "lb None {ignored:?}");
+        assert_eq!((wo.origin_profile.as_str(), reads), ("personal", (0, 1)), "lb None {ignored:?}");
         let (wo, reads) = run_case(remote, None, ignored.clone(), false).await;
         assert_eq!((wo.origin_profile.as_str(), reads), ("shared", (0, 0)), "rem None {ignored:?}");
         let (wo, reads) = run_case(remote, Some(personal), ignored.clone(), false).await;
-        assert_eq!((wo.origin_profile.as_str(), reads), ("personal", (1, 1)), "rem Personal {ignored:?}");
+        assert_eq!((wo.origin_profile.as_str(), reads), ("personal", (0, 1)), "rem Personal {ignored:?}");
         let (wo, reads) = run_case(loopback, Some(shared), ignored.clone(), false).await;
         assert_eq!((wo.origin_profile.as_str(), reads), ("shared", (0, 0)), "lb Shared {ignored:?}");
     }

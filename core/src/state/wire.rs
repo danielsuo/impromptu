@@ -853,7 +853,6 @@ impl CommitPrivilege {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitCallerAuth {
-    pub multi_user: bool,
     pub privilege: CommitPrivilege,
     pub provenance: Option<CommitProvenance>,
     pub initiating_principal: Option<String>,

@@ -12,7 +12,7 @@ use crate::elevations::{
     tenancy_has_human_member_or_above, tenancy_has_human_owner_or_admin, RuntimeAllowEval,
     DEFAULT_ELEVATION_TTL_MS, MAX_ELEVATION_TTL_MS,
 };
-use crate::rbac::TenancyMode;
+use crate::rbac::StoreRoster;
 use crate::inbox::{
     create_inbox_node_and_emit, event_targets_inbox, wait_for_inbox_resolution_with_policy,
     InboxCreateSpec, InboxItemKind, InboxItemStatus, InboxNode, InboxTimeoutPolicy, InboxWaitOpts,
@@ -32,8 +32,8 @@ use crate::services::{resolve_turn_store, ResolvedTurnStore};
 use impromptu_core::{annotate_contract, lock_or_recover, Context, Func, Output};
 use impromptu_core::state::{
     canonical_caller_principal, effective_controller_backend, effective_controller_state,
-    human_caller, is_agent_principal, is_effective_multi_user_backend, is_human_principal,
-    is_multi_user_backend, is_multi_user_state, redact_uri_passwords_in_text, validate_id,
+    human_caller, is_agent_principal, is_human_principal,
+    redact_uri_passwords_in_text, validate_id,
     validate_non_empty, Caller, CommitError, CommitOp, Node, NodeQuery, Precondition, SqlVal,
     StoreAccessKind, StoreBackend, StoreBackendExt, StoreEvent, VersionedRow,
     DEFAULT_HUMAN_PRINCIPAL, DEFAULT_STORE_ALIAS,
@@ -972,10 +972,8 @@ fn persist_aod_inbox_node(
     let controller = effective_controller_backend(store, &actor_handle)?;
     let handles = if let Some(ref ctrl) = controller {
         vec![ctrl.clone(), actor_handle]
-    } else if is_effective_multi_user_backend(store)? {
-        vec!["role:owner".into(), actor_handle]
     } else {
-        vec!["role:human".into(), actor_handle]
+        vec!["role:owner".into(), actor_handle]
     };
     let body_handles = handles.clone();
     create_inbox_node_and_emit(
@@ -1176,7 +1174,7 @@ pub fn check_tool_access_approver(
     store: &dyn StoreBackend,
     node: &Node,
     viewer: &str,
-    tenancy: Option<&TenancyMode>,
+    tenancy: Option<&StoreRoster>,
 ) -> Result<(), String> {
     let v = viewer.trim();
     if !is_human_principal(v) {
@@ -1205,12 +1203,11 @@ pub fn check_tool_access_approver(
     let resolved = crate::rbac::resolve_store_tenancy(store, tenancy)?;
     let is_default_owner = v.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL);
     if ctrl.is_some() {
-        let denied = if let Some(t @ TenancyMode::MultiUser { .. }) = resolved.as_ref() {
-            is_default_owner || !tenancy_has_human_member_or_above(t, v)
-        } else if is_multi_user_backend(store)? {
-            is_default_owner || flags.is_guest_only()
+        let denied = if let Some(t) = resolved.as_ref() {
+            (is_default_owner && v != DEFAULT_HUMAN_PRINCIPAL)
+                || !tenancy_has_human_member_or_above(t, v)
         } else {
-            false
+            is_default_owner || flags.is_guest_only()
         };
         if denied {
             return Err(format!(
@@ -1220,8 +1217,10 @@ pub fn check_tool_access_approver(
         }
         return Ok(());
     }
-    if let Some(t @ TenancyMode::MultiUser { .. }) = resolved.as_ref() {
-        if is_default_owner || !tenancy_has_human_owner_or_admin(t, v) {
+    if let Some(t) = resolved.as_ref() {
+        if (is_default_owner && v != DEFAULT_HUMAN_PRINCIPAL)
+            || !tenancy_has_human_owner_or_admin(t, v)
+        {
             return Err(format!(
                 "permission denied: caller '{v}' cannot access team tool_access_request '{}' (requires Store Owner or Admin)",
                 node.id
@@ -1229,7 +1228,7 @@ pub fn check_tool_access_approver(
         }
         return Ok(());
     }
-    if is_multi_user_backend(store)? && (is_default_owner || !(flags.is_owner || flags.is_admin)) {
+    if is_default_owner || !(flags.is_owner || flags.is_admin) {
         return Err(format!(
             "permission denied: caller '{v}' cannot access team tool_access_request '{}' (requires Store Owner or Admin)",
             node.id
@@ -1243,13 +1242,13 @@ pub fn is_tool_access_visible(
     store: &dyn StoreBackend,
     node: &Node,
     viewer: &str,
-    tenancy: Option<&TenancyMode>,
+    tenancy: Option<&StoreRoster>,
 ) -> bool {
     check_tool_access_approver(store, node, viewer, tenancy).is_ok()
 }
 
 pub(crate) struct ToolGrantCheckCtx<'a> {
-    pub tenancy: &'a Option<TenancyMode>,
+    pub tenancy: &'a Option<StoreRoster>,
     pub caller: &'a str,
     pub is_owner: bool,
     pub is_human_admin: bool,
@@ -1264,13 +1263,11 @@ async fn authorize_tool_grant_principal_async(
     granted_by: Option<&str>,
 ) -> Result<(), String> {
     let ToolGrantCheckCtx { tenancy, caller, is_owner, is_human_admin, state, ops, .. } = *ctx;
-    let is_multi_user = matches!(tenancy, Some(TenancyMode::MultiUser { .. }))
-        || is_multi_user_state(state).await?;
     let ctrl = match canonical_caller_principal(raw_p) {
         Ok(canon) if is_agent_principal(&canon) => {
             effective_controller_state(state, &canon, ops).await?
         }
-        Ok(canon) if is_human_principal(&canon) && is_multi_user => {
+        Ok(canon) if is_human_principal(&canon) => {
             Some(canon.to_ascii_lowercase())
         }
         _ => None,
@@ -1282,10 +1279,9 @@ async fn authorize_tool_grant_principal_async(
             ));
         }
         if !is_owner {
-            let member_ok = matches!(tenancy, Some(TenancyMode::MultiUser { .. }))
-                && tenancy.as_ref().is_some_and(|t| {
-                    crate::elevations::tenancy_has_human_member_or_above(t, caller)
-                });
+            let member_ok = tenancy.as_ref().is_some_and(|t| {
+                crate::elevations::tenancy_has_human_member_or_above(t, caller)
+            });
             if !member_ok {
                 return Err(format!(
                     "caller '{caller}' cannot modify tool_grants table (owner-only)"
@@ -1302,7 +1298,7 @@ async fn authorize_tool_grant_principal_async(
     if is_owner {
         return Ok(());
     }
-    if let Some(t @ TenancyMode::MultiUser { .. }) = tenancy.as_ref() {
+    if let Some(t) = tenancy.as_ref() {
         if is_human_admin
             && !raw_p.trim().is_empty()
             && is_human_principal(caller)
@@ -1336,7 +1332,7 @@ pub(crate) async fn check_rbac_tool_grant_put_async(
     }
     let need_prev = !ctx.is_owner
         || ctx.state.is_some()
-        || matches!(ctx.tenancy, Some(TenancyMode::MultiUser { .. }));
+        || ctx.tenancy.is_some();
     if need_prev {
         if let Some(prev) = crate::elevations::effective_table_row_before_op_async(
             ctx.state,
@@ -1437,7 +1433,7 @@ pub fn resolve_tool_access_inbox_node_scoped(
     decision: AoDDecision,
     amended_target: Option<&str>,
     ttl_secs: Option<u64>,
-    tenancy: Option<&TenancyMode>,
+    tenancy: Option<&StoreRoster>,
 ) -> Result<Value, String> {
     if !caller.is_human() {
         return Err(format!(

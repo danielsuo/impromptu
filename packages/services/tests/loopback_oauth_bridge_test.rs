@@ -48,7 +48,7 @@ use impromptu_services::secrets::{
 use impromptu_services::{
     ensure_store_members_table, register_services_command_handlers, upsert_store_member,
     PluginCommandRuntime, PrincipalRole, Rbac, RbacConfig, StoreMember, StoreMemberRole,
-    StoreMemberStatus, TenancyMode, TrustedContext, OP_SETUP_AUTH_CALLBACK_SEALED,
+    StoreMemberStatus, StoreRoster, TrustedContext, OP_SETUP_AUTH_CALLBACK_SEALED,
     OP_SETUP_SECRET_SET_SEALED,
 };
 use impromptu_store::policy::STORE_META_NODE_ID;
@@ -466,8 +466,12 @@ async fn t_cloud_06_hpke_sealed_secret_rbac_and_command_handler() {
         body: serde_json::to_value(&pub_key).expect("json"),
     }];
     let pre = [Precondition::NodeVersion { id: HOST_SEAL_KEY_NODE_ID.into(), expected: 1 }];
+    let sf = Some(impromptu_store::store_read_state_fn(
+        std::sync::Arc::clone(store.backend()),
+        impromptu_store::STORE_PRINCIPAL,
+    ));
     assert!(rbac
-        .validate_commit_with_preconditions("agent:lead", &pre, &valid_put, &json!({}), &None)
+        .validate_commit_with_preconditions("agent:lead", &pre, &valid_put, &json!({}), &sf)
         .await
         .is_ok());
     assert!(rbac
@@ -588,6 +592,7 @@ validate = { kind = "http_get", url = "https://api.openai.com/v1/models", header
     };
 
     // Valid envelope at exact upper boundary `now_ms + 60_000`.
+    store.seed_owner("human:owner").unwrap();
     let valid_env = make_env(
         &pub_key,
         "op-seal-1",
@@ -702,7 +707,7 @@ validate = { kind = "http_get", url = "https://api.openai.com/v1/models", header
     );
 
     // Non-Owner human in multi-user store is rejected with 403 E_SEALED_FORBIDDEN.
-    let boot_tenancy = TenancyMode::multi_user(
+    let boot_tenancy = StoreRoster::new(
         ["human:alice"],
         BTreeMap::from([("human:bob".into(), PrincipalRole::Member)]),
     );
@@ -714,6 +719,7 @@ validate = { kind = "http_get", url = "https://api.openai.com/v1/models", header
         boot_tenancy,
     );
     ensure_store_members_table(&store).expect("members table");
+    store.seed_owner("human:alice").unwrap();
     upsert_store_member(
         &store,
         &alice_ctx,
@@ -1492,6 +1498,7 @@ optional = true
         "op-cb-1",
         &cb_params,
     );
+    store.seed_owner("human:owner").unwrap();
     let cb_out = cb_handler.execute(&cb_ctx, cb_params).await.expect("sealed cb ok");
     assert_eq!(cb_out["ok"], true);
     assert!(!cb_out.to_string().contains(SECRET_CODE));
@@ -2242,7 +2249,8 @@ async fn m2_2a29_ec2_sealed_ops_owner_auth_revocation_and_error_codes() {
         //    E_SEALED_FORBIDDEN; active Owner reaches envelope parsing (E_SEALED_ENVELOPE_INVALID).
         let overlay = Arc::new(SealedOverlayBackend::new());
         let store = Store::from_backend(Arc::clone(&overlay) as Arc<dyn StoreBackend>);
-        let boot_tenancy = TenancyMode::multi_user(["human:alice"], BTreeMap::new());
+        store.seed_owner("human:alice").unwrap();
+        let boot_tenancy = StoreRoster::new(["human:alice"], BTreeMap::new());
         let alice_ctx =
             TrustedContext::for_turn("human:alice", "human:alice", None, false, boot_tenancy);
         ensure_store_members_table(&store).expect("members table");
@@ -2448,7 +2456,8 @@ async fn m2_2a29_ec2_sealed_ops_owner_auth_revocation_and_error_codes() {
             STORE_META_NODE_ID,
             SealedNodeOverride::Err("meta read failed".into()),
         );
+        // ADR 0001: store:meta is no longer read for tenancy; auth proceeds to envelope validation.
         let err = handler.execute(&em_ok, dummy_params.clone()).await.unwrap_err();
-        assert_sealed_forbidden(&err, &format!("{op} meta read err"));
+        assert_ne!(err.code, E_SEALED_FORBIDDEN, "{op} store:meta ignored: {err:?}");
     }
 }

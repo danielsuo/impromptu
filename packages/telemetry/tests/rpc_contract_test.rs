@@ -780,10 +780,10 @@ async fn telemetry_live_binary_ndjson_hello_rpc_methods_bounds_null_default_and_
 async fn standalone_oop_fail_closed_inproc_host_parity_no_sibling_and_multi_user_visibility() {
     use impromptu_core::rpc::RpcError;
     use impromptu_core::state::{
-        parse_and_validate_bridge_request, BridgeStoreBackend, Caller, ColDef, ColType,
-        CommitError, CommitMeta, CommitOp, CommitResult, Handle, NodePutReq, Precondition, SqlVal,
+        parse_and_validate_bridge_request, BridgeStoreBackend, Caller,
+        CommitError, CommitMeta, CommitOp, CommitResult, Handle, NodePutReq, Precondition,
         StoreBackend, StoreBackendExt, StoreRead, StoreReadResult, StoreSubscription, TableQuery,
-        TableSchema, TableSpec, BRIDGE_STORE_METHODS, REDACTED_URI_PASSWORD, STORE_MEMBERS_TABLE,
+        TableSchema, TableSpec, BRIDGE_STORE_METHODS, REDACTED_URI_PASSWORD,
     };
     use impromptu_store::plugin_bridge::exec_store_bridge_rpc;
     use impromptu_store::tools::DefaultPluginStoreHost;
@@ -1441,37 +1441,10 @@ async fn standalone_oop_fail_closed_inproc_host_parity_no_sibling_and_multi_user
 
     let mu_dir = tempfile::tempdir().unwrap();
     let mu_db = mu_dir.path().join("shared.db");
+    impromptu_store::seed_store_owner_path(&mu_db, "human:alice").unwrap();
+    impromptu_store::seed_store_owner_path(&mu_db, "human:bob").unwrap();
     let mu_store = open_store_path(&mu_db).unwrap();
     let owner = Caller::new("human:alice");
-    const MEMBERS_SCHEMA: TableSchema = TableSchema {
-        name: STORE_MEMBERS_TABLE,
-        columns: &[
-            ColDef::new("principal", ColType::Text),
-            ColDef::new("role", ColType::Text),
-            ColDef::new("status", ColType::Text),
-        ],
-        primary_key: "principal",
-        indexes: &[],
-        versioned: false,
-    };
-    mu_store.ensure_table(&MEMBERS_SCHEMA).unwrap();
-    mu_store
-        .commit_as(
-            &owner,
-            &[],
-            &[CommitOp::TablePut {
-                actor: owner.principal.clone(),
-                table: STORE_MEMBERS_TABLE.into(),
-                pk: SqlVal::Text("human:alice".into()),
-                values: BTreeMap::from([
-                    ("principal".into(), SqlVal::Text("human:alice".into())),
-                    ("role".into(), SqlVal::Text("owner".into())),
-                    ("status".into(), SqlVal::Text("active".into())),
-                ]),
-                silent: false,
-            }],
-        )
-        .unwrap();
     mu_store
         .node_put(
             &owner,

@@ -17,7 +17,6 @@ use crate::promote_train::{
 };
 use crate::triage::{verify_human_triage_caller, TriageRpcError};
 use crate::FlywheelConfig;
-use impromptu_core::state::is_effective_multi_user_backend;
 use impromptu_core::state::{
     epoch_now_ms, format_state_node_id, is_human_principal, normalize_tags, opt_trimmed_str,
     Caller, CommitError, CommitOp, Handle, Node, NodeQuery, Precondition, StoreBackend, StoreBackendExt, STORE_PRINCIPAL,
@@ -34,6 +33,7 @@ pub const UNPARK_ALL_ONE_WAY_THRESHOLD: usize = 3;
 pub const MAX_BATCH_TASK_IDS: usize = 100;
 pub const MAX_CONTROL_REASON_CHARS: usize = 512;
 
+#[cfg(test)]
 const OWNER_PRINCIPAL: &str = "human:owner";
 const TAG_TASK: &str = "task";
 const TAG_PARKED: &str = "parked";
@@ -61,7 +61,6 @@ const COORDINATION_AXIOMS_SUITE_ID: &str = "coordination-axioms";
 const EVENT_DISPATCH_PAUSE: &str = "task_dispatch.pause";
 const EVENT_DISPATCH_RESUME: &str = "task_dispatch.resume";
 const TAG_KIND_POLICY: &str = "kind:policy";
-const DEFAULT_DISPATCH_PAUSE_KEY: &str = "swarm.task_dispatch.pause";
 pub const POLICY_TASK_DISPATCH_PAUSE_ID: &str = "policy:swarm.task_dispatch.pause";
 const DEFAULT_DISPATCH_STATE_KEY: &str = "swarm.task_dispatch.state";
 
@@ -409,7 +408,6 @@ pub fn handle_control_rpc(
     let ctx = ExecCtx {
         store,
         commit_caller: &commit_caller,
-        host_caller: caller,
         actor: &actor,
         config,
         op_id,
@@ -438,12 +436,7 @@ pub fn handle_control_rpc(
 /// `unpark_epoch` strictly above any prior consumed watermark.
 pub fn load_ledger_park_snapshots(store: &dyn StoreBackend) -> BTreeMap<String, LedgerParkSnapshot> {
     let mut out: BTreeMap<String, LedgerParkSnapshot> = BTreeMap::new();
-    let owners: &[&str] = if is_effective_multi_user_backend(store).unwrap_or(true) {
-        &[STORE_PRINCIPAL]
-    } else {
-        &[STORE_PRINCIPAL, OWNER_PRINCIPAL]
-    };
-    for &owner in owners {
+    for owner in [STORE_PRINCIPAL] {
         let Ok(sid) = format_state_node_id(owner, DEFAULT_DISPATCH_STATE_KEY) else {
             continue;
         };
@@ -488,26 +481,11 @@ fn exec_dispatch_control(
         .store
         .node_get(&state_id)
         .map_err(ControlError::Internal)?;
-    let legacy_state_id =
-        if !is_effective_multi_user_backend(ctx.store).map_err(ControlError::Internal)? {
-            format_state_node_id(OWNER_PRINCIPAL, DEFAULT_DISPATCH_PAUSE_KEY).ok()
-        } else {
-            None
-        };
-    let legacy_existing = match legacy_state_id.as_deref() {
-        Some(lid) => ctx.store.node_get(lid).map_err(ControlError::Internal)?,
-        None => None,
-    };
-    let (prev_ver, prev_paused, prev_reason) = match (&existing, &legacy_existing) {
-        (Some(n), _) if !n.deleted => (
+    let (prev_ver, prev_paused, prev_reason) = match &existing {
+        Some(n) if !n.deleted => (
             n.version,
             n.body.get("paused").and_then(Value::as_bool).unwrap_or(false),
             opt_trimmed_str(n.body.get("reason").and_then(Value::as_str)).map(str::to_string),
-        ),
-        (_, Some(ln)) if !ln.deleted => (
-            0,
-            ln.body.get("paused").and_then(Value::as_bool).unwrap_or(false),
-            opt_trimmed_str(ln.body.get("reason").and_then(Value::as_str)).map(str::to_string),
         ),
         _ => (0, false, None),
     };
@@ -613,23 +591,6 @@ fn exec_dispatch_control(
             }),
         },
     ];
-    let mut legacy_cleanup: Option<(String, u64)> = None;
-    if let (Some(lid), Some(ln)) = (legacy_state_id.as_ref(), legacy_existing.as_ref()) {
-        if !ln.deleted {
-            if state_caller.principal == OWNER_PRINCIPAL {
-                preconds.push(Precondition::NodeVersion {
-                    id: lid.clone(),
-                    expected: ln.version,
-                });
-                ops.push(CommitOp::DeleteNode {
-                    id: lid.clone(),
-                    actor: state_caller.principal.clone(),
-                });
-            } else {
-                legacy_cleanup = Some((lid.clone(), ln.version));
-            }
-        }
-    }
     let mut touched = vec![state_id.clone()];
     let mut unparked_canary_ids = Vec::new();
     let mut any_approved = false;
@@ -700,13 +661,6 @@ fn exec_dispatch_control(
         .store
         .commit_as(&state_caller, &preconds, &ops)
         .map_err(|e| map_commit_err(e, None))?;
-    if let Some((lid, lver)) = legacy_cleanup {
-        let _ = ctx.store.commit_as(
-            &Caller::new(OWNER_PRINCIPAL),
-            &[Precondition::NodeVersion { id: lid.clone(), expected: lver }],
-            &[CommitOp::DeleteNode { id: lid, actor: OWNER_PRINCIPAL.to_string() }],
-        );
-    }
     let new_ver = committed
         .nodes
         .iter()
@@ -788,7 +742,6 @@ pub struct LedgerParkSnapshot {
 struct ExecCtx<'a> {
     store: &'a dyn StoreBackend,
     commit_caller: &'a Caller,
-    host_caller: &'a Caller,
     actor: &'a str,
     config: &'a FlywheelConfig,
     op_id: Option<String>,
@@ -1588,31 +1541,9 @@ fn exec_unpark_all(
     ))
 }
 
-fn train_state_owner(host_caller: &Caller, multi_user: bool) -> &str {
-    if multi_user {
-        return STORE_PRINCIPAL;
-    }
-    let p = host_caller.principal.trim();
-    if p == STORE_PRINCIPAL || p == OWNER_PRINCIPAL {
-        p
-    } else {
-        OWNER_PRINCIPAL
-    }
-}
-
-#[cfg(test)]
 pub(crate) fn load_effective_merge_state(
     store: &dyn StoreBackend,
     primary_id: &str,
-) -> Result<(MergeTrainState, u64), ControlError> {
-    let multi_user = is_effective_multi_user_backend(store).map_err(ControlError::Internal)?;
-    load_effective_merge_state_with_mode(store, primary_id, multi_user)
-}
-
-pub(crate) fn load_effective_merge_state_with_mode(
-    store: &dyn StoreBackend,
-    primary_id: &str,
-    multi_user: bool,
 ) -> Result<(MergeTrainState, u64), ControlError> {
     let node = store.node_get(primary_id).map_err(ControlError::Internal)?;
     let (mut st, ver, primary_updated_at) = match node {
@@ -1626,12 +1557,7 @@ pub(crate) fn load_effective_merge_state_with_mode(
     };
     // Preserve newer daemon telemetry (`next_batch_seq`, `active_prep`, errors/backoff) from
     // `state:store:*` when primary is `human:owner`, while keeping the higher `control_seq` state.
-    let alt_owners: &[&str] = if multi_user {
-        &[STORE_PRINCIPAL]
-    } else {
-        &[STORE_PRINCIPAL, OWNER_PRINCIPAL]
-    };
-    for &alt_owner in alt_owners {
+    for alt_owner in [STORE_PRINCIPAL] {
         let Ok(alt_id) = format_state_node_id(alt_owner, STATE_MERGE_TRAIN_KEY) else {
             continue;
         };
@@ -1664,19 +1590,9 @@ pub(crate) fn load_effective_merge_state_with_mode(
     Ok((st, ver))
 }
 
-#[cfg(test)]
 pub(crate) fn load_effective_promote_state(
     store: &dyn StoreBackend,
     primary_id: &str,
-) -> Result<(PromoteTrainState, u64), ControlError> {
-    let multi_user = is_effective_multi_user_backend(store).map_err(ControlError::Internal)?;
-    load_effective_promote_state_with_mode(store, primary_id, multi_user)
-}
-
-pub(crate) fn load_effective_promote_state_with_mode(
-    store: &dyn StoreBackend,
-    primary_id: &str,
-    multi_user: bool,
 ) -> Result<(PromoteTrainState, u64), ControlError> {
     let node = store.node_get(primary_id).map_err(ControlError::Internal)?;
     let (mut st, ver, primary_updated_at) = match node {
@@ -1688,12 +1604,7 @@ pub(crate) fn load_effective_promote_state_with_mode(
         ),
         Some(_) | None => (PromoteTrainState::default(), 0, 0),
     };
-    let alt_owners: &[&str] = if multi_user {
-        &[STORE_PRINCIPAL]
-    } else {
-        &[STORE_PRINCIPAL, OWNER_PRINCIPAL]
-    };
-    for &alt_owner in alt_owners {
+    for alt_owner in [STORE_PRINCIPAL] {
         let Ok(alt_id) = format_state_node_id(alt_owner, STATE_PROMOTE_TRAIN_KEY) else {
             continue;
         };
@@ -1768,20 +1679,13 @@ fn exec_train_control(
         ));
     }
 
-    let multi_user = is_effective_multi_user_backend(ctx.store).map_err(ControlError::Internal)?;
-    let state_owner = train_state_owner(ctx.host_caller, multi_user);
-    // State nodes `state:<owner>:*` require the matching namespace owner or internal `"store"`
-    // under `check_state_namespace`; `ctx.actor` has already been verified as human and is recorded
-    // verbatim in `paused_by`, `trace.flywheel_control`, and `receipt.actor`.
-    let state_caller = if ctx.commit_caller.principal == state_owner {
-        ctx.commit_caller.clone()
-    } else if ctx.host_caller.principal == state_owner
-        || ctx.host_caller.principal == STORE_PRINCIPAL
-    {
-        ctx.host_caller.clone()
-    } else {
-        Caller::store()
-    };
+    let state_owner = STORE_PRINCIPAL;
+    // Commit directly as the verified operator (`ctx.commit_caller`) so
+    // `state:store:flywheel.{merge,promote}_train.state` updates pass
+    // `StoreSessionAuth::authorize_commit` over the shared Store RPC socket
+    // without claiming the reserved `store` principal; `ProtectedWrites`
+    // enforces active Store Owner privilege (specs/adr/0001-unified-actors-and-tenancy.md).
+    let state_caller = ctx.commit_caller.clone();
     let tags = normalize_tags(["state", "flywheel"]).map_err(ControlError::Internal)?;
 
     let mut preconds = Vec::new();
@@ -1801,7 +1705,7 @@ fn exec_train_control(
     if lane.includes_submit() {
         let id = format_state_node_id(state_owner, STATE_MERGE_TRAIN_KEY)
             .map_err(ControlError::Internal)?;
-        let (mut st, ver) = load_effective_merge_state_with_mode(ctx.store, &id, multi_user)?;
+        let (mut st, ver) = load_effective_merge_state(ctx.store, &id)?;
         if let Some(expected) = req.expected_version {
             if ver != expected {
                 return Err(ControlError::conflict(
@@ -1885,7 +1789,7 @@ fn exec_train_control(
         ops.push(CommitOp::PutNode {
             id: Some(id.clone()),
             tags: tags.clone(),
-            owner: state_owner.to_string(),
+            owner: state_caller.principal.clone(),
             body,
         });
         touched.push(id);
@@ -1894,7 +1798,7 @@ fn exec_train_control(
     if lane.includes_promote() {
         let id = format_state_node_id(state_owner, STATE_PROMOTE_TRAIN_KEY)
             .map_err(ControlError::Internal)?;
-        let (mut st, ver) = load_effective_promote_state_with_mode(ctx.store, &id, multi_user)?;
+        let (mut st, ver) = load_effective_promote_state(ctx.store, &id)?;
         if let Some(expected) = req.expected_version {
             if ver != expected {
                 return Err(ControlError::conflict(
@@ -1997,7 +1901,7 @@ fn exec_train_control(
         ops.push(CommitOp::PutNode {
             id: Some(id.clone()),
             tags: tags.clone(),
-            owner: state_owner.to_string(),
+            owner: state_caller.principal.clone(),
             body,
         });
         touched.push(id);
@@ -2330,7 +2234,6 @@ pub(crate) mod tests {
     #[test]
     fn multi_user_train_state_loads_skip_human_owner_reads() {
         let backing = in_memory_store();
-        backing.set_multi_user(true).expect("set multi_user");
         let (store, human_reads) = GuardedNodeReadBackend::wrap(&backing, true, &[]);
 
         let merge_id = format_state_node_id(STORE_PRINCIPAL, STATE_MERGE_TRAIN_KEY).unwrap();
@@ -2393,15 +2296,8 @@ pub(crate) mod tests {
 
     #[test]
     fn multi_user_pause_train_targets_store_namespace_only() {
-        assert_eq!(train_state_owner(&Caller::new("human:alice"), true), STORE_PRINCIPAL);
-        assert_eq!(train_state_owner(&Caller::store(), true), STORE_PRINCIPAL);
-        assert_eq!(train_state_owner(&Caller::new(OWNER_PRINCIPAL), true), STORE_PRINCIPAL);
-        assert_eq!(train_state_owner(&Caller::new("human:alice"), false), OWNER_PRINCIPAL);
-        assert_eq!(train_state_owner(&Caller::store(), false), STORE_PRINCIPAL);
-        assert_eq!(train_state_owner(&Caller::new(OWNER_PRINCIPAL), false), OWNER_PRINCIPAL);
-
         let backing = in_memory_store();
-        backing.set_multi_user(true).expect("set multi_user");
+        backing.seed_owner("human:alice").unwrap();
         let (store, human_reads) = GuardedNodeReadBackend::wrap(&backing, true, &[]);
 
         let cfg = FlywheelConfig::default();
@@ -2510,25 +2406,13 @@ pub(crate) mod tests {
     #[test]
     fn train_state_loads_fail_closed_on_meta_or_store_state_errors() {
         let backing = in_memory_store();
-        backing.set_multi_user(true).expect("set multi_user");
         let merge_id = format_state_node_id(STORE_PRINCIPAL, STATE_MERGE_TRAIN_KEY).unwrap();
         let promote_id = format_state_node_id(STORE_PRINCIPAL, STATE_PROMOTE_TRAIN_KEY).unwrap();
 
+        // ADR 0001: store:meta is no longer read for train state loads.
         let (meta_denied, _) = GuardedNodeReadBackend::wrap(&backing, false, &["store:meta"]);
-        let err_m = load_effective_merge_state(meta_denied.as_hooked_backend().as_ref(), &merge_id).unwrap_err();
-        assert!(err_m.to_string().contains("E_PERMISSION_DENIED"), "{err_m}");
-        let err_p = load_effective_promote_state(meta_denied.as_hooked_backend().as_ref(), &promote_id).unwrap_err();
-        assert!(err_p.to_string().contains("E_PERMISSION_DENIED"), "{err_p}");
-        let err_ctrl = handle_control_rpc(
-            meta_denied.as_hooked_backend().as_ref(),
-            &Caller::new("human:alice"),
-            false,
-            &FlywheelConfig::default(),
-            &pause_train_req(TrainLane::Submit),
-            &BTreeMap::new(),
-        )
-        .unwrap_err();
-        assert!(err_ctrl.to_string().contains("E_PERMISSION_DENIED"), "{err_ctrl}");
+        assert!(load_effective_merge_state(meta_denied.as_hooked_backend().as_ref(), &merge_id).is_ok());
+        assert!(load_effective_promote_state(meta_denied.as_hooked_backend().as_ref(), &promote_id).is_ok());
 
         let (state_denied, _) =
             GuardedNodeReadBackend::wrap(&backing, true, &[&merge_id, &promote_id]);
@@ -2543,436 +2427,6 @@ pub(crate) mod tests {
         req.action = action;
         req.lane = None;
         req
-    }
-
-    fn seed_owner_and_store_control_fixtures(backing: &Store) {
-        let owner_pause_id =
-            format_state_node_id(OWNER_PRINCIPAL, DEFAULT_DISPATCH_PAUSE_KEY).unwrap();
-        let owner_merge_id = format_state_node_id(OWNER_PRINCIPAL, STATE_MERGE_TRAIN_KEY).unwrap();
-        let owner_promote_id =
-            format_state_node_id(OWNER_PRINCIPAL, STATE_PROMOTE_TRAIN_KEY).unwrap();
-        let owner_ledger_id =
-            format_state_node_id(OWNER_PRINCIPAL, DEFAULT_DISPATCH_STATE_KEY).unwrap();
-        backing
-            .commit_as(
-                &Caller::new(OWNER_PRINCIPAL),
-                &[],
-                &[
-                    CommitOp::PutNode {
-                        id: Some(owner_pause_id),
-                        tags: vec!["state".into()],
-                        owner: OWNER_PRINCIPAL.into(),
-                        body: json!({ "paused": true, "reason": "legacy-owner" }),
-                    },
-                    CommitOp::PutNode {
-                        id: Some(owner_merge_id),
-                        tags: vec!["state".into(), "flywheel".into()],
-                        owner: OWNER_PRINCIPAL.into(),
-                        body: serde_json::to_value(MergeTrainState {
-                            paused: true,
-                            next_batch_seq: 99,
-                            control_seq: 50,
-                            ..MergeTrainState::default()
-                        })
-                        .unwrap(),
-                    },
-                    CommitOp::PutNode {
-                        id: Some(owner_promote_id),
-                        tags: vec!["state".into(), "flywheel".into()],
-                        owner: OWNER_PRINCIPAL.into(),
-                        body: serde_json::to_value(PromoteTrainState {
-                            paused: true,
-                            last_promoted_rev: 999,
-                            control_seq: 40,
-                            ..PromoteTrainState::default()
-                        })
-                        .unwrap(),
-                    },
-                    CommitOp::PutNode {
-                        id: Some(owner_ledger_id),
-                        tags: vec!["state".into()],
-                        owner: OWNER_PRINCIPAL.into(),
-                        body: json!({
-                            "tasks": {
-                                "t-owner": {
-                                    "parked": true,
-                                    "consumed_circuit_reset_ms": 500,
-                                    "last_unpark_epoch": 9
-                                },
-                                "t-shared": {
-                                    "parked": true,
-                                    "consumed_circuit_reset_ms": 800,
-                                    "last_unpark_epoch": 7
-                                }
-                            }
-                        }),
-                    },
-                ],
-            )
-            .expect("seed owner control fixtures");
-
-        let store_merge_id = format_state_node_id(STORE_PRINCIPAL, STATE_MERGE_TRAIN_KEY).unwrap();
-        let store_promote_id =
-            format_state_node_id(STORE_PRINCIPAL, STATE_PROMOTE_TRAIN_KEY).unwrap();
-        let store_ledger_id =
-            format_state_node_id(STORE_PRINCIPAL, DEFAULT_DISPATCH_STATE_KEY).unwrap();
-        backing
-            .commit_as(
-                &Caller::store(),
-                &[],
-                &[
-                    CommitOp::PutNode {
-                        id: Some(store_merge_id),
-                        tags: vec!["state".into(), "flywheel".into()],
-                        owner: STORE_PRINCIPAL.into(),
-                        body: serde_json::to_value(MergeTrainState {
-                            paused: false,
-                            next_batch_seq: 7,
-                            control_seq: 1,
-                            ..MergeTrainState::default()
-                        })
-                        .unwrap(),
-                    },
-                    CommitOp::PutNode {
-                        id: Some(store_promote_id),
-                        tags: vec!["state".into(), "flywheel".into()],
-                        owner: STORE_PRINCIPAL.into(),
-                        body: serde_json::to_value(PromoteTrainState {
-                            paused: false,
-                            last_promoted_rev: 42,
-                            control_seq: 1,
-                            ..PromoteTrainState::default()
-                        })
-                        .unwrap(),
-                    },
-                    CommitOp::PutNode {
-                        id: Some(store_ledger_id),
-                        tags: vec!["state".into()],
-                        owner: STORE_PRINCIPAL.into(),
-                        body: json!({
-                            "tasks": {
-                                "t-store": {
-                                    "parked": true,
-                                    "consumed_circuit_reset_ms": 100,
-                                    "last_unpark_epoch": 2
-                                },
-                                "t-shared": {
-                                    "parked": false,
-                                    "consumed_circuit_reset_ms": 200,
-                                    "last_unpark_epoch": 3
-                                }
-                            }
-                        }),
-                    },
-                ],
-            )
-            .expect("seed store control fixtures");
-    }
-
-    fn expected_store_only_ledger() -> BTreeMap<String, LedgerParkSnapshot> {
-        BTreeMap::from([
-            (
-                "t-shared".into(),
-                LedgerParkSnapshot {
-                    parked: false,
-                    consumed_circuit_reset_ms: Some(200),
-                    last_unpark_epoch: 3,
-                },
-            ),
-            (
-                "t-store".into(),
-                LedgerParkSnapshot {
-                    parked: true,
-                    consumed_circuit_reset_ms: Some(100),
-                    last_unpark_epoch: 2,
-                },
-            ),
-        ])
-    }
-
-    #[test]
-    fn store_members_only_control_and_ledger_skip_human_owner_and_probe_once() {
-        let backing = in_memory_store();
-        seed_owner_and_store_control_fixtures(&backing);
-        put_store_member(&backing, "human:alice", "owner", "active");
-        assert_eq!(backing.is_multi_user(), Ok(false));
-
-        let owner_pause_id =
-            format_state_node_id(OWNER_PRINCIPAL, DEFAULT_DISPATCH_PAUSE_KEY).unwrap();
-        let owner_merge_id = format_state_node_id(OWNER_PRINCIPAL, STATE_MERGE_TRAIN_KEY).unwrap();
-        let owner_promote_id =
-            format_state_node_id(OWNER_PRINCIPAL, STATE_PROMOTE_TRAIN_KEY).unwrap();
-        let store_merge_id = format_state_node_id(STORE_PRINCIPAL, STATE_MERGE_TRAIN_KEY).unwrap();
-        let store_promote_id =
-            format_state_node_id(STORE_PRINCIPAL, STATE_PROMOTE_TRAIN_KEY).unwrap();
-
-        let (store, counts, _) =
-            GuardedNodeReadBackend::wrap_tracked(&backing, true, &[], false, false);
-
-        counts.reset();
-        let (m, mv) = load_effective_merge_state(store.as_hooked_backend().as_ref(), &store_merge_id).unwrap();
-        assert_eq!((mv, m.paused, m.next_batch_seq, m.control_seq), (1, false, 7, 1));
-        assert_eq!(counts.human_state_reads.load(Ordering::SeqCst), 0);
-        assert_eq!(counts.members_queries.load(Ordering::SeqCst), 1);
-
-        counts.reset();
-        let (p, pv) = load_effective_promote_state(store.as_hooked_backend().as_ref(), &store_promote_id).unwrap();
-        assert_eq!((pv, p.paused, p.last_promoted_rev, p.control_seq), (1, false, 42, 1));
-        assert_eq!(counts.human_state_reads.load(Ordering::SeqCst), 0);
-        assert_eq!(counts.members_queries.load(Ordering::SeqCst), 1);
-
-        counts.reset();
-        let ledger = load_ledger_park_snapshots(store.as_hooked_backend().as_ref());
-        assert_eq!(ledger, expected_store_only_ledger());
-        assert_eq!(counts.human_state_reads.load(Ordering::SeqCst), 0);
-        assert_eq!(counts.members_queries.load(Ordering::SeqCst), 1);
-
-        let cfg = FlywheelConfig::default();
-        let alice = Caller::new("human:alice");
-
-        counts.reset();
-        let (train_resp, _) = handle_control_rpc(
-            store.as_hooked_backend().as_ref(),
-            &alice,
-            false,
-            &cfg,
-            &pause_train_req(TrainLane::Both),
-            &ledger,
-        )
-        .expect("pause_train both on store_members-only store");
-        assert!(train_resp.ok);
-        assert_eq!(
-            train_resp.receipt.touched_ids,
-            vec![store_merge_id.clone(), store_promote_id.clone()]
-        );
-        assert_eq!(counts.members_queries.load(Ordering::SeqCst), 1);
-        assert_eq!(counts.human_state_reads.load(Ordering::SeqCst), 0);
-        assert_eq!(counts.human_state_writes.load(Ordering::SeqCst), 0);
-        assert_eq!(counts.ddl_calls.load(Ordering::SeqCst), 0);
-
-        let sm = backing.node_get(&store_merge_id).unwrap().unwrap();
-        assert_eq!(sm.version, 2);
-        assert_eq!(sm.body["paused"], true);
-        assert_eq!(sm.body["next_batch_seq"], 7);
-        assert_eq!(sm.body["control_seq"], 2);
-        let sp = backing.node_get(&store_promote_id).unwrap().unwrap();
-        assert_eq!(sp.version, 2);
-        assert_eq!(sp.body["paused"], true);
-        assert_eq!(sp.body["last_promoted_rev"], 42);
-        assert_eq!(sp.body["control_seq"], 2);
-        assert_eq!(backing.node_get(&owner_merge_id).unwrap().unwrap().version, 1);
-        assert_eq!(backing.node_get(&owner_promote_id).unwrap().unwrap().version, 1);
-
-        // Dispatch control on an unhooked handle (and then hooked) must neither read nor delete
-        // legacy `state:human:owner:swarm.task_dispatch.pause`.
-        let (unhooked, ucounts, _) =
-            GuardedNodeReadBackend::wrap_tracked(&backing, true, &[], false, true);
-        let (resume_resp, _) = handle_control_rpc(
-            unhooked.as_hooked_backend().as_ref(),
-            &alice,
-            false,
-            &cfg,
-            &dispatch_req(ControlAction::ResumeDispatch),
-            &ledger,
-        )
-        .expect("resume_dispatch on store_members-only unhooked store");
-        assert!(resume_resp.ok);
-        assert!(!resume_resp.changed, "must ignore legacy owner pause");
-        assert_eq!(ucounts.members_queries.load(Ordering::SeqCst), 1);
-        assert_eq!(ucounts.human_state_reads.load(Ordering::SeqCst), 0);
-        assert_eq!(ucounts.human_state_writes.load(Ordering::SeqCst), 0);
-        assert_eq!(ucounts.ddl_calls.load(Ordering::SeqCst), 0);
-
-        counts.reset();
-        let (pause_resp, _) = handle_control_rpc(
-            store.as_hooked_backend().as_ref(),
-            &alice,
-            false,
-            &cfg,
-            &dispatch_req(ControlAction::PauseDispatch),
-            &ledger,
-        )
-        .expect("pause_dispatch on store_members-only hooked store");
-        assert!(pause_resp.ok && pause_resp.changed);
-        assert_eq!(counts.members_queries.load(Ordering::SeqCst), 1);
-        assert_eq!(counts.human_state_reads.load(Ordering::SeqCst), 0);
-        assert_eq!(counts.human_state_writes.load(Ordering::SeqCst), 0);
-        let policy = backing.node_get(POLICY_TASK_DISPATCH_PAUSE_ID).unwrap().unwrap();
-        assert_eq!(policy.body["paused"], true);
-        let legacy = backing.node_get(&owner_pause_id).unwrap().unwrap();
-        assert!(!legacy.deleted);
-        assert_eq!(legacy.version, 1);
-        assert_eq!(legacy.body["reason"], "legacy-owner");
-    }
-
-    #[test]
-    fn control_and_ledger_fail_closed_on_restricted_store_members_and_short_circuit_on_meta() {
-        let backing = in_memory_store();
-        seed_owner_and_store_control_fixtures(&backing);
-        let store_merge_id = format_state_node_id(STORE_PRINCIPAL, STATE_MERGE_TRAIN_KEY).unwrap();
-        let store_promote_id =
-            format_state_node_id(STORE_PRINCIPAL, STATE_PROMOTE_TRAIN_KEY).unwrap();
-        let cfg = FlywheelConfig::default();
-        let alice = Caller::new("human:alice");
-        let empty_ledger = BTreeMap::new();
-
-        // Leave `deny_human_state = false` so any accidental read is caught by the counter and
-        // cannot mask a missing `store_members` error.
-        let (denied, counts, _) =
-            GuardedNodeReadBackend::wrap_tracked(&backing, false, &[], true, true);
-        for err in [
-            load_effective_merge_state(denied.as_hooked_backend().as_ref(), &store_merge_id).unwrap_err(),
-            load_effective_promote_state(denied.as_hooked_backend().as_ref(), &store_promote_id).unwrap_err(),
-            handle_control_rpc(
-                denied.as_hooked_backend().as_ref(),
-                &alice,
-                false,
-                &cfg,
-                &pause_train_req(TrainLane::Both),
-                &empty_ledger,
-            )
-            .unwrap_err(),
-            handle_control_rpc(
-                denied.as_hooked_backend().as_ref(),
-                &alice,
-                false,
-                &cfg,
-                &dispatch_req(ControlAction::PauseDispatch),
-                &empty_ledger,
-            )
-            .unwrap_err(),
-        ] {
-            assert!(err.to_string().contains("E_PERMISSION_DENIED"), "{err}");
-        }
-        assert_eq!(load_ledger_park_snapshots(denied.as_hooked_backend().as_ref()), expected_store_only_ledger());
-        assert_eq!(counts.human_state_reads.load(Ordering::SeqCst), 0);
-        assert_eq!(counts.human_state_writes.load(Ordering::SeqCst), 0);
-        assert_eq!(counts.ddl_calls.load(Ordering::SeqCst), 0);
-        assert!(backing.node_get(POLICY_TASK_DISPATCH_PAUSE_ID).unwrap().is_none());
-
-        let (meta_denied, meta_counts, _) =
-            GuardedNodeReadBackend::wrap_tracked(&backing, false, &["store:meta"], false, true);
-        assert_eq!(load_ledger_park_snapshots(meta_denied.as_hooked_backend().as_ref()), expected_store_only_ledger());
-        assert_eq!(meta_counts.human_state_reads.load(Ordering::SeqCst), 0);
-
-        // `store:meta` MultiUser short-circuits without querying `store_members`.
-        backing.set_multi_user(true).unwrap();
-        counts.reset();
-        assert_eq!(load_effective_merge_state(denied.as_hooked_backend().as_ref(), &store_merge_id).unwrap().0.next_batch_seq, 7);
-        assert_eq!(
-            load_effective_promote_state(denied.as_hooked_backend().as_ref(), &store_promote_id).unwrap().0.last_promoted_rev,
-            42
-        );
-        assert_eq!(load_ledger_park_snapshots(denied.as_hooked_backend().as_ref()), expected_store_only_ledger());
-        let (train_resp, _) = handle_control_rpc(
-            denied.as_hooked_backend().as_ref(),
-            &alice,
-            false,
-            &cfg,
-            &pause_train_req(TrainLane::Both),
-            &empty_ledger,
-        )
-        .unwrap();
-        assert_eq!(train_resp.receipt.touched_ids, vec![store_merge_id, store_promote_id]);
-        let (disp_resp, _) = handle_control_rpc(
-            denied.as_hooked_backend().as_ref(),
-            &alice,
-            false,
-            &cfg,
-            &dispatch_req(ControlAction::PauseDispatch),
-            &empty_ledger,
-        )
-        .unwrap();
-        assert!(disp_resp.ok);
-        assert_eq!(counts.members_queries.load(Ordering::SeqCst), 0);
-        assert_eq!(counts.human_state_reads.load(Ordering::SeqCst), 0);
-        assert_eq!(counts.human_state_writes.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn single_user_control_and_ledger_parity_absent_and_empty_store_members() {
-        let expected_merged = BTreeMap::from([
-            (
-                "t-owner".into(),
-                LedgerParkSnapshot {
-                    parked: true,
-                    consumed_circuit_reset_ms: Some(500),
-                    last_unpark_epoch: 9,
-                },
-            ),
-            (
-                "t-shared".into(),
-                LedgerParkSnapshot {
-                    parked: true,
-                    consumed_circuit_reset_ms: Some(800),
-                    last_unpark_epoch: 7,
-                },
-            ),
-            (
-                "t-store".into(),
-                LedgerParkSnapshot {
-                    parked: true,
-                    consumed_circuit_reset_ms: Some(100),
-                    last_unpark_epoch: 2,
-                },
-            ),
-        ]);
-        let owner_pause_id =
-            format_state_node_id(OWNER_PRINCIPAL, DEFAULT_DISPATCH_PAUSE_KEY).unwrap();
-        let owner_merge_id = format_state_node_id(OWNER_PRINCIPAL, STATE_MERGE_TRAIN_KEY).unwrap();
-        let owner_promote_id =
-            format_state_node_id(OWNER_PRINCIPAL, STATE_PROMOTE_TRAIN_KEY).unwrap();
-        let cfg = FlywheelConfig::default();
-
-        for (create_empty, caller_id) in [(false, OWNER_PRINCIPAL), (true, "human:alice")] {
-            let backing = in_memory_store();
-            seed_owner_and_store_control_fixtures(&backing);
-            if create_empty {
-                ensure_store_members_table(&backing);
-            }
-            let (store, counts, _) =
-                GuardedNodeReadBackend::wrap_tracked(&backing, false, &[], false, false);
-            let caller = Caller::new(caller_id);
-
-            let ledger = load_ledger_park_snapshots(store.as_hooked_backend().as_ref());
-            assert_eq!(ledger, expected_merged, "create_empty={create_empty}");
-
-            let (train_resp, _) = handle_control_rpc(
-                store.as_hooked_backend().as_ref(),
-                &caller,
-                false,
-                &cfg,
-                &pause_train_req(TrainLane::Both),
-                &ledger,
-            )
-            .unwrap();
-            assert_eq!(
-                train_resp.receipt.touched_ids,
-                vec![owner_merge_id.clone(), owner_promote_id.clone()]
-            );
-            assert_eq!(backing.node_get(&owner_merge_id).unwrap().unwrap().version, 2);
-            assert_eq!(backing.node_get(&owner_promote_id).unwrap().unwrap().version, 2);
-
-            let (resume_resp, _) = handle_control_rpc(
-                store.as_hooked_backend().as_ref(),
-                &caller,
-                false,
-                &cfg,
-                &dispatch_req(ControlAction::ResumeDispatch),
-                &ledger,
-            )
-            .unwrap();
-            assert!(resume_resp.changed, "create_empty={create_empty}");
-            assert!(
-                backing.node_get(&owner_pause_id).unwrap().is_none_or(|n| n.deleted),
-                "legacy pause should be cleaned up (create_empty={create_empty})"
-            );
-            assert_eq!(
-                backing.node_get(POLICY_TASK_DISPATCH_PAUSE_ID).unwrap().unwrap().body["paused"],
-                false
-            );
-            assert_eq!(counts.ddl_calls.load(Ordering::SeqCst), 0);
-        }
     }
 
     #[test]

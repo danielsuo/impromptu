@@ -3289,7 +3289,8 @@ fn cycle_time_remote_traces_edge_cases_isolation_confinement_wal_caps_and_resili
         distributed: true,
         ..Default::default()
     }));
-    multi_user_store.set_multi_user(true).expect("set multi_user");
+    multi_user_store.seed_owner("human:alice").unwrap();
+    multi_user_store.seed_owner("human:bob").unwrap();
     let mu_rep = evaluate_cycle_time_health_with_remote_traces(
         &multi_user_store,
         None,
@@ -3312,7 +3313,7 @@ fn cycle_time_remote_traces_edge_cases_isolation_confinement_wal_caps_and_resili
     // Edge case 1b: Tenancy check error (Err(_)) fails closed without reading sidecars.
     let err_tenancy_store = Store::from_backend_unhooked(Arc::new(FlexibleRemoteBackend {
         distributed: true,
-        fail_meta_read: true,
+        fail_members_read: true,
         ..Default::default()
     }));
     let err_rep = evaluate_cycle_time_health_with_remote_traces(
@@ -3669,17 +3670,30 @@ fn cycle_time_traces_gate_on_effective_multi_user_and_memoize_probe() {
             .commit_with_meta(
                 STORE_PRINCIPAL,
                 &[],
-                &[CommitOp::TablePut {
-                    table: "store_members".into(),
-                    pk: SqlVal::Text("human:alice".into()),
-                    values: BTreeMap::from([
-                        ("principal".into(), SqlVal::Text("human:alice".into())),
-                        ("role".into(), SqlVal::Text("owner".into())),
-                        ("status".into(), SqlVal::Text("active".into())),
-                    ]),
-                    actor: STORE_PRINCIPAL.into(),
-                    silent: false,
-                }],
+                &[
+                    CommitOp::TablePut {
+                        table: "store_members".into(),
+                        pk: SqlVal::Text("human:alice".into()),
+                        values: BTreeMap::from([
+                            ("principal".into(), SqlVal::Text("human:alice".into())),
+                            ("role".into(), SqlVal::Text("owner".into())),
+                            ("status".into(), SqlVal::Text("active".into())),
+                        ]),
+                        actor: STORE_PRINCIPAL.into(),
+                        silent: false,
+                    },
+                    CommitOp::TablePut {
+                        table: "store_members".into(),
+                        pk: SqlVal::Text("human:bob".into()),
+                        values: BTreeMap::from([
+                            ("principal".into(), SqlVal::Text("human:bob".into())),
+                            ("role".into(), SqlVal::Text("member".into())),
+                            ("status".into(), SqlVal::Text("active".into())),
+                        ]),
+                        actor: STORE_PRINCIPAL.into(),
+                        silent: false,
+                    },
+                ],
                 &CommitMeta::default(),
             )
             .expect("seed store_members row");
@@ -3744,7 +3758,6 @@ fn cycle_time_traces_gate_on_effective_multi_user_and_memoize_probe() {
         });
         let populated = Store::from_backend_unhooked(Arc::clone(&populated_be) as _);
         seed_store_member(&populated);
-        assert_eq!(populated.is_multi_user(), Ok(false));
         populated_be.reset_counts();
         let rep =
             evaluate_cycle_time_health_with_remote_traces(&populated, None, &opts, discovery)
@@ -3767,7 +3780,6 @@ fn cycle_time_traces_gate_on_effective_multi_user_and_memoize_probe() {
             ..Default::default()
         });
         let err_store = Store::from_backend_unhooked(Arc::clone(&err_be) as _);
-        assert_eq!(err_store.is_multi_user(), Ok(false));
         err_be.reset_counts();
         let rep =
             evaluate_cycle_time_health_with_remote_traces(&err_store, None, &opts, discovery)
@@ -3793,7 +3805,6 @@ fn cycle_time_traces_gate_on_effective_multi_user_and_memoize_probe() {
             if ensure_empty {
                 ensure_store_members(&su_store);
             }
-            assert_eq!(su_store.is_multi_user(), Ok(false));
             su_be.reset_counts();
             let rep =
                 evaluate_cycle_time_health_with_remote_traces(&su_store, None, &opts, discovery)
@@ -3851,7 +3862,6 @@ fn cycle_time_traces_gate_on_effective_multi_user_and_memoize_probe() {
         if ensure_empty {
             ensure_store_members(&su_store);
         }
-        assert_eq!(su_store.is_multi_user(), Ok(false));
         su_be.reset_counts();
         let rep = evaluate_cycle_time_health_with_remote_traces(&su_store, None, &opts, discovery)
             .expect("local single-user eval");
@@ -3887,7 +3897,6 @@ fn cycle_time_traces_gate_on_effective_multi_user_and_memoize_probe() {
             if populate {
                 seed_store_member(&store);
             }
-            assert_eq!(store.is_multi_user(), Ok(false));
             be.reset_counts();
             let rep =
                 evaluate_cycle_time_health_with_remote_traces(&store, None, &opts, discovery)
@@ -3900,7 +3909,7 @@ fn cycle_time_traces_gate_on_effective_multi_user_and_memoize_probe() {
             if share.is_some()
                 || !note.contains(expected_note)
                 || open_n != 1
-                || meta_n != 1
+                || meta_n != 0
                 || mem_n != 1
             {
                 failures.push(format!(

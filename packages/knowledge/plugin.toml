@@ -57,13 +57,6 @@ maximum = 15
 default = 15
 description = "Maximum shared decisions injected per startup snapshot or Turn 2+ delta."
 
-[groups.config_schema.properties.provenance_mode]
-oneOf = [
-    { type = "string", enum = ["single_user", "multi_user"] },
-    { type = "null" },
-]
-description = "Trusted instruction-provenance mode (falls back to [plugins.rbac.tenancy] when unset)."
-
 [groups.config_schema.properties.owners]
 type = "array"
 default = []

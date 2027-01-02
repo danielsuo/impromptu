@@ -8,6 +8,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, OriginalUri, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
+use impromptu_core::pkg::runtime::is_loopback_host;
 use reqwest::Url;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
@@ -232,6 +233,16 @@ pub(super) async fn proxy_to_store(
             }
         }
     }
+    // Keep untrusted spoofable `x-forwarded-*`/`forwarded` values stripped above,
+    // while unconditionally stamping RFC 9110 `Via` after hop-by-hop filtering
+    // whenever ingress is not direct, unforwarded loopback so an upstream
+    // `store_http` with `loopback_auto_bearer(true)` always fails closed (even
+    // if the client sent `Connection: via` or `Connection: x-forwarded-for`).
+    if !is_direct_unforwarded_loopback_ingress(is_ts_unix_peer, peer_ip, &parts.headers)
+        && !out_hdrs.contains_key(header::VIA)
+    {
+        out_hdrs.insert(header::VIA, HeaderValue::from_static("1.1 imp-static-host"));
+    }
     #[cfg(unix)]
     let client = if let Some(bridge) = ts_bridge {
         let mut tok_hv = HeaderValue::from_str(bridge.bridge_token.as_str())
@@ -419,6 +430,40 @@ fn decode_ascii_pct(raw: &str) -> String {
 fn is_blob_proxy_path(raw_rest: &str) -> bool {
     let decoded = decode_ascii_pct(raw_rest);
     decoded.starts_with("api/v1/blobs/") || decoded.starts_with("api/blobs/")
+}
+
+fn has_ingress_forwarding_or_proxy_header(headers: &HeaderMap) -> bool {
+    headers.keys().any(|k| {
+        let n = k.as_str();
+        n.starts_with("x-forwarded-")
+            || n.starts_with("tailscale-")
+            || matches!(
+                n,
+                "forwarded"
+                    | "x-real-ip"
+                    | "via"
+                    | "x-remote-user"
+                    | "remote-user"
+                    | "x-auth-request-user"
+                    | "x-auth-request-email"
+            )
+    })
+}
+
+fn is_direct_unforwarded_loopback_ingress(
+    is_ts_unix_peer: bool,
+    peer_ip: Option<IpAddr>,
+    headers: &HeaderMap,
+) -> bool {
+    if is_ts_unix_peer
+        || !peer_ip.is_some_and(|ip| ip.to_canonical().is_loopback())
+        || has_ingress_forwarding_or_proxy_header(headers)
+    {
+        return false;
+    }
+    single_header_str(headers, header::HOST.as_str())
+        .and_then(authority_host)
+        .is_some_and(|h| is_loopback_host(&h))
 }
 
 fn is_trusted_loopback_proxy(peer_ip: Option<IpAddr>, trusted: &[IpCidr]) -> bool {

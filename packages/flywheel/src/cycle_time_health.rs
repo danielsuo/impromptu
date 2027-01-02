@@ -36,7 +36,7 @@ use crate::promote_train::{task_status, EVENT_TASK_PROMOTED};
 use impromptu_core::plugin::{CORE_PLUGIN_RPC_VERSION, METHOD_PLUGIN_HELLO};
 use impromptu_core::rpc::RpcPeer;
 use impromptu_core::state::{
-    epoch_now_ms, is_effective_multi_user_backend, is_remote_backend_origin,
+    epoch_now_ms, inspect_sovereign_roster, is_remote_backend_origin,
     is_remote_origin_target, is_remote_store_target, opt_trimmed, redact_uri_passwords_in_text,
     resolve_store_sidecar_path_with, Caller, ColSpec, ColType, EventFilter, EventQuery, Filter,
     FilterOp, NodeQuery, OrderBy, PluginStoreHost, RowData, SqlVal, StoreBackend, StoreBackendExt,
@@ -2115,10 +2115,10 @@ fn collect_traces_store(
         now_ms,
         opts,
     };
-    let effective_multi_user = std::cell::OnceCell::new();
-    let is_multi_user = || {
-        effective_multi_user
-            .get_or_init(|| is_effective_multi_user_backend(store))
+    let effective_shared = std::cell::OnceCell::new();
+    let is_shared = || {
+        effective_shared
+            .get_or_init(|| inspect_sovereign_roster(store).map(|r| r.is_shared()))
             .as_ref()
             .copied()
     };
@@ -2126,7 +2126,7 @@ fn collect_traces_store(
         let is_remote = is_remote_store_target(&store_path.to_string_lossy());
         // Keep local multi-user stores routed through `open_existing_sibling` so Store-layer
         // sibling-DB authorization continues to mediate access.
-        if !is_remote && !is_multi_user().unwrap_or(true) {
+        if !is_remote && !is_shared().unwrap_or(true) {
             let sidecar = resolve_store_sidecar_path(store_path, TRACES_DB_FILENAME);
             if non_symlink_file_meta(&sidecar).is_none() {
                 sample.traces_note = Some("traces.db not present".to_string());
@@ -2139,7 +2139,7 @@ fn collect_traces_store(
     let traces_ref = match open_existing_sibling(store, TRACES_DB_FILENAME) {
         Ok(Some(s)) => s,
         Ok(None) => {
-            match is_multi_user() {
+            match is_shared() {
                 Ok(false) => {
                     let remote_target: Option<String> = match store.path() {
                         Some(p) => {

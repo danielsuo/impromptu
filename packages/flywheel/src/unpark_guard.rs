@@ -61,7 +61,7 @@ enum UnparkCandidate<'a> {
 /// Composable, idempotent [`CommitValidator`] rejecting raw-commit mutations (`PutNode`,
 /// `PatchNode`, or tagging a pre-populated node as `task`/`goal`) to
 /// [`GUARDED_TASK_UNPARK_FIELDS`] unless the caller is an authorized human operator (`Owner` or
-/// `Admin` on `MultiUser`, configured owner or active `human:*` on `SingleUser`).
+/// `Admin`, or an explicitly configured owner when `store_members` is empty).
 ///
 /// Preserving unchanged values across task updates is always permitted.
 #[derive(Clone, Debug, Default)]

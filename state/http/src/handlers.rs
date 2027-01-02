@@ -3,7 +3,7 @@
 //! `*scratch*`, and owner-only admin routes.
 
 use crate::auth::{
-    compose_read_authorizers, is_multi_user_store_meta, AuthContext, AuthScope, AuthTransport,
+    compose_read_authorizers, AuthContext, AuthScope, AuthTransport,
     Principal, PrincipalKind,
 };
 use crate::config::{
@@ -43,7 +43,6 @@ use impromptu_core::state::{
     StoreBackend, StoreExportRequest, StoreRead, StoreReadResult, StoreSyncMeta, TableSpec,
     TaggedPageQuery, MAX_NODE_PUT_INLINE_BODY_BYTES, MAX_SNAPSHOT_READS, STORE_MEMBERS_TABLE,
 };
-use impromptu_store::backend::store_members_is_populated;
 use impromptu_store::{rpc_error_to_commit, simulate_scratch_commit, SessionReadPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -1320,7 +1319,6 @@ async fn execute_authorized_commit_with_directive(
         }
         let scoped = state.scoped_tokens.clone();
         let store_clone = state.store.clone();
-        let server_multi_user = state.server_auth.is_multi_user();
         let caller_principal = caller.principal.clone();
         let dtok_owned = dtok.clone();
         let (issuer_human, _) = run_blocking(move || {
@@ -1332,7 +1330,6 @@ async fn execute_authorized_commit_with_directive(
                 TokenStoreCtx {
                     backend: store_clone.backend().as_ref(),
                     live_store_uid: &live_uid,
-                    server_multi_user,
                 },
                 &caller_principal,
                 &dtok_owned,
@@ -1660,7 +1657,6 @@ pub(crate) async fn handle_tables_ensure(
     let backend = Arc::clone(state.store.backend());
     let scoped_store = auth.scoped_store.clone();
     let identity = auth.identity.clone();
-    let server_mu = state.server_auth.is_multi_user();
     let count = req.tables.len();
     run_blocking(move || {
         if let Some(ref scoped) = scoped_store {
@@ -1673,26 +1669,19 @@ pub(crate) async fn handle_tables_ensure(
                 return Err(ApiError::forbidden());
             }
             if is_store_members && !store_members_checked {
-                let effective_mu = server_mu
-                    || store_members_is_populated(backend.as_ref())
-                        .map_err(|_| ApiError::internal())?
-                    || is_multi_user_store_meta(backend.as_ref())?;
-                if effective_mu {
-                    require_active_owner_or_admin(
-                        backend.as_ref(),
-                        true,
-                        &identity,
-                        "permission denied",
-                        None,
-                    )
-                    .map_err(|e| {
-                        if e.status == StatusCode::FORBIDDEN {
-                            ApiError::forbidden()
-                        } else {
-                            e
-                        }
-                    })?;
-                }
+                require_active_owner_or_admin(
+                    backend.as_ref(),
+                    &identity,
+                    "permission denied",
+                    None,
+                )
+                .map_err(|e| {
+                    if e.status == StatusCode::FORBIDDEN {
+                        ApiError::forbidden()
+                    } else {
+                        e
+                    }
+                })?;
                 store_members_checked = true;
             }
             policy
@@ -1948,7 +1937,7 @@ mod tests {
     fn make_test_state(
         backend: Arc<RecordingRemoteBackend>,
         secret: [u8; 32],
-        multi_user: bool,
+        _multi_user: bool,
     ) -> AppState {
         let store = Store::from_backend_unhooked(backend);
         let uid = store.sync_meta().unwrap().store_uid;
@@ -1959,7 +1948,7 @@ mod tests {
         let invites = InviteStore::in_memory(&uid).unwrap();
         AppState {
             store,
-            server_auth: StoreServerAuth::with_secret(secret, None).with_multi_user(multi_user),
+            server_auth: StoreServerAuth::with_secret(secret, None),
             auth_backend: Arc::new(DigestTokenAuthBackend::new("inst_handlers_ut")),
             device_auth: None,
             scoped_tokens,

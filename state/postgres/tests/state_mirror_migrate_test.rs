@@ -138,6 +138,16 @@ fn pg_ep(be: Arc<PostgresBackend>, uri: &str) -> PostgresMirrorEndpoint {
         })
 }
 
+fn seed_sqlite_owner(path: &Path) {
+    let out = std::process::Command::new(store_bin())
+        .args(["seed-owner", "--dest"])
+        .arg(path)
+        .args(["--owner", DEFAULT_HUMAN_PRINCIPAL])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "seed-owner failed: {}", String::from_utf8_lossy(&out.stderr));
+}
+
 fn open_sqlite_rw(path: &Path) -> Store {
     let be = RpcStoreBackend::connect_stdio(
         &store_bin(),
@@ -625,6 +635,7 @@ fn t_cloud_09_parity_injectivity_and_cross_store_mirror_convergence() {
     let db_path = tmp.path().join("src/store.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
     {
+        seed_sqlite_owner(&db_path);
         let sq = open_sqlite_rw(&db_path);
         seed_rich_store(sq.backend().as_ref());
     }
@@ -655,7 +666,7 @@ fn t_cloud_09_parity_injectivity_and_cross_store_mirror_convergence() {
     assert_eq!(status.counts.deleted_nodes, 1);
     assert_eq!(status.counts.policy_nodes, 1);
     assert_eq!(status.counts.ac_protocol_nodes, 1);
-    assert_eq!(status.counts.tables, 3);
+    assert_eq!(status.counts.tables, 4);
     #[cfg(unix)]
     assert_eq!(file_mode(&run_dir.join(MIRROR_STATE_FILENAME)), 0o600);
 
@@ -1717,6 +1728,7 @@ fn t_cloud_11_fail_closed_auto_rollback_and_all_rollback_modes() {
         let db_path = d.join("store/store.db");
         fs::create_dir_all(db_path.parent().unwrap()).unwrap();
         {
+            seed_sqlite_owner(&db_path);
             let sq = open_sqlite_rw(&db_path);
             sq.backend()
                 .commit_with_meta(
@@ -2109,6 +2121,7 @@ fn t_cloud_r1_safety_and_idempotency_regressions() {
         write_mode(&bad_env, b"IMP_MIRROR_TO_URL=postgres://u:new_pw@tgt:5432/imp\n", 0o600);
 
         let (_sd, src_be) = new_pg("default");
+        impromptu_store::seed_store_owner(src_be.as_ref(), DEFAULT_HUMAN_PRINCIPAL).unwrap();
         let (_td, tgt_be) = new_pg("default");
         let src = pg_ep(Arc::clone(&src_be), "postgres://imp@src/db");
         let tgt = pg_ep(Arc::clone(&tgt_be), "postgres://imp@tgt/db");
@@ -2252,6 +2265,7 @@ fn t_cloud_r1_safety_and_idempotency_regressions() {
         let db_path = d.join("store/store.db");
         fs::create_dir_all(db_path.parent().unwrap()).unwrap();
         {
+            impromptu_store::seed_store_owner_path(&db_path, DEFAULT_HUMAN_PRINCIPAL).unwrap();
             let sq = open_sqlite_rw(&db_path);
             sq.backend()
                 .commit_with_meta(

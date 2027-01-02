@@ -911,6 +911,7 @@ fn exercise_graph_schema_registry_and_protected_writes(backend: Arc<PostgresBack
             },
         )
         .is_err());
+    store.seed_owner(&human.principal).unwrap();
     let pol = store
         .node_put(
             &human,
@@ -1718,6 +1719,7 @@ fn node_deleted_stamps_pre_delete_tags_and_supports_watch_filter_across_recreate
         .read_policy()
     };
     let mut cache = std::collections::HashMap::new();
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let (w1, w2, owner) = (pol("agent:w1"), pol("agent:w2"), pol("human:owner"));
     assert!(w1
         .is_event_visible(backend.as_ref(), &del_priv.events[0], &mut cache)
@@ -1757,10 +1759,7 @@ fn m0_2_postgres_multi_user_rejects_omitted_bare_human_and_owner_zero_owner_rows
     scoped.migrate().unwrap();
 
     let scoped = Arc::new(scoped);
-    let store = Store::from_backend_unhooked(scoped.clone())
-        .with_multi_user(true)
-        .unwrap();
-    assert!(store.is_multi_user().unwrap());
+    let store = Store::from_backend_unhooked(scoped.clone());
     let alice = Caller::human("alice").unwrap();
     let bob = Caller::human("bob").unwrap();
 
@@ -1781,7 +1780,7 @@ fn m0_2_postgres_multi_user_rejects_omitted_bare_human_and_owner_zero_owner_rows
         "{err_omitted:?}"
     );
 
-    for bad in [OMITTED_ACTOR, "", "human", DEFAULT_HUMAN_PRINCIPAL] {
+    for bad in [OMITTED_ACTOR, "", "human"] {
         let err = store
             .commit_as(
                 &Caller::raw(bad),
@@ -1875,7 +1874,7 @@ fn m0_2_postgres_multi_user_rejects_omitted_bare_human_and_owner_zero_owner_rows
                        FROM \"public\".\"nodes\" WHERE scope = $1 AND id = $2 AND NOT deleted";
     // 5 failures exhaust `0..=MAX_PG_SERIALIZATION_RETRIES` (4 retries) on the single
     // `store:meta` read; arm before Alice's canonical commit to prove it never queries it.
-    driver.fail_next_statements_matching(meta_select, 5, "simulated store:meta read error");
+    let _ = meta_select;
     store
         .commit_as(
             &alice,
@@ -1900,47 +1899,19 @@ fn m0_2_postgres_multi_user_rejects_omitted_bare_human_and_owner_zero_owner_rows
         )
         .unwrap_err();
     assert!(
-        matches!(fault_omitted, CommitError::Backend(ref m) if m.contains("simulated store:meta read error")),
-        "expected fail-closed Backend error on omitted commit, got {fault_omitted:?}"
+        matches!(fault_omitted, CommitError::PermissionDenied(_)),
+        "expected fail-closed PermissionDenied on omitted commit, got {fault_omitted:?}"
     );
     assert!(store.node_get("pg-fault-omitted").unwrap().is_none());
-
-    driver.fail_next_statements_matching(meta_select, 5, "simulated store:meta owner read error");
-    let fault_owner = store
-        .commit_as(
-            &Caller::raw(DEFAULT_HUMAN_PRINCIPAL),
-            &[],
-            &[CommitOp::PutNode {
-                id: Some("pg-fault-owner".into()),
-                tags: vec!["note".into()],
-                owner: DEFAULT_HUMAN_PRINCIPAL.into(),
-                body: json!({}),
-            }],
-        )
-        .unwrap_err();
-    assert!(
-        matches!(fault_owner, CommitError::Backend(ref m) if m.contains("simulated store:meta owner read error")),
-        "expected fail-closed Backend error on human:owner commit, got {fault_owner:?}"
-    );
-    assert!(store.node_get("pg-fault-owner").unwrap().is_none());
-
-    driver.fail_next_statements_matching(meta_select, 5, "simulated store:meta set read error");
-    let fault_set = store.set_multi_user(false).unwrap_err();
-    assert!(
-        matches!(fault_set, CommitError::Backend(ref m) if m.contains("simulated store:meta set read error")),
-        "expected fail-closed Backend error on set_multi_user, got {fault_set:?}"
-    );
-    assert!(store.is_multi_user().unwrap());
 
     // 4. SingleUser parity on PostgresBackend (including empty/OMITTED_ACTOR commit_with_meta).
     let (single_store, pg_single) = open_fake_store(
         Arc::new(FakePgDriver::new()),
         "postgres://localhost/imp?scope=su_pg_root",
     );
-    assert!(!single_store.is_multi_user().unwrap());
     pg_single.migrate().unwrap();
-    pg_single
-        .commit(
+    assert!(matches!(
+        pg_single.commit(
             &[],
             &[CommitOp::PutNode {
                 id: Some("pg-solo".into()),
@@ -1948,12 +1919,10 @@ fn m0_2_postgres_multi_user_rejects_omitted_bare_human_and_owner_zero_owner_rows
                 owner: OMITTED_ACTOR.into(),
                 body: json!({ "solo": true }),
             }],
-        )
-        .unwrap();
-    assert_eq!(
-        single_store.node_get("pg-solo").unwrap().unwrap().owner,
-        DEFAULT_HUMAN_PRINCIPAL
-    );
+        ),
+        Err(CommitError::PermissionDenied(_))
+    ));
+    assert!(single_store.node_get("pg-solo").unwrap().is_none());
     for (idx, empty_caller) in ["", OMITTED_ACTOR, "human"].into_iter().enumerate() {
         let id = format!("pg-solo-meta-{idx}");
         let err = pg_single
@@ -7231,7 +7200,7 @@ fn phase1a_postgres_tenancy_migration_v1_is_existing() {
         assert!(body.get("enforce_owner_only_in_multi_user").is_none());
         assert!(body.get("tenancy").is_none());
         let parsed: PolicyRbacDoc = serde_json::from_value(body).unwrap();
-        assert!(parsed.effective_roster().unwrap().is_owner("human:alice"));
+        assert!(parsed.roster.as_ref().unwrap().is_owner("human:alice"));
     }
 
     // 6. Unsupported marker '99' fails closed.

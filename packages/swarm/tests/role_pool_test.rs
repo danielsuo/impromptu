@@ -4633,6 +4633,7 @@ fn role_pool_scoped_register_spec_probe_entry() {
     let principal = cfg["principal"].as_str().unwrap();
     let role = cfg["role"].as_str();
     let store = in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     support::configure_swarm_store(&store);
     if let Some(node) = cfg.get("node").filter(|v| !v.is_null()) {
         let tags: Vec<String> = serde_json::from_value(node["tags"].clone()).unwrap();
@@ -4956,6 +4957,7 @@ workspace_mode = "inherit"
     assert!(roster_agent_list(&store, 120, store.now_ms()).unwrap().is_empty());
 
     // Delete both scoped actors -> late writes produce `0` resurrected nodes; host respawn works.
+    store.seed_owner("human:owner").unwrap();
     for (id, role) in [("worker-tfence", "worker"), ("reviewer-tfence", "reviewer")] {
         assert!(actor_delete(&store, &human_caller(), id).unwrap());
         assert_pool_actor_resists_late_writes(&store, &late_tape, id, role, "tfence", true).await;

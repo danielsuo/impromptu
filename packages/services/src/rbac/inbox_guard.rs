@@ -9,7 +9,7 @@ use impromptu_core::StateFn;
 use impromptu_core::state::{
     apply_json_merge_patch, approval_vote_node_id, canonical_caller_principal,
     compute_effective_eligible, effective_controller_state, evaluate_approval_tally,
-    is_agent_principal, is_human_principal, is_multi_user_state, is_store_principal,
+    is_agent_principal, is_human_principal, is_store_principal,
     normalize_tag, normalize_tags, owned_agent_namespace_owner, resolve_put_node_owner,
     sha256_hex_json, ApprovalPolicy, ApprovalRule, ApprovalTallyOutcome, ApprovalVerdict,
     ApprovalVoteBody, CommitError, CommitOp, CommitPrivilege, CommitProvenance,
@@ -39,7 +39,7 @@ use super::members::{
     caller_commit_meta_for_tenancy, is_store_owner_caller, load_members_from_state, StoreMember,
     StoreMemberRole, StoreMemberStatus, STORE_MEMBERS_TABLE,
 };
-use super::{json_node_has_any_tag, PrincipalRole, TenancyMode};
+use super::{json_node_has_any_tag, PrincipalRole, StoreRoster};
 
 const INBOX_PROMPT_FIELDS: &[&str] = &[
     "input_schema",
@@ -220,7 +220,7 @@ impl HumanActorNodeFlags {
         self.is_guest && !self.is_owner && !self.is_admin
     }
 
-    fn multi_user_tag_role(self) -> (PolicyRole, bool) {
+    fn tag_role(self) -> (PolicyRole, bool) {
         if self.is_owner {
             (PolicyRole::Owner, true)
         } else if self.is_admin {
@@ -326,7 +326,8 @@ pub(super) fn fold_approver_role(
 pub(super) fn member_approver_role(m: &StoreMember) -> Result<(PolicyRole, bool), String> {
     let status = m.parsed_status()?;
     let role = m.parsed_role()?;
-    if m.principal.trim().eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+    let mp = m.principal.trim();
+    if (mp.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) && mp != DEFAULT_HUMAN_PRINCIPAL)
         || status != StoreMemberStatus::Active
         || role == StoreMemberRole::Guest
     {
@@ -337,18 +338,20 @@ pub(super) fn member_approver_role(m: &StoreMember) -> Result<(PolicyRole, bool)
 
 pub(super) fn fallback_approver_role(
     clean: &str,
-    tenancy: Option<&TenancyMode>,
+    tenancy: Option<&StoreRoster>,
     is_mu: bool,
     flags: HumanActorNodeFlags,
 ) -> (PolicyRole, bool) {
-    if flags.blocked || (is_mu && clean.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)) {
+    if flags.blocked
+        || (clean.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+            && clean != DEFAULT_HUMAN_PRINCIPAL)
+    {
         return (PolicyRole::Guest, false);
     }
+    let _ = is_mu;
     match tenancy {
-        Some(TenancyMode::MultiUser { owners, members }) => {
-            if clean.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
-                (PolicyRole::Guest, false)
-            } else if owners.iter().any(|o| o.trim().eq_ignore_ascii_case(clean)) {
+        Some(StoreRoster { owners, members }) => {
+            if owners.iter().any(|o| o.trim().eq_ignore_ascii_case(clean)) {
                 (PolicyRole::Owner, true)
             } else if let Some(r) = members
                 .iter()
@@ -365,21 +368,8 @@ pub(super) fn fallback_approver_role(
                 (PolicyRole::Guest, false)
             }
         }
-        Some(TenancyMode::SingleUser { owner }) => {
-            if !owner.trim().eq_ignore_ascii_case(clean) {
-                (PolicyRole::Guest, false)
-            } else if is_mu {
-                if flags.is_guest_only() {
-                    (PolicyRole::Guest, false)
-                } else {
-                    (PolicyRole::Member, true)
-                }
-            } else {
-                (PolicyRole::Owner, true)
-            }
-        }
-        None if is_mu => flags.multi_user_tag_role(),
-        None => (PolicyRole::Owner, true),
+        None if clean.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) => (PolicyRole::Guest, false),
+        None => flags.tag_role(),
     }
 }
 
@@ -437,7 +427,7 @@ pub(super) fn requires_non_empty_eligible(
 pub(super) fn build_effective_eligible(
     policy: &ApprovalPolicy,
     member_rows: &[StoreMember],
-    tenancy: Option<&TenancyMode>,
+    tenancy: Option<&StoreRoster>,
     proposed_ctrl: Option<&str>,
     is_mu: bool,
 ) -> Result<Vec<String>, String> {
@@ -459,7 +449,7 @@ pub(super) fn build_effective_eligible(
             }
         }
     } else if fill_from_roster {
-        if let Some(TenancyMode::MultiUser { owners, members }) = tenancy {
+        if let Some(StoreRoster { owners, members }) = tenancy {
             for o in owners {
                 candidates.push(o.trim().to_ascii_lowercase());
             }
@@ -477,9 +467,10 @@ pub(super) fn build_effective_eligible(
             }
         }
     }
-    if is_mu {
-        candidates.retain(|c| !c.trim().eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL));
-    }
+    candidates.retain(|c| {
+        let t = c.trim();
+        !(t.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) && t != DEFAULT_HUMAN_PRINCIPAL)
+    });
     Ok(compute_effective_eligible(&candidates, proposed_ctrl, is_mu))
 }
 
@@ -626,17 +617,12 @@ fn is_computer_approval_decision(kind: InboxItemKind, body: &Value) -> bool {
 
 async fn resolve_guarded_human_authority(
     ctx: &CommitValidateContext,
-    tenancy: Option<&TenancyMode>,
+    tenancy: Option<&StoreRoster>,
     state: &Option<StateFn>,
 ) -> Result<(bool, bool, bool), CommitError> {
-    let (is_owner, is_admin, multi_user) =
+    let (is_owner, is_admin, _) =
         resolve_inbox_human_authority(ctx, tenancy, state).await?;
     let caller = ctx.caller.principal.trim();
-    if multi_user && caller.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
-        return Err(CommitError::PermissionDenied(format!(
-            "{PERMISSION_DENIED_PREFIX}caller '{caller}' is not an active non-guest store member"
-        )));
-    }
     if state.is_some() {
         if let Some(node) = read_state_node(state, caller).await? {
             if is_actor_node_disabled_or_revoked(&node) {
@@ -644,10 +630,9 @@ async fn resolve_guarded_human_authority(
                     "{PERMISSION_DENIED_PREFIX}caller '{caller}' is disabled, suspended, or revoked"
                 )));
             }
-            if multi_user
-                && !is_owner
+            if !is_owner
                 && !is_admin
-                && !matches!(tenancy, Some(TenancyMode::MultiUser { .. }))
+                && tenancy.is_none()
                 && node_has_tag_ci(&node, "role:guest")
                 && lookup_store_member_if_populated(state, caller)
                     .await
@@ -660,12 +645,12 @@ async fn resolve_guarded_human_authority(
             }
         }
     }
-    Ok((is_owner, is_admin, multi_user))
+    Ok((is_owner, is_admin, true))
 }
 
 async fn validate_new_computer_approval_agent(
     ctx: &CommitValidateContext,
-    tenancy: Option<&TenancyMode>,
+    tenancy: Option<&StoreRoster>,
     caller: &str,
     ops: &[CommitOp],
     state: &Option<StateFn>,
@@ -695,14 +680,6 @@ async fn validate_new_computer_approval_agent(
         .await
         .map_err(CommitError::Backend)?;
     let has_members = probe_entry.is_some();
-    // Non-human callers default ctx.auth.multi_user to false without pre-resolved auth.
-    let multi_user = has_members
-        || ctx.auth.multi_user
-        || matches!(tenancy, Some(TenancyMode::MultiUser { .. }))
-        || is_multi_user_state(state).await.map_err(CommitError::Backend)?;
-    if !multi_user {
-        return Ok(());
-    }
     if !is_agent_principal(caller)
         || read_state_node(state, caller)
             .await?
@@ -711,7 +688,9 @@ async fn validate_new_computer_approval_agent(
         return Err(deny());
     }
     for ctrl in [eff_ctrl.as_deref(), ns_ctrl.as_deref()].into_iter().flatten() {
-        if ctrl.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+        if ctrl.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+            && (ctrl != DEFAULT_HUMAN_PRINCIPAL || !has_members)
+        {
             return Err(deny());
         }
         if has_members {
@@ -730,7 +709,7 @@ async fn validate_new_computer_approval_agent(
             if status != StoreMemberStatus::Active || role == StoreMemberRole::Guest {
                 return Err(deny());
             }
-        } else if let Some(t @ TenancyMode::MultiUser { .. }) = tenancy {
+        } else if let Some(t) = tenancy {
             if !tenancy_has_human_member_or_above(t, ctrl) {
                 return Err(deny());
             }
@@ -738,7 +717,7 @@ async fn validate_new_computer_approval_agent(
         if let Some(cn) = read_state_node(state, ctrl).await? {
             if is_actor_node_disabled_or_revoked(&cn)
                 || (!has_members
-                    && !matches!(tenancy, Some(TenancyMode::MultiUser { .. }))
+                    && tenancy.is_none()
                     && cn.has_tag("role:guest"))
             {
                 return Err(deny());
@@ -751,7 +730,7 @@ async fn validate_new_computer_approval_agent(
 async fn check_inbox_target_state(
     node: &Node,
     caller: &str,
-    (is_owner, is_admin, multi_user): (bool, bool, bool),
+    (is_owner, is_admin, _): (bool, bool, bool),
     overridden_target: Option<&str>,
     state: &Option<StateFn>,
 ) -> Result<(), CommitError> {
@@ -790,24 +769,17 @@ async fn check_inbox_target_state(
     }
     // Keep the Owner-only check after target matching and free of trigger details.
     if !is_owner && is_computer_approval_inbox_body(&node.body) {
-        let eff_mu = if multi_user {
-            true
-        } else {
-            is_multi_user_state(state).await.map_err(CommitError::Backend)?
-        };
-        if eff_mu {
-            return Err(CommitError::PermissionDenied(format!(
-                "{PERMISSION_DENIED_PREFIX}caller '{caller}' cannot resolve inbox item '{}' (requires active Store Owner)",
-                node.id
-            )));
-        }
+        return Err(CommitError::PermissionDenied(format!(
+            "{PERMISSION_DENIED_PREFIX}caller '{caller}' cannot resolve inbox item '{}' (requires active Store Owner)",
+            node.id
+        )));
     }
     Ok(())
 }
 
 struct NewInboxNodeReq<'a> {
     ctx: &'a CommitValidateContext,
-    tenancy: Option<&'a TenancyMode>,
+    tenancy: Option<&'a StoreRoster>,
     nid: Option<&'a str>,
     owner: &'a str,
     tags: &'a [String],
@@ -1020,7 +992,7 @@ async fn validate_new_inbox_node(req: NewInboxNodeReq<'_>) -> Result<(), CommitE
 
 pub(crate) async fn validate_inbox_commit_ops(
     ctx: &CommitValidateContext,
-    tenancy: Option<&TenancyMode>,
+    tenancy: Option<&StoreRoster>,
     ops: &[CommitOp],
     state: &Option<StateFn>,
 ) -> Result<(), CommitError> {
@@ -1539,7 +1511,7 @@ struct ApproverCheckCtx<'a> {
     nid: &'a str,
     policy: &'a ApprovalPolicy,
     elig: &'a InboxEligibilityState,
-    tenancy: Option<&'a TenancyMode>,
+    tenancy: Option<&'a StoreRoster>,
     sf: &'a StateFn,
     state: &'a Option<StateFn>,
 }
@@ -1549,7 +1521,7 @@ struct DecisionCallerCheck<'a> {
     node: &'a Node,
     caller: &'a str,
     auth_multi_user: bool,
-    tenancy: Option<&'a TenancyMode>,
+    tenancy: Option<&'a StoreRoster>,
     ops: &'a [CommitOp],
     state: &'a Option<StateFn>,
 }
@@ -1659,7 +1631,7 @@ async fn resolve_voter_role_state(
     state: &Option<StateFn>,
     voter: &str,
     member_rows: &[StoreMember],
-    tenancy: Option<&TenancyMode>,
+    tenancy: Option<&StoreRoster>,
     is_mu: bool,
 ) -> Result<(PolicyRole, bool), CommitError> {
     let clean = voter.trim();
@@ -1696,7 +1668,10 @@ async fn resolve_voter_role_state(
         }
     }
     if !member_rows.is_empty() || matched.is_some() {
-        if flags.blocked || voter_lc.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+        if flags.blocked
+            || (clean.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+                && clean != DEFAULT_HUMAN_PRINCIPAL)
+        {
             return Ok((PolicyRole::Guest, false));
         }
         return Ok(matched.unwrap_or((PolicyRole::Guest, false)));
@@ -1792,7 +1767,7 @@ async fn compute_inbox_eligibility_state<'a>(
     node: &Node,
     policy: &ApprovalPolicy,
     auth_multi_user: bool,
-    tenancy: Option<&TenancyMode>,
+    tenancy: Option<&StoreRoster>,
     ops: &[CommitOp],
     state: &'a Option<StateFn>,
 ) -> Result<(&'a StateFn, InboxEligibilityState), CommitError> {
@@ -1804,14 +1779,8 @@ async fn compute_inbox_eligibility_state<'a>(
     let member_rows = load_members_from_state(state)
         .await
         .map_err(CommitError::Backend)?;
-    let is_mu = if auth_multi_user
-        || !member_rows.is_empty()
-        || matches!(tenancy, Some(TenancyMode::MultiUser { .. }))
-    {
-        true
-    } else {
-        is_multi_user_state(state).await.map_err(CommitError::Backend)?
-    };
+    let _ = auth_multi_user;
+    let is_mu = true;
     let proposer = inbox_approval_proposer(node, policy);
     let resolved_ctrl = match proposer {
         Some(p) if is_agent_principal(p) || owned_agent_namespace_owner(p).is_some() => {
@@ -1857,9 +1826,9 @@ async fn verify_eligible_approver_state(
             "E_APPROVAL_REQUIRED controller '{lc}' cannot self-approve '{nid}'"
         )));
     }
-    if ctx.elig.is_mu && lc.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+    if clean.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) && clean != DEFAULT_HUMAN_PRINCIPAL {
         return Err(deny_perm(format!(
-            "{label} '{lc}' is not an eligible multi-user approver for '{nid}'"
+            "{label} '{clean}' is not an eligible approver for '{nid}'"
         )));
     }
     if !ctx.elig.includes_candidate(&lc) {
@@ -2195,7 +2164,7 @@ pub(crate) struct DecisionQuorumVoteReq<'a> {
     pub(crate) inbox: &'a mut InboxNode,
     pub(crate) answer: Option<&'a str>,
     pub(crate) cancelled: bool,
-    pub(crate) tenancy: Option<&'a TenancyMode>,
+    pub(crate) tenancy: Option<&'a StoreRoster>,
     pub(crate) overridden_target: Option<&'a str>,
 }
 
@@ -2409,7 +2378,7 @@ pub(crate) fn resolve_decision_quorum_vote(
 
 async fn validate_approval_vote_ops(
     ctx: &CommitValidateContext,
-    tenancy: Option<&TenancyMode>,
+    tenancy: Option<&StoreRoster>,
     ops: &[CommitOp],
     state: &Option<StateFn>,
 ) -> Result<(), CommitError> {
@@ -2479,7 +2448,7 @@ async fn validate_approval_vote_ops(
 
 async fn validate_inbox_awaits_edges(
     ctx: &CommitValidateContext,
-    tenancy: Option<&TenancyMode>,
+    tenancy: Option<&StoreRoster>,
     ops: &[CommitOp],
     state: &Option<StateFn>,
     prev_map: &mut BTreeMap<String, Option<Node>>,
@@ -2637,7 +2606,7 @@ fn validate_paired_decision_event(
 
 async fn validate_inbox_resolution_events(
     ctx: &CommitValidateContext,
-    tenancy: Option<&TenancyMode>,
+    tenancy: Option<&StoreRoster>,
     ops: &[CommitOp],
     state: &Option<StateFn>,
     prev_map: &mut BTreeMap<String, Option<Node>>,
@@ -2916,20 +2885,20 @@ mod tests {
 
         // Static MultiUser and store:meta-only MultiUser + SingleUser cap.
         let meta = in_memory_store();
-        let st_mu = TenancyMode::MultiUser {
+        let st_mu = StoreRoster {
             owners: BTreeSet::from(["human:owner".into(), "human:OWNER".into()]),
             members: BTreeMap::from([("human:guest".into(), PrincipalRole::Guest)]),
         };
         assert_eq!(
             resolve_human_approver_role_in_store(&meta, "human:owner", Some(&st_mu)).unwrap(),
-            (PolicyRole::Guest, false)
+            (PolicyRole::Owner, true)
         );
         assert_eq!(
             resolve_human_approver_role_in_store(&meta, "human:OWNER", Some(&st_mu)).unwrap(),
             (PolicyRole::Guest, false)
         );
-        let su_alice = TenancyMode::single_user("human:alice");
-        let su_owner = TenancyMode::single_user("human:owner");
+        let su_alice = StoreRoster::solo("human:alice");
+        let su_owner = StoreRoster::solo("human:owner");
         assert_eq!(
             resolve_human_approver_role_in_store(&meta, "human:alice", Some(&su_alice)).unwrap(),
             (PolicyRole::Owner, true)
@@ -2969,11 +2938,11 @@ mod tests {
         );
         assert_eq!(
             resolve_human_approver_role_in_store(&meta, "human:alice", Some(&su_alice)).unwrap(),
-            (PolicyRole::Member, true)
+            (PolicyRole::Owner, true)
         );
         assert_eq!(
             resolve_human_approver_role_in_store(&meta, "human:owner", Some(&su_owner)).unwrap(),
-            (PolicyRole::Guest, false)
+            (PolicyRole::Owner, true)
         );
     }
 
@@ -3055,7 +3024,7 @@ mod tests {
                 effective_eligible: &eligible,
                 proposed_ctrl: None,
                 is_mu: false,
-                tenancy: None,
+                tenancy: Some(&StoreRoster::solo(voter)),
             })
         };
 
@@ -3104,7 +3073,7 @@ mod tests {
         };
         use impromptu_core::state::{Caller, Precondition, StoreBackendExt};
 
-        let tenancy = TenancyMode::multi_user(
+        let tenancy = StoreRoster::new(
             ["human:alice"],
             BTreeMap::from([
                 ("human:bob".into(), PrincipalRole::Admin),

@@ -32,7 +32,7 @@ use impromptu_services::tool_access::{
     register_request_tool_access, store_runtime_allow, sync_tools_into_store, ToolAccessPolicy,
     ToolAccessRuntime, ToolProjectionSpec,
 };
-use impromptu_services::{Rbac, TenancyMode, TrustedContext};
+use impromptu_services::{Rbac, StoreRoster, TrustedContext};
 use impromptu_swarm::{depth_from_env, parent_from_env, StoreWireResult, StoreWiringOpts};
 #[cfg(test)]
 use serde_json::json;
@@ -295,19 +295,11 @@ pub(crate) fn resolve_get_input(
 
 fn build_agent_trusted_context(
     ctx: &Context,
-    cfg_path: Option<&Path>,
+    configured_roster: Option<StoreRoster>,
     principal: &str,
 ) -> TrustedContext {
-    let tenancy = Rbac::from_config_path(cfg_path)
-        .ok()
-        .and_then(|r| r.config.tenancy)
-        .unwrap_or_else(|| TenancyMode::single_user("human:owner"));
-    let owner = match &tenancy {
-        TenancyMode::SingleUser { owner } => owner.clone(),
-        TenancyMode::MultiUser { owners, .. } => {
-            owners.iter().next().cloned().unwrap_or_else(|| "human:owner".into())
-        }
-    };
+    let roster = configured_roster.unwrap_or_else(|| StoreRoster::solo("human:owner"));
+    let owner = roster.owners.iter().next().cloned().unwrap_or_else(|| "human:owner".into());
     let clean = principal.trim();
     let acting = if clean.is_empty() {
         "agent:agent".to_string()
@@ -319,7 +311,7 @@ fn build_agent_trusted_context(
     let initiating = if acting.starts_with("human:") { acting.clone() } else { owner };
     let from_untrusted = ctx.turn_state().tainted
         || ctx.trusted().get("untrusted").and_then(serde_json::Value::as_bool) == Some(true);
-    TrustedContext::for_turn(acting, initiating, None, from_untrusted, tenancy)
+    TrustedContext::for_turn(acting, initiating, None, from_untrusted, roster)
 }
 
 fn install_model_swap_guard(ctx: &mut Context) {
@@ -469,10 +461,9 @@ pub(crate) fn wire_tool_access_with_cfg(
     let cfg_p = cfg_override
         .map(Path::to_path_buf)
         .or_else(|| impromptu_core::pkg::runtime::config_path(&ctx.trusted()));
-    let rbac_enabled = impromptu_services::Rbac::from_config_path(cfg_p.as_deref())
-        .map(|r| r.config.enabled)
-        .unwrap_or(true);
-    let trusted_ctx = build_agent_trusted_context(ctx, cfg_p.as_deref(), &principal);
+    let rbac_cfg = Rbac::from_config_path(cfg_p.as_deref())?.config;
+    let rbac_enabled = rbac_cfg.enabled;
+    let trusted_ctx = build_agent_trusted_context(ctx, rbac_cfg.roster, &principal);
     let role_opt = w
         .resolved_role
         .clone()
@@ -563,11 +554,21 @@ pub(crate) fn wire_tool_access_with_cfg(
         })
         .collect();
     if !specs.is_empty() && host_store.scope_token().is_none() {
-        if let Err(e) = sync_tools_into_store(&host_store, &impromptu_store::human_caller(), &specs) {
-            if !e.starts_with("permission denied:")
-                || std::env::var_os(impromptu_store::STORE_AUTH_TOKEN_ENV).is_none()
-            {
-                return Err(e);
+        let has_auth_tok = std::env::var_os(impromptu_store::STORE_AUTH_TOKEN_ENV).is_some();
+        let sync_caller = if !host_store.backend().is_remote_rpc() {
+            Some(impromptu_store::store_caller())
+        } else {
+            match impromptu_core::state::inspect_sovereign_roster(host_store.backend().as_ref()) {
+                Ok(summary) => summary.sole_active_owner().map(impromptu_store::Caller::new),
+                Err(e) if e.starts_with("permission denied:") && has_auth_tok => None,
+                Err(e) => return Err(e),
+            }
+        };
+        if let Some(sync_caller) = sync_caller {
+            if let Err(e) = sync_tools_into_store(&host_store, &sync_caller, &specs) {
+                if !e.starts_with("permission denied:") || !has_auth_tok {
+                    return Err(e);
+                }
             }
         }
     }

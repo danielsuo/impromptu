@@ -199,7 +199,7 @@ pub struct StaticUiConfig {
     /// Optional validated GitHub `owner/repo` slug for Feedback issues (`[ui.feedback].github_repo`;
     /// defaults to [`DEFAULT_FEEDBACK_GITHUB_REPO`]).
     pub feedback_github_repo: Option<String>,
-    /// Optional sanitized SingleUser owner display name exposed on `/api/mvp/plugins` (`None` on `MultiUser`).
+    /// Optional sanitized solo-owner display name exposed on `/api/mvp/plugins` (`None` on shared rosters).
     pub user_name: Option<String>,
 }
 impl Default for StaticUiConfig {

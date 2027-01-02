@@ -298,9 +298,14 @@ fn role_skills_inheritance_and_legacy_swarm_db_migration() {
         put_node(&legacy, "skills:w-legacy", json!({"agent": "w-legacy", "disabled": ["keep-skill"]}));
     }
 
-    // Migration is idempotent and cleans up both legacy nodes and agents.meta.skills.
-    ensure_skill_tables(&store).unwrap();
-    ensure_skill_tables(&store).unwrap();
+    // Migration runs on authoritative local (non-RPC) stores, is idempotent, and cleans up
+    // both legacy nodes and agents.meta.skills.
+    {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let local = rt.block_on(impromptu::supervise::open_sqlite_store_at(&db, false)).unwrap();
+        ensure_skill_tables(&local).unwrap();
+        ensure_skill_tables(&local).unwrap();
+    }
     let ag = actor_get(&store, "w-legacy").unwrap().unwrap();
     assert!(ag.meta.get("skills").is_none());
     assert!(store.node_get("skills:w-legacy").unwrap().is_none());
@@ -629,6 +634,7 @@ columns = ["body"]
         "run /ops-check",
     ])
     .unwrap();
+    impromptu_store::seed_store_owner_path(&db, "human:owner").unwrap();
     let m = model.clone();
     Agent::default()
         .with_cli(cli)

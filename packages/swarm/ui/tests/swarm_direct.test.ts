@@ -3739,7 +3739,7 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
         if (p.endsWith('/api/v1/read')) {
           const rd = body['read'] as Record<string, unknown>;
           const id = (rd['Node'] as { id?: string } | undefined)?.id;
-          if (id === 'state:human:owner:swarm.pool.stopped') {
+          if (id === 'policy:swarm.pool.stopped') {
             return new Response(JSON.stringify({ ok: false, code: 'E_PERMISSION_DENIED', error: 'permission denied' }), { status: poolStopStatus });
           }
         }
@@ -3781,7 +3781,7 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
     leaseStatus = 500;
     assert.equal((await directMod.swarmDirectFetch(dsClient, '/api/agents'))?.status, 500);
 
-    // /api/roles/pools treats 403 on state:human:owner:swarm.pool.stopped as uncached stopped:{}, propagates 500.
+    // /api/roles/pools treats 403 on policy:swarm.pool.stopped as uncached stopped:{}, propagates 500.
     const pools403 = await directMod.swarmDirectFetch(dsClient, '/api/roles/pools');
     assert.equal(pools403?.status, 200);
     assert.equal(pools403!.headers.get('etag'), null);

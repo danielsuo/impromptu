@@ -464,6 +464,7 @@ fn commit_queued_command(store: &Store, caller: &str, cmd_id: &str) {
 #[tokio::test]
 async fn maintenance_draining_blocks_new_turns_and_commands_and_parks_active_turn_cleanly() {
     let store = in_memory_store();
+    store.seed_owner("human:alice").unwrap();
     install_strict_u4_schemas(&store);
 
     // 1. Start an active turn on boot-1 at step 3 with provider_cache_uuid preserved.
@@ -643,6 +644,7 @@ async fn maintenance_draining_blocks_new_turns_and_commands_and_parks_active_tur
 #[tokio::test]
 async fn one_way_tool_completes_within_grace_or_fences_via_op_dedupe_without_double_execution() {
     let store = in_memory_store();
+    store.seed_owner("human:alice").unwrap();
     install_strict_u4_schemas(&store);
     let caller = Caller::raw(WORKER_A);
 
@@ -926,6 +928,7 @@ async fn queued_human_inputs_survive_store_restart_and_rehydrate_with_signals_in
     // --- Boot 1: active turn + draining + queued human inputs + buffered turn_signal ---
     let (q1_id, q2_id, q3_id) = {
         let store1 = open_persistent_u4_store(&persistent_backend);
+        store1.seed_owner(ALICE).unwrap();
         let j1 = Arc::new(StoreTurnJournal::new(store1.clone(), WORKER_A, "boot-1"));
         let s1 = Arc::new(DurableTurnSession::start(j1.clone(), turn_id).await.unwrap());
         s1.commit_model_calling(7, Some("req-sha-7".into())).await.unwrap();
@@ -1157,6 +1160,7 @@ async fn queued_human_inputs_survive_store_restart_and_rehydrate_with_signals_in
 #[tokio::test]
 async fn drain_preserves_signal_parked_turns_mixed_intents_and_multi_agent_scoping() {
     let store = in_memory_store();
+    store.seed_owner("human:alice").unwrap();
     install_strict_u4_schemas(&store);
     let j_a = Arc::new(StoreTurnJournal::new(store.clone(), WORKER_A, "boot-a1"));
     let j_b = Arc::new(StoreTurnJournal::new(store.clone(), WORKER_B, "boot-b1"));

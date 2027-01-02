@@ -305,6 +305,7 @@ fn claim_if_unassigned_concurrent_cas_race_has_single_winner() {
 fn self_claim_grace_window_and_stalled_owner_steal_boundaries() {
     let t0 = 10_000_000_i64;
     let (store, clock) = clocked_swarm_store(t0);
+    store.seed_owner("human:owner").unwrap();
 
     // Seed actor nodes at t0 (including a role:lead actor and worker actors).
     actor_upsert(
@@ -2534,6 +2535,7 @@ fn task_update_sets_validates_and_clears_pending_cl_and_resolution() {
 fn consolidate_main_channel_is_idempotent_preserves_threads_and_emits_zero_spurious_wakes() {
     use impromptu_store::CommitOp;
     let (store, _) = clocked_swarm_store(1_000_000);
+    store.seed_owner("human:owner").unwrap();
     let human = Caller::new("human:owner");
     actor_upsert(
         &store,
@@ -2778,6 +2780,7 @@ fn actor_upsert_and_heartbeat_prune_stale_model_tags() {
     };
 
     let store = in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     configure_swarm_store(&store);
     let rev = Caller::new("agent:reviewer");
     let first = actor_upsert_host_spawn(
@@ -2877,6 +2880,7 @@ fn registered_plugin_channel_routes_tasks_and_replies_while_folding_legacy_to_ma
     };
 
     let (store, _clock) = clocked_swarm_store(1_000_000);
+    store.seed_owner("human:owner").unwrap();
     let owner = Caller::human("owner").unwrap();
     let lead = Caller::agent("lead").unwrap();
     let worker = Caller::agent("worker1").unwrap();
@@ -3190,6 +3194,7 @@ fn task_linked_reply_on_non_flywheel_chat_thread_stays_on_parent_channel() {
     };
 
     let (store, _clock) = clocked_swarm_store(2_000_000);
+    store.seed_owner("human:owner").unwrap();
     let owner = Caller::human("owner").unwrap();
     let lead = Caller::agent("lead").unwrap();
     let worker = Caller::agent("worker1").unwrap();
@@ -3412,6 +3417,7 @@ fn task_create_ids_stay_monotonic_after_soft_delete_and_compaction() {
         let mut pw = ProtectedWrites::default();
         pw.extend_rules(swarm_protected_writes_rules());
         let st = Store::from_backend(backend).with_protected_writes(pw);
+        st.seed_owner("human:owner").unwrap();
         configure_swarm_store(&st);
         st.install_hook_plugin(&Swarm::default()).unwrap();
         st
@@ -3722,6 +3728,7 @@ fn consolidate_main_channel_preserves_plugin_channel_actors_and_heals_human_pinn
     let mut pw = ProtectedWrites::default();
     pw.extend_rules(swarm_protected_writes_rules());
     let store = Store::from_backend(Arc::new(MemoryBackend::new())).with_protected_writes(pw);
+    store.seed_owner("human:owner").unwrap();
     configure_swarm_store(&store);
 
     let owner = Caller::new("human:owner");
@@ -3928,6 +3935,8 @@ fn user_channel_crud_validation_migration_idempotency_and_consolidation() {
         MemoryBackend::new().with_clock(Arc::new(move || clk.load(Ordering::SeqCst))),
     ))
     .with_protected_writes(pw);
+    store.seed_owner("human:owner").unwrap();
+    store.seed_owner("human:alice").unwrap();
     configure_swarm_store(&store);
     store.install_hook_plugin(&Swarm::default()).unwrap();
 
@@ -4030,7 +4039,7 @@ fn user_channel_crud_validation_migration_idempotency_and_consolidation() {
         list_registered_user_channels(&store).unwrap().into_iter().map(|c| c.id).collect::<Vec<_>>(),
         vec!["design", "docs"]
     );
-    let rep = consolidate_main_channel(&store).unwrap();
+    let rep = consolidate_main_channel(&store.clone().with_caller(alice.clone())).unwrap();
     assert_eq!(rep.deleted_channel_nodes, 0);
     assert_eq!(list_registered_user_channels(&store).unwrap().len(), 2);
 
@@ -4122,7 +4131,7 @@ fn user_channel_crud_validation_migration_idempotency_and_consolidation() {
     assert!(!retry.changed && !retry.renamed && retry.channel.id == "ux");
 
     // 6. Consolidation still preserves populated user channel + subscriptions.
-    let rep2 = consolidate_main_channel(&store).unwrap();
+    let rep2 = consolidate_main_channel(&store.clone().with_caller(alice.clone())).unwrap();
     assert_eq!(rep2.deleted_channel_nodes, 0);
     assert_eq!(rep2.migrated_messages, 0);
     assert_eq!(store.edge_list_kind(None, Some("node:channel:ux"), Some(EDGE_KIND_SUBSCRIBES)).unwrap().len(), 2);
@@ -4162,6 +4171,7 @@ fn consolidate_main_channel_preserves_non_channel_nodes_with_bare_channel_tag() 
     };
 
     let (store, clock) = clocked_swarm_store(2_000_000);
+    store.seed_owner("human:owner").unwrap();
     let owner = Caller::new("human:owner");
 
     // Seed a valid plugin channel (`imp::flywheel`) and a valid user channel (`design`).
@@ -5107,6 +5117,7 @@ async fn task_review_defect_rollup_concurrent_cas_and_dedup() {
     // 2. Human-created rollup node can be updated by a subsequent agent reviewer without owner
     //    takeover or privileged-tag-removal errors under `ProtectedWrites`.
     clock.store(t0 + 1_000, Ordering::SeqCst);
+    store.seed_owner("human:owner").unwrap();
     task_review(
         &store,
         &Caller::new("human:owner"),
@@ -5176,6 +5187,7 @@ async fn task_review_defect_rollup_concurrent_cas_and_dedup() {
 #[test]
 fn task_create_and_node_readiness_delegate_to_impromptu_tasks_with_shared_seq_and_subtask_blocking() {
     let store = in_memory_store();
+    store.seed_owner("human:lead").unwrap();
     store.install_hook_plugin(&impromptu_tasks::TaskDag::default()).unwrap();
     store.install_hook_plugin(&impromptu_swarm::Swarm::default()).unwrap();
 
@@ -5659,6 +5671,7 @@ fn terminal_done_resolutions_enforce_review_gate_clear_stale_state_and_link_supe
     use impromptu_tasks::TaskResolution;
 
     let (store, _) = clocked_swarm_store(2_000_000);
+    store.seed_owner("human:owner").unwrap();
     let human = Caller::new("human:owner");
     let lead = Caller::new("agent:lead");
     let pm = Caller::new("agent:pm-task-1");
@@ -6330,8 +6343,11 @@ async fn invoke_promote_tool(
 fn three_store_promote_fixture() -> (Store, Store, Store, StoreRouter, Value, Value) {
     use impromptu_store::StoreSlot;
     let personal = make_strict_promote_store();
+    personal.seed_owner("human:alice").unwrap();
     let team_a = make_strict_promote_store();
+    team_a.seed_owner("human:alice").unwrap();
     let team_b = make_strict_promote_store();
+    team_b.seed_owner("human:alice").unwrap();
     let p_uid = personal.sync_meta().unwrap().store_uid;
     let a_uid = team_a.sync_meta().unwrap().store_uid;
     let b_uid = team_b.sync_meta().unwrap().store_uid;
@@ -6378,7 +6394,7 @@ fn three_store_promote_fixture() -> (Store, Store, Store, StoreRouter, Value, Va
 async fn m1_4a_store_promote_doors_confirmation_provenance_and_shared_turn_gates() {
     use impromptu_services::{
         upsert_store_member, PrincipalRole, StoreMember, StoreMemberRole, StoreMemberStatus,
-        TenancyMode, TrustedContext,
+        StoreRoster, TrustedContext,
     };
     use impromptu_swarm::swarm_domain_tool_door;
     use impromptu_core::tool::DoorClass;
@@ -6634,7 +6650,7 @@ async fn m1_4a_store_promote_doors_confirmation_provenance_and_shared_turn_gates
     .await
     .unwrap();
     let digest2 = prev2["preview"]["preview_digest"].as_str().unwrap().to_string();
-    let tenancy = TenancyMode::multi_user(
+    let tenancy = StoreRoster::new(
         ["human:alice"],
         BTreeMap::from([("human:bob".into(), PrincipalRole::Member)]),
     );
@@ -7088,18 +7104,19 @@ async fn m1_4a_store_promote_rbac_and_source_read_visibility() {
     use impromptu_services::rbac::commit_meta_for_context;
     use impromptu_services::{
         upsert_channel_acl, upsert_store_member, ChannelAcl, PrincipalRole, Rbac, RbacConfig,
-        StoreMember, StoreMemberRole, StoreMemberStatus, TenancyMode, TrustedContext,
+        StoreMember, StoreMemberRole, StoreMemberStatus, StoreRoster, TrustedContext,
     };
     use impromptu_store::{ReadAuthorizerHandle, StoreSlot};
     use std::collections::BTreeMap;
 
     let personal = make_strict_promote_store();
+    personal.seed_owner("human:bob").unwrap();
     let team = make_strict_promote_store();
     let p_uid = personal.sync_meta().unwrap().store_uid;
     let t_uid = team.sync_meta().unwrap().store_uid;
     let alice = Caller::new("human:alice");
     let now = team.now_ms();
-    let tenancy = TenancyMode::multi_user(
+    let tenancy = StoreRoster::new(
         ["human:alice"],
         BTreeMap::from([
             ("human:bob".into(), PrincipalRole::Member),
@@ -7107,7 +7124,9 @@ async fn m1_4a_store_promote_rbac_and_source_read_visibility() {
         ]),
     );
     let alice_tctx = TrustedContext::for_turn("human:alice", "human:alice", None, false, tenancy.clone());
-    team.node_put(&Caller::new("human:owner"), NodePutReq {
+    personal.seed_owner("human:alice").unwrap();
+    team.seed_owner("human:alice").unwrap();
+    team.node_put(&Caller::store(), NodePutReq {
         id: Some("human:alice".into()),
         tags: vec!["human".into(), "actor".into(), "role:owner".into()],
         body: json!({}),
@@ -7144,7 +7163,7 @@ async fn m1_4a_store_promote_rbac_and_source_read_visibility() {
     .unwrap();
     let rbac = Rbac::new(RbacConfig {
         enabled: true,
-        tenancy: Some(tenancy.clone()),
+        roster: Some(tenancy.clone()),
         enforce_channel_acls: true,
         protected_kinds: vec!["decision".into()],
         ..Default::default()

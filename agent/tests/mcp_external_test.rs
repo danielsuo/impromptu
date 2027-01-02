@@ -40,6 +40,7 @@ const TOK_NATIVE: &str = "imp_mcp_test_token_native_hijack_03";
 
 fn hooked_store() -> (Arc<Store>, Arc<dyn StoreBackend>) {
     let store = in_memory_store();
+    store.seed_owner("human:alice").unwrap();
     configure_swarm_backend(&store);
     store
         .register_graph_schemas(register_agent_graph_schemas)
@@ -1665,12 +1666,12 @@ async fn housekeeping_wall_advances_cursor_and_does_not_stall_wait() {
         let ops: Vec<CommitOp> = (0..chunk)
             .map(|_| CommitOp::EmitEvent {
                 kind: "node.put".into(),
-                actor: "agent:lead".into(),
+                actor: "store".into(),
                 target: "agent:lead".into(),
                 payload: json!({}),
             })
             .collect();
-        backend.commit(&[], &ops).unwrap();
+        backend.commit_as_caller("store", &[], &ops, &[]).unwrap();
         remaining -= chunk;
     }
 
@@ -1721,7 +1722,7 @@ async fn housekeeping_wall_advances_cursor_and_does_not_stall_wait() {
             payload: json!({}),
         })
         .collect();
-    backend.commit(&[], &small_ops).unwrap();
+    backend.commit_as_caller("store", &[], &small_ops, &[]).unwrap();
     let idle = unwrap_tool_ok(
         &mcp_call_tool(&client, &url, TOK_A, Some(&sid_a), 4, "check_messages", json!({})).await,
     );

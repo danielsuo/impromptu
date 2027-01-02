@@ -34,7 +34,7 @@ use impromptu_core::state::{
     is_known_node_kind_tag, node_has_visibility_marker, normalize_store_arg,
     parse_trusted_store_entry, parse_trusted_stores_map, redact_json_uri_passwords_in_place,
     redact_uri_passwords_in_text, resolve_alias_caller, resolve_store_members_caller_auth,
-    store_members_is_populated, trusted_store_is_read_only, turn_store_scope_from_trusted,
+    trusted_store_is_read_only, turn_store_scope_from_trusted,
     ProtectedWritesRules, ReadAuthorizerHandle, StoreAccessKind, StoreBackend,
     StoreBackendExt, StoreProfile, TurnStoreResolver, REDACTED_URI_PASSWORD,
 };
@@ -625,32 +625,34 @@ fn is_store_human_owner_with_host(store: &dyn StoreBackend, host_opt: Option<&dy
     if node.as_ref().is_some_and(is_revoked) {
         return Ok(false);
     }
-    let is_mu = store.is_multi_user().map_err(|e| scrub_text(&e))?
-        || store_members_is_populated(store).map_err(|e| scrub_text(&e))?;
+    let non_canonical_default =
+        p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) && p != DEFAULT_HUMAN_PRINCIPAL;
+    if non_canonical_default {
+        return Ok(false);
+    }
     let not_default = !p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL);
-    let not_guest = !node.as_ref().is_some_and(|n| n.has_tag("role:guest"));
     let hook_res = host_opt.and_then(|h| h.store_commit_auth_resolver(store));
     if let Some(resolver) = hook_res.as_ref() {
         if let Some(a) = resolver.resolve(store, p).map_err(|e| scrub_text(&e))? {
-            if a.multi_user || !is_mu {
-                let (def, role_ok) = if a.multi_user {
-                    (CommitProvenance::UntrustedData, not_default)
-                } else {
-                    (CommitProvenance::Directive, not_guest)
-                };
-                return Ok(role_ok
-                    && a.privilege == CommitPrivilege::Owner
-                    && a.provenance.unwrap_or(def) == CommitProvenance::Directive);
-            }
+            let role_ok = if not_default {
+                true
+            } else {
+                resolve_store_members_caller_auth(store, p)
+                    .map_err(|e| scrub_text(&e))?
+                    .is_some_and(|sm| {
+                        sm.privilege == CommitPrivilege::Owner
+                            && sm.provenance == Some(CommitProvenance::Directive)
+                    })
+            };
+            return Ok(role_ok
+                && a.privilege == CommitPrivilege::Owner
+                && a.provenance == Some(CommitProvenance::Directive));
         }
     }
     if let Some(a) = resolve_store_members_caller_auth(store, p).map_err(|e| scrub_text(&e))? {
-        return Ok(not_default && a.privilege == CommitPrivilege::Owner && a.provenance == Some(CommitProvenance::Directive));
+        return Ok(a.privilege == CommitPrivilege::Owner && a.provenance == Some(CommitProvenance::Directive));
     }
-    if is_mu {
-        return Ok(not_default && node.as_ref().is_some_and(|n| n.has_tag("role:owner")));
-    }
-    Ok(not_guest)
+    Ok(not_default && node.as_ref().is_some_and(|n| n.has_tag("role:owner")))
 }
 
 fn read_validated_store_uid(store: &dyn StoreBackend, alias: &str, expected: Option<&str>) -> Result<String, String> {
@@ -880,22 +882,18 @@ struct SourceVisibility<'a> {
     alias: &'a str,
     caller: &'a str,
     is_human: bool,
-    multi_user: bool,
     authorizer: Option<ReadAuthorizerHandle>,
     host: Option<&'a dyn SwarmStoreHost>,
 }
 
 impl<'a> SourceVisibility<'a> {
     fn new(ctx: &'a StorePromoteContext, alias: &'a str) -> Result<Self, String> {
-        let multi_user = ctx.src_store.is_multi_user().map_err(|e| scrub_text(&e))?
-            || store_members_is_populated(ctx.src_store.as_ref()).map_err(|e| scrub_text(&e))?;
         let caller = ctx.src_caller.principal.trim();
         Ok(Self {
             store: &ctx.src_store,
             alias,
             caller,
             is_human: is_human_principal(caller),
-            multi_user,
             authorizer: ctx.src_read_authorizer.clone(),
             host: ctx.store_host.as_deref(),
         })
@@ -912,14 +910,12 @@ impl<'a> SourceVisibility<'a> {
                     alias: self.alias,
                     caller: self.caller,
                     is_human: self.is_human,
-                    multi_user: self.multi_user,
                     node,
                     fallback_authorizer: self.authorizer.as_ref(),
                 }),
                 None => pure_is_node_visible_for_principal(
                     self.store.as_ref(),
                     self.caller,
-                    self.multi_user,
                     node,
                     self.authorizer.as_ref(),
                 ),
@@ -947,7 +943,7 @@ impl<'a> SourceVisibility<'a> {
         }
         let owner_only = node_has_visibility_marker(node, VIS_OWNER_ONLY)
             || node_has_visibility_marker(node, "owner-only");
-        if owner_only && self.multi_user && self.is_human && self.authorizer.is_none() {
+        if owner_only && self.is_human && self.authorizer.is_none() {
             return is_store_human_owner_with_host(self.store.as_ref(), self.host, self.caller);
         }
         Ok(true)

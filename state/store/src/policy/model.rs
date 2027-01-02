@@ -206,11 +206,10 @@ impl PolicyProtectedWritesDoc {
 // 2. policy:rbac (canonically defined in `impromptu_core::state::policy`)
 // ---------------------------------------------------------------------------
 
-// Phase 1b deletion: remove `PolicyTenancyMode` once downstream callers move to `StoreRoster`.
 pub use impromptu_core::state::{
     normalize_policy_rbac_body, resolve_solo_seed_owner_from_rbac, AtomicTableOpCheck,
-    BlobRefAclRule, BodyFieldPrefixRoleRule,
-    PolicyRbacDoc, PolicyTenancyMode, RbacEventRule, RbacNodeRule, RbacTableRule, StoreRoster,
+    BlobRefAclRule, BodyFieldPrefixRoleRule, PolicyRbacDoc, RbacEventRule, RbacNodeRule,
+    RbacTableRule, StoreRoster,
 };
 
 // ---------------------------------------------------------------------------
@@ -745,10 +744,11 @@ impl CompiledPolicyBundle {
                 Ok(ParsedPolicyDoc::ProtectedWrites(doc))
             }
             POLICY_RBAC => {
-                let mut doc: PolicyRbacDoc = serde_json::from_value(body.clone())
+                let mut norm = body.clone();
+                normalize_policy_rbac_body(&mut norm)?;
+                let doc: PolicyRbacDoc = serde_json::from_value(norm)
                     .map_err(|e| format!("invalid {POLICY_RBAC}: {e}"))?;
                 validate_rbac_doc(&doc)?;
-                doc.normalize_roster()?;
                 Ok(ParsedPolicyDoc::Rbac(Box::new(doc)))
             }
             POLICY_GRAPH_SCHEMA => {
@@ -804,29 +804,8 @@ enum ParsedPolicyDoc {
 }
 
 fn validate_rbac_doc(doc: &PolicyRbacDoc) -> Result<(), String> {
-    if let Some(PolicyTenancyMode::SingleUser { owner }) = &doc.tenancy {
-        if owner.trim().is_empty() {
-            return Err("policy:rbac single_user tenancy requires non-empty owner".into());
-        }
-    }
-    if let Some(PolicyTenancyMode::MultiUser { owners, .. }) = &doc.tenancy {
-        if owners.is_empty() {
-            return Err("policy:rbac multi_user tenancy requires at least one owner".into());
-        }
-    }
     if let Some(roster) = &doc.roster {
         roster.validate()?;
-    }
-    if let Some(legacy) = &doc.tenancy {
-        let converted = legacy.to_roster();
-        converted.validate()?;
-        if let Some(roster) = &doc.roster {
-            if roster != &converted {
-                return Err(format!(
-                    "invalid {POLICY_RBAC}: conflicting 'roster' and legacy 'tenancy'"
-                ));
-            }
-        }
     }
     for (k, r) in &doc.node_kind_rules {
         if k.trim().is_empty() {
@@ -1076,8 +1055,9 @@ impl PolicyDocBundle {
             out.protected_writes = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
         }
         if let Some(v) = docs.get(POLICY_RBAC) {
-            out.rbac = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
-            out.rbac.normalize_roster()?;
+            let mut norm = v.clone();
+            normalize_policy_rbac_body(&mut norm)?;
+            out.rbac = serde_json::from_value(norm).map_err(|e| e.to_string())?;
         }
         if let Some(v) = docs.get(POLICY_GRAPH_SCHEMA) {
             out.graph_schema = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
@@ -2196,6 +2176,7 @@ mod overlay_tests {
 
         // Full Store + CAS + deprecated_schemas.json lifecycle (`T-PKG-11`).
         let store = in_memory_store();
+        store.seed_owner("human:alice").unwrap();
         let owner = Caller::new("human:alice");
         let non_owner = Caller::new("agent:w1");
 

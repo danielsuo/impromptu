@@ -129,7 +129,6 @@ fn payload_provenance_is_untrusted(payload: &Value) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HumanActorAuth {
-    multi_user: bool,
     is_owner: bool,
     is_admin: bool,
 }
@@ -143,7 +142,6 @@ fn resolve_human_actor_auth(
     store: &dyn StoreBackend,
     actor: &str,
     payload: Option<&Value>,
-    meta_multi_user: &mut Option<bool>,
 ) -> Result<Option<HumanActorAuth>, String> {
     let clean = actor.trim();
     if !is_human_principal(clean) || is_reserved_store_principal(clean) {
@@ -157,65 +155,47 @@ fn resolve_human_actor_auth(
         return Ok(None);
     }
     if let Some(auth) = resolve_store_members_caller_auth(store, clean)? {
-        if clean.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
-            || matches!(auth.provenance, None | Some(CommitProvenance::UntrustedData))
-        {
+        if matches!(auth.provenance, None | Some(CommitProvenance::UntrustedData)) {
             return Ok(None);
         }
         return Ok(Some(HumanActorAuth {
-            multi_user: true,
             is_owner: auth.privilege == CommitPrivilege::Owner
                 && auth.provenance == Some(CommitProvenance::Directive),
             is_admin: auth.privilege == CommitPrivilege::Admin,
         }));
     }
-    let multi_user = match *meta_multi_user {
-        Some(v) => v,
-        None => {
-            let v = store.is_multi_user()?;
-            *meta_multi_user = Some(v);
-            v
-        }
-    };
+    if clean.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+        return Ok(None);
+    }
     let is_owner = exact
         .as_ref()
         .is_some_and(|n| has_trimmed_tag_ci(&n.tags, "role:owner"));
     let is_admin = exact
         .as_ref()
         .is_some_and(|n| has_trimmed_tag_ci(&n.tags, "role:admin"));
-    if multi_user {
-        if clean.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
-            return Ok(None);
-        }
-        let is_guest = exact
+    let is_guest = exact
+        .as_ref()
+        .is_some_and(|n| has_trimmed_tag_ci(&n.tags, "role:guest"))
+        || lower
             .as_ref()
-            .is_some_and(|n| has_trimmed_tag_ci(&n.tags, "role:guest"))
-            || lower
-                .as_ref()
-                .is_some_and(|n| has_trimmed_tag_ci(&n.tags, "role:guest"));
-        if is_guest && !is_owner && !is_admin {
-            return Ok(None);
-        }
+            .is_some_and(|n| has_trimmed_tag_ci(&n.tags, "role:guest"));
+    if is_guest && !is_owner && !is_admin {
+        return Ok(None);
     }
-    Ok(Some(HumanActorAuth {
-        multi_user,
-        is_owner,
-        is_admin,
-    }))
+    Ok(Some(HumanActorAuth { is_owner, is_admin }))
 }
 
 fn is_approver_eligible(
     store: &dyn StoreBackend,
     approver: &str,
     ctrl: Option<&str>,
-    meta_multi_user: &mut Option<bool>,
 ) -> Result<bool, String> {
     let clean = approver.trim();
     if clean.is_empty() || clean == OMITTED_ACTOR || is_reserved_store_principal(clean) {
         return Ok(false);
     }
     if is_human_principal(clean) {
-        return Ok(resolve_human_actor_auth(store, clean, None, meta_multi_user)?.is_some());
+        return Ok(resolve_human_actor_auth(store, clean, None)?.is_some());
     }
     if !is_agent_principal(clean) {
         return Ok(false);
@@ -235,7 +215,7 @@ fn is_approver_eligible(
         }
     }
     if let Some(c) = ctrl {
-        if resolve_human_actor_auth(store, c, None, meta_multi_user)?.is_none() {
+        if resolve_human_actor_auth(store, c, None)?.is_none() {
             return Ok(false);
         }
     }
@@ -714,7 +694,6 @@ impl ReviewGateAfterCommitHandler {
                 let mut approvers = BTreeSet::new();
                 if changes_by.is_empty() && !raw_approvers.is_empty() {
                     let mut ctrl_cache = BTreeMap::new();
-                    let mut meta_multi_user = None;
                     let mut app_ctrls = Vec::with_capacity(raw_approvers.len());
                     let mut any_ctrl = false;
                     for (norm, lookups) in raw_approvers {
@@ -724,12 +703,7 @@ impl ReviewGateAfterCommitHandler {
                             if ctrl.is_none() && lookup != &norm {
                                 ctrl = cached_actor_controller(store, &mut ctrl_cache, lookup)?;
                             }
-                            if !is_approver_eligible(
-                                store,
-                                lookup,
-                                ctrl.as_deref(),
-                                &mut meta_multi_user,
-                            )? {
+                            if !is_approver_eligible(store, lookup, ctrl.as_deref())? {
                                 eligible = false;
                                 break;
                             }
@@ -1151,8 +1125,8 @@ fn work_links_to_root(
 
 fn compute_human_clear_targets(
     actor: &str,
-    msg: &Node,
-    thread_root: Option<&Node>,
+    _msg: &Node,
+    _thread_root: Option<&Node>,
     auth: HumanActorAuth,
 ) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
@@ -1161,34 +1135,11 @@ fn compute_human_clear_targets(
         return out;
     }
     out.insert(actor_low.clone());
-    if !auth.multi_user && actor_low == DEFAULT_HUMAN_PRINCIPAL {
-        out.insert(DEFAULT_HUMAN_PRINCIPAL.to_string());
+    if auth.is_owner {
         out.insert("role:owner".to_string());
-        if let Some(author) = msg.body.get("author").and_then(Value::as_str) {
-            let al = author.trim().to_ascii_lowercase();
-            if is_human_principal(&al) {
-                out.insert(al);
-            }
-        }
-    } else if !auth.multi_user {
-        let root_matches_owner = thread_root.is_some_and(|root| {
-            root.owner.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
-                && root
-                    .body
-                    .get("author")
-                    .and_then(Value::as_str)
-                    .is_some_and(|a| a.trim().to_ascii_lowercase() == actor_low)
-        });
-        if auth.is_owner || root_matches_owner {
-            out.insert(DEFAULT_HUMAN_PRINCIPAL.to_string());
-        }
-    } else {
-        if auth.is_owner {
-            out.insert("role:owner".to_string());
-        }
-        if auth.is_admin {
-            out.insert("role:admin".to_string());
-        }
+    }
+    if auth.is_admin {
+        out.insert("role:admin".to_string());
     }
     out
 }
@@ -1247,7 +1198,7 @@ impl AfterCommitHandler for HumanReplyWaitAfterCommitHandler {
                     return Ok(Vec::new());
                 }
                 let Some(actor_auth) =
-                    resolve_human_actor_auth(store, &ev_actor, Some(&ev_payload), &mut None)?
+                    resolve_human_actor_auth(store, &ev_actor, Some(&ev_payload))?
                 else {
                     return Ok(Vec::new());
                 };
@@ -1534,7 +1485,7 @@ impl AfterCommitHandler for TaskLinkedReviewInboxAfterCommitHandler {
             let ev_payload = event.payload.clone();
             let Some(cands) = run_ac_blocking(move || {
                 let store = store_arc.as_ref();
-                if resolve_human_actor_auth(store, &ev_actor, Some(&ev_payload), &mut None)?
+                if resolve_human_actor_auth(store, &ev_actor, Some(&ev_payload))?
                     .is_none()
                 {
                     return Ok(None);

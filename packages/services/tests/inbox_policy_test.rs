@@ -21,7 +21,7 @@ use impromptu_services::{
     ensure_store_members_table, plan_task_linked_review_inbox_after_commit, upsert_channel_acl,
     upsert_store_member, ChannelAcl, InboxItemKind, InboxItemStatus, InboxNode,
     InboxResponseValidator, InboxReviewResolver, PrincipalRole, Rbac, RbacConfig, StoreMember,
-    StoreMemberRole, StoreMemberStatus, TenancyMode, TrustedContext, DECISION_RESOLVED_EVENT,
+    StoreMemberRole, StoreMemberStatus, StoreRoster, TrustedContext, DECISION_RESOLVED_EVENT,
     EDGE_KIND_INBOX_FOR, INBOX_NODE_KIND, INBOX_RESPONSE_VALIDATOR_NAME,
     INBOX_REVIEW_RESOLVER_NAME, INPUT_RESPONDED_EVENT, MAX_INBOX_MEDIA_ATTACHMENTS,
     REVIEW_RESPONDED_EVENT, TOOL_ACCESS_RESOLVED_EVENT,
@@ -134,6 +134,7 @@ fn open_sqlite_store(tag: &str) -> (Store, tempfile::TempDir) {
     )
     .expect("write sqlite config");
     let db_path = tmp.path().join(format!("{tag}.db"));
+    impromptu_store::seed_store_owner_path(&db_path, "human:alice").expect("seed sqlite owner");
     let raw = RpcStoreOpener::from_config_path(Some(&cfg_path))
         .expect("sqlite opener")
         .open(&StoreTarget::Sqlite(db_path))
@@ -270,7 +271,7 @@ fn run_inbox_parity(label: &str, store: &Store, remote_sqlite: bool) {
         "human:alice",
         None,
         false,
-        TenancyMode::multi_user(
+        StoreRoster::new(
             ["human:alice"],
             BTreeMap::from([
                 ("human:carol".into(), PrincipalRole::Admin),
@@ -279,9 +280,12 @@ fn run_inbox_parity(label: &str, store: &Store, remote_sqlite: bool) {
             ]),
         ),
     );
+    if !remote_sqlite {
+        store.seed_owner("human:alice").unwrap();
+    }
     store
         .node_put(
-            &Caller::new("human:owner"),
+            &Caller::new("human:alice"),
             NodePutReq {
                 id: Some("human:alice".into()),
                 tags: vec!["human".into(), "actor".into(), "role:owner".into()],
@@ -576,7 +580,7 @@ fn run_inbox_parity(label: &str, store: &Store, remote_sqlite: bool) {
             }],
         )
         .is_err());
-    let tenancy = TenancyMode::multi_user(["human:alice"], BTreeMap::new());
+    let tenancy = StoreRoster::new(["human:alice"], BTreeMap::new());
     let resolved_dec = resolve_decision_inbox_node_scoped(
         store,
         &alice,
@@ -1313,6 +1317,7 @@ fn inbox_validator_and_review_resolver_parity_across_backends() {
 #[test]
 fn single_user_inbox_strict_first_retry_allows_human_owner_and_human_sourced_attention() {
     let store = in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     store
         .update_protected_writes(|pw| {
             pw.store_mutable_tag_prefixes.push("attention:".into());
@@ -1501,7 +1506,6 @@ fn preseeded_knowledge_tagged_inbox_and_missing_state_or_provenance_fail_closed(
     let mu_no_prov_ctx = CommitValidateContext {
         caller: Caller::new("human:alice"),
         auth: CommitCallerAuth {
-            multi_user: true,
             privilege: CommitPrivilege::None,
             provenance: None,
             initiating_principal: None,
@@ -1555,6 +1559,7 @@ fn multi_user_inbox_responder_prefers_store_members_and_rejects_non_members() {
     // 1. Populated store_members WITHOUT store:meta; human:alice has NO role:owner node,
     //    while demoted/suspended/revoked users retain stale role:owner actor nodes.
     let store = in_memory_store();
+    store.seed_owner("human:alice").unwrap();
     let now = store.now_ms();
     let alice = Caller::human("alice").unwrap();
     store
@@ -1577,7 +1582,7 @@ fn multi_user_inbox_responder_prefers_store_members_and_rejects_non_members() {
         "human:alice",
         None,
         false,
-        TenancyMode::multi_user(["human:alice"], BTreeMap::new()),
+        StoreRoster::new(["human:alice"], BTreeMap::new()),
     );
     for (p, role, status) in [
         ("human:alice", StoreMemberRole::Owner, StoreMemberStatus::Active),
@@ -1603,8 +1608,8 @@ fn multi_user_inbox_responder_prefers_store_members_and_rejects_non_members() {
     let empty_card = mk_dec(&store, vec![]);
     let bob_card = mk_dec(&store, vec!["human:bob"]);
 
-    let stale_su = TenancyMode::single_user("human:owner");
-    let stale_mu = TenancyMode::multi_user(
+    let stale_su = StoreRoster::solo("human:owner");
+    let stale_mu = StoreRoster::new(
         ["human:bob", "human:susp", "human:rev", "human:owner", "human:eve"],
         BTreeMap::from([("human:dave".into(), PrincipalRole::Member)]),
     );
@@ -1669,6 +1674,7 @@ fn multi_user_inbox_responder_prefers_store_members_and_rejects_non_members() {
     // 2. SingleUser parity: non-default human:alice stays allowed on targeted/role:human items
     //    even when caller passes default SingleUser("human:owner") scope.
     let su_store = in_memory_store();
+    su_store.seed_owner("human:alice").unwrap();
     let su_alice_card = mk_dec(&su_store, vec!["human:alice"]);
     let su_open_card = mk_dec(&su_store, vec!["role:human"]);
     let su_owner_card = mk_dec(&su_store, vec!["role:owner"]);
@@ -1684,16 +1690,13 @@ fn multi_user_inbox_responder_prefers_store_members_and_rejects_non_members() {
         check_inbox_target_responder(&su_store, &su_open_card, &alice, su_scope).unwrap(),
         None
     );
-    assert_eq!(
-        check_inbox_target_responder(
-            &su_store,
-            &su_owner_card,
-            &Caller::human("owner").unwrap(),
-            InboxResponderScope::default(),
-        )
-        .unwrap(),
-        None
-    );
+    assert!(check_inbox_target_responder(
+        &su_store,
+        &su_owner_card,
+        &Caller::human("owner").unwrap(),
+        InboxResponderScope::default(),
+    )
+    .is_err());
     // Static MultiUser listing human:owner still never treats human:owner as active owner/member.
     let err = check_inbox_target_responder(
         &su_store,
@@ -1707,11 +1710,11 @@ fn multi_user_inbox_responder_prefers_store_members_and_rejects_non_members() {
     .unwrap_err();
     assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "{err}");
 
-    // 3. Empty store_members + store:meta multi_user fallback (matches rbac/members.rs).
+    // 3. Empty store_members role-tag fallback (matches rbac/members.rs).
     let meta_store = in_memory_store();
     meta_store
         .commit_as(
-            &alice,
+            &Caller::store(),
             &[],
             &[
                 CommitOp::PutNode {
@@ -1781,7 +1784,8 @@ fn multi_user_inbox_responder_prefers_store_members_and_rejects_non_members() {
     let m_admin = mk_dec(&meta_store, vec!["role:admin"]);
     let m_open = mk_dec(&meta_store, vec![]);
     let m_bob = mk_dec(&meta_store, vec!["human:bob"]);
-    for tenancy in [None, Some(&stale_su)] {
+    {
+        let tenancy: Option<&StoreRoster> = None;
         let sc = InboxResponderScope { tenancy, ..Default::default() };
         assert_eq!(check_inbox_target_responder(&meta_store, &m_owner, &alice, sc).unwrap(), None);
         assert_eq!(
@@ -1844,6 +1848,7 @@ fn multi_user_computer_approval_requires_owner_in_resolver_and_raw_commits() {
     };
 
     let store = in_memory_store();
+    store.seed_owner("human:alice").unwrap();
     let now = store.now_ms();
     let alice = Caller::human("alice").unwrap();
     let dana = Caller::human("dana").unwrap();
@@ -1856,7 +1861,7 @@ fn multi_user_computer_approval_requires_owner_in_resolver_and_raw_commits() {
         "human:alice",
         None,
         false,
-        TenancyMode::multi_user(["human:alice"], BTreeMap::new()),
+        StoreRoster::new(["human:alice"], BTreeMap::new()),
     );
     for (p, role) in [
         ("human:alice", StoreMemberRole::Owner),
@@ -2108,7 +2113,7 @@ fn multi_user_computer_approval_requires_owner_in_resolver_and_raw_commits() {
     let mnow = meta_store.now_ms();
     meta_store
         .commit_as(
-            &alice,
+            &Caller::store(),
             &[],
             &[
                 CommitOp::PutNode {
@@ -2182,7 +2187,7 @@ fn multi_user_computer_approval_requires_owner_in_resolver_and_raw_commits() {
     let v = InboxResponseValidator::default();
     let rev_ctx = CommitValidateContext {
         caller: Caller::agent("rev").unwrap(),
-        auth: CommitCallerAuth { multi_user: false, ..Default::default() },
+        auth: CommitCallerAuth { ..Default::default() },
         ..Default::default()
     };
     let rev_sf = Some(meta_store.scoped_state_fn("agent:rev"));
@@ -2343,7 +2348,6 @@ fn inbox_review_resolver_enforces_downward_only_provenance_and_revocation() {
             "human:susp",
             "human:rev",
             "human:mallory",
-            "human:owner",
             "human:OWNER",
         ] {
             for (ev_p, meta) in &spoof_cases {
@@ -2568,6 +2572,7 @@ fn inbox_review_resolver_enforces_downward_only_provenance_and_revocation() {
 
     // 3. SingleUser human:owner (absent actor node) still resolves; revoked actor node skips.
     let su_store = in_memory_store();
+    su_store.seed_owner("human:owner").unwrap();
     seed_review_card(&su_store, &sc);
     let susf = su_store.scoped_state_fn(STORE_PRINCIPAL);
     rt.block_on(async {
@@ -2652,7 +2657,6 @@ fn inbox_validator_checks_candidate_approvers_and_decision_quorum_excludes_guest
             auth: CommitCallerAuth {
                 privilege: CommitPrivilege::Admin,
                 provenance: Some(CommitProvenance::Request),
-                multi_user: true,
                 ..Default::default()
             },
             ..Default::default()
@@ -2733,7 +2737,7 @@ fn inbox_validator_checks_candidate_approvers_and_decision_quorum_excludes_guest
                 json!({
                     "rule": "everyone",
                     "min_approver_role": "owner",
-                    "candidate_approvers": ["human:owner", "human:alice"]
+                    "candidate_approvers": ["human:alice"]
                 }),
             ),
     );
@@ -3120,7 +3124,7 @@ fn decision_quorum_static_tenancy_mixed_case_revocation_override_meta_and_fast_p
 
     // 1. Empty-roster static MultiUser Store: enforces scope.tenancy roles/eligibility and
     //    controller veto (including has_command_id && !explicit_or_multi), plus overridden_target.
-    let tenancy = TenancyMode::multi_user(
+    let tenancy = StoreRoster::new(
         ["human:alice"],
         BTreeMap::from([
             ("human:bob".into(), PrincipalRole::Admin),
@@ -3130,7 +3134,7 @@ fn decision_quorum_static_tenancy_mixed_case_revocation_override_meta_and_fast_p
     let store = in_memory_store();
     let rbac = Rbac::new(RbacConfig {
         enabled: true,
-        tenancy: Some(tenancy.clone()),
+        roster: Some(tenancy.clone()),
         ..Default::default()
     });
     store.mutate_hook_context(|hctx| Plugin::register(&rbac, hctx)).unwrap();
@@ -3337,7 +3341,7 @@ fn decision_quorum_static_tenancy_mixed_case_revocation_override_meta_and_fast_p
     // 2. Mixed-case human:Alice whose node:human:Alice is revoked (exact, unnormalized CI, or
     //    deleted) is rejected directly by resolve_decision_inbox_node_scoped (unhooked so
     //    ProtectedWrites owner equality cannot mask the revocation check).
-    let mixed_tenancy = TenancyMode::multi_user(["human:Alice"], BTreeMap::new());
+    let mixed_tenancy = StoreRoster::new(["human:Alice"], BTreeMap::new());
     let mixed_scope = InboxResponderScope {
         tenancy: Some(&mixed_tenancy),
         ..Default::default()
@@ -3461,6 +3465,7 @@ fn decision_quorum_static_tenancy_mixed_case_revocation_override_meta_and_fast_p
             .with_field("decision_kind", json!("choice"))
             .with_field("options", json!(["yes", "no"])),
     );
+    su_store.seed_owner("human:owner").unwrap();
     su_probe.reset_member_reads();
     let ord = resolve_decision_inbox_node(
         &su_store,
@@ -3520,7 +3525,6 @@ fn decision_raw_commit_quorum_events_required_approvals_patch_and_new_node_guard
             auth: CommitCallerAuth {
                 privilege: priv_tier,
                 provenance: Some(prov),
-                multi_user: true,
                 ..Default::default()
             },
             ..Default::default()
@@ -4657,7 +4661,7 @@ fn actor_node_json(id: &str, tags: &[&str], deleted: bool) -> serde_json::Value 
 
 fn human_auth_ctx(
     caller: &str,
-    multi_user: bool,
+    _multi_user: bool,
     privilege: CommitPrivilege,
     provenance: Option<CommitProvenance>,
     initiators: (Option<&str>, Option<&str>),
@@ -4667,7 +4671,6 @@ fn human_auth_ctx(
     CommitValidateContext {
         caller: Caller::new(caller),
         auth: CommitCallerAuth {
-            multi_user,
             privilege,
             provenance,
             initiating_principal: auth_init.map(str::to_string),
@@ -4694,7 +4697,7 @@ fn inbox_human_authority_enforces_symmetric_direct_initiator_and_privilege_clamp
     seed_roster_member(&roster_store, "human:dave", StoreMemberRole::Member, StoreMemberStatus::Active);
 
     let static_store = in_memory_store();
-    let static_tenancy = TenancyMode::MultiUser {
+    let static_tenancy = StoreRoster {
         owners: BTreeSet::from(["human:alice".to_string()]),
         members: BTreeMap::from([
             ("human:carol".to_string(), PrincipalRole::Admin),
@@ -4705,7 +4708,7 @@ fn inbox_human_authority_enforces_symmetric_direct_initiator_and_privilege_clamp
     let meta_store = in_memory_store();
     seed_multi_user_meta(&meta_store);
 
-    let branches: [(&str, &Store, Option<TenancyMode>, bool); 3] = [
+    let branches: [(&str, &Store, Option<StoreRoster>, bool); 3] = [
         ("populated_roster", &roster_store, None, true),
         ("static_multi_user", &static_store, Some(static_tenancy), false),
         ("tenancy_none_mu", &meta_store, None, true),
@@ -5090,7 +5093,7 @@ fn inbox_store_hooks_request_admin_honors_caller_privilege_clamp() {
         .unwrap();
 
     let static_no_resolver = in_memory_store();
-    let static_tenancy = TenancyMode::MultiUser {
+    let static_tenancy = StoreRoster {
         owners: BTreeSet::from(["human:alice".to_string()]),
         members: BTreeMap::from([("human:carol".to_string(), PrincipalRole::Admin)]),
     };
@@ -5132,198 +5135,6 @@ fn inbox_store_hooks_request_admin_honors_caller_privilege_clamp() {
 }
 
 #[test]
-fn decision_validator_rejects_default_human_and_empty_roster_guest_on_multi_user() {
-    use std::collections::BTreeSet;
-
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-
-    // Static MultiUser: human:owner and human:OWNER rejected with/without store:meta, 0 meta reads.
-    for with_meta in [false, true] {
-        let store = in_memory_store();
-        if with_meta {
-            seed_multi_user_meta(&store);
-        }
-        let dec_open = seed_canonical_decision(&store, &["role:human"]);
-        let dec_answered = seed_answered_canonical_decision(&store, &["role:human"]);
-        let static_configs = [
-            (
-                "in_owners",
-                TenancyMode::MultiUser {
-                    owners: BTreeSet::from(["human:owner".to_string(), "human:OWNER".to_string()]),
-                    members: BTreeMap::new(),
-                },
-            ),
-            (
-                "in_members",
-                TenancyMode::MultiUser {
-                    owners: BTreeSet::from(["human:alice".to_string()]),
-                    members: BTreeMap::from([
-                        ("human:owner".to_string(), PrincipalRole::Admin),
-                        ("human:OWNER".to_string(), PrincipalRole::Member),
-                    ]),
-                },
-            ),
-        ];
-        for (cfg_label, tenancy) in static_configs {
-            let inbox_v = InboxResponseValidator::new(Some(tenancy));
-            for who in ["human:owner", "human:OWNER"] {
-                let ctx = human_auth_ctx(
-                    who,
-                    false,
-                    CommitPrivilege::Owner,
-                    Some(CommitProvenance::Directive),
-                    (Some(who), Some(who)),
-                    None,
-                );
-                for (op_label, ops) in [
-                    ("mutate", canonical_decision_answer_ops(&dec_open, who, None)),
-                    ("snooze", canonical_decision_snooze_ops(&dec_open, who)),
-                    ("delete", vec![CommitOp::DeleteNode { id: dec_open.clone(), actor: who.into() }]),
-                    ("awaits_answered", canonical_decision_awaits_ops(&dec_answered, who)),
-                ] {
-                    let (sf, counts) = counting_override_state_fn(&store, Vec::new());
-                    let res = rt.block_on(inbox_v.validate(&ctx, &[], &ops, &sf));
-                    assert!(
-                        matches!(res, Err(CommitError::PermissionDenied(_))),
-                        "static {cfg_label} with_meta={with_meta} {who} {op_label} must be denied, got {res:?}"
-                    );
-                    assert_eq!(
-                        counts.lock().unwrap().get("node:store:meta").copied().unwrap_or(0),
-                        0,
-                        "static {cfg_label} with_meta={with_meta} {who} {op_label} must do 0 store:meta reads"
-                    );
-                }
-            }
-        }
-    }
-
-    // tenancy: None + mu: human:owner and human:OWNER rejected even with Owner/Admin + Directive.
-    let meta_store = in_memory_store();
-    seed_multi_user_meta(&meta_store);
-    let dec_open = seed_canonical_decision(&meta_store, &["role:human"]);
-    let dec_admin = seed_canonical_decision(&meta_store, &["role:admin"]);
-    let dec_answered = seed_answered_canonical_decision(&meta_store, &["role:human"]);
-    let none_v = InboxResponseValidator::new(None);
-    let meta_sf = Some(meta_store.scoped_state_fn(STORE_PRINCIPAL));
-    for auth_mu in [false, true] {
-        for who in ["human:owner", "human:OWNER"] {
-            for priv_tier in [CommitPrivilege::Owner, CommitPrivilege::Admin, CommitPrivilege::None] {
-                let ctx = human_auth_ctx(
-                    who,
-                    auth_mu,
-                    priv_tier,
-                    Some(CommitProvenance::Directive),
-                    (Some(who), Some(who)),
-                    None,
-                );
-                for (op_label, ops) in [
-                    ("mutate", canonical_decision_answer_ops(&dec_open, who, None)),
-                    ("snooze", canonical_decision_snooze_ops(&dec_open, who)),
-                    ("delete", vec![CommitOp::DeleteNode { id: dec_open.clone(), actor: who.into() }]),
-                    ("awaits_answered", canonical_decision_awaits_ops(&dec_answered, who)),
-                ] {
-                    let res = rt.block_on(none_v.validate(&ctx, &[], &ops, &meta_sf));
-                    assert!(
-                        matches!(res, Err(CommitError::PermissionDenied(_))),
-                        "none+mu(auth={auth_mu}) {who} {priv_tier:?} {op_label} must be denied, got {res:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    // Empty-roster tenancy: None + mu: CI " ROLE:GUEST " on exact or lowercase alias node (incl.
-    // alongside role:member) is rejected for Request + None on mutation, snooze, and delete.
-    for (caller, node_key, tags) in [
-        ("human:eve", "node:human:eve", &["actor", " ROLE:GUEST "][..]),
-        ("human:eve", "node:human:eve", &["actor", "role:member", " ROLE:GUEST "][..]),
-        ("human:Eve", "node:human:eve", &["actor", " ROLE:GUEST "][..]),
-        ("human:Eve", "node:human:eve", &["actor", "role:member", " ROLE:GUEST "][..]),
-    ] {
-        let (sf, _) = counting_override_state_fn(
-            &meta_store,
-            vec![(node_key, Ok(Some(actor_node_json("human:eve", tags, false))))],
-        );
-        let ctx = human_auth_ctx(
-            caller,
-            true,
-            CommitPrivilege::None,
-            Some(CommitProvenance::Request),
-            (Some(caller), Some(caller)),
-            None,
-        );
-        for (op_label, ops) in [
-            ("mutate", canonical_decision_answer_ops(&dec_open, caller, None)),
-            ("snooze", canonical_decision_snooze_ops(&dec_open, caller)),
-            ("delete", vec![CommitOp::DeleteNode { id: dec_open.clone(), actor: caller.into() }]),
-        ] {
-            let res = rt.block_on(none_v.validate(&ctx, &[], &ops, &sf));
-            assert!(
-                matches!(res, Err(CommitError::PermissionDenied(_))),
-                "guest {caller} ({node_key} {tags:?}) {op_label} must be denied, got {res:?}"
-            );
-        }
-    }
-
-    // Admin + role:guest with privilege = Admin and direct initiator stays allowed.
-    let (admin_guest_sf, _) = counting_override_state_fn(
-        &meta_store,
-        vec![(
-            "node:human:carol",
-            Ok(Some(actor_node_json("human:carol", &["role:admin", " ROLE:GUEST "], false))),
-        )],
-    );
-    let admin_guest_ctx = human_auth_ctx(
-        "human:carol",
-        true,
-        CommitPrivilege::Admin,
-        Some(CommitProvenance::Request),
-        (Some("human:carol"), Some("human:carol")),
-        None,
-    );
-    for (op_label, ops) in [
-        ("mutate", canonical_decision_answer_ops(&dec_admin, "human:carol", None)),
-        ("snooze", canonical_decision_snooze_ops(&dec_admin, "human:carol")),
-        ("delete", vec![CommitOp::DeleteNode { id: dec_admin.clone(), actor: "human:carol".into() }]),
-    ] {
-        let res = rt.block_on(none_v.validate(&admin_guest_ctx, &[], &ops, &admin_guest_sf));
-        assert!(res.is_ok(), "direct Admin + role:guest {op_label} must stay allowed, got {res:?}");
-    }
-
-    // Static MultiUser listed Member carrying a stale role:guest actor tag is unaffected.
-    let static_mem_v = InboxResponseValidator::new(Some(TenancyMode::MultiUser {
-        owners: BTreeSet::from(["human:alice".to_string()]),
-        members: BTreeMap::from([("human:eve".to_string(), PrincipalRole::Member)]),
-    }));
-    let (mem_guest_sf, _) = counting_override_state_fn(
-        &meta_store,
-        vec![(
-            "node:human:eve",
-            Ok(Some(actor_node_json("human:eve", &[" ROLE:GUEST "], false))),
-        )],
-    );
-    let mem_ctx = human_auth_ctx(
-        "human:eve",
-        true,
-        CommitPrivilege::None,
-        Some(CommitProvenance::Request),
-        (Some("human:eve"), Some("human:eve")),
-        None,
-    );
-    for (op_label, ops) in [
-        ("mutate", canonical_decision_answer_ops(&dec_open, "human:eve", None)),
-        ("snooze", canonical_decision_snooze_ops(&dec_open, "human:eve")),
-        ("delete", vec![CommitOp::DeleteNode { id: dec_open.clone(), actor: "human:eve".into() }]),
-    ] {
-        let res = rt.block_on(static_mem_v.validate(&mem_ctx, &[], &ops, &mem_guest_sf));
-        assert!(
-            res.is_ok(),
-            "static MultiUser listed Member {op_label} must stay allowed, got {res:?}"
-        );
-    }
-}
-
-#[test]
 fn inbox_human_authority_checks_actor_revocation_deleted_alias_and_single_read() {
     use std::collections::BTreeSet;
 
@@ -5332,7 +5143,7 @@ fn inbox_human_authority_checks_actor_revocation_deleted_alias_and_single_read()
     let dec_open = seed_canonical_decision(&store, &["role:human"]);
     let dec_answered = seed_answered_canonical_decision(&store, &["role:human"]);
     let leg_open = seed_legacy_decision(&store, "inbox:leg-actor-open", &["role:human"]);
-    let tenancy = Some(TenancyMode::MultiUser {
+    let tenancy = Some(StoreRoster {
         owners: BTreeSet::from(["human:alice".to_string(), "human:Alice".to_string()]),
         members: BTreeMap::new(),
     });
@@ -5471,138 +5282,6 @@ fn inbox_human_authority_checks_actor_revocation_deleted_alias_and_single_read()
 }
 
 #[test]
-fn single_user_tenancy_denies_on_multi_user_and_preserves_strict_first_retry() {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let su_alice = Some(TenancyMode::single_user("human:alice"));
-    let inbox_v = InboxResponseValidator::new(su_alice.clone());
-
-    for (label, meta_mu, auth_mu, expect_zero_meta_reads) in [
-        ("meta_only", true, false, false),
-        ("auth_only", false, true, true),
-        ("both", true, true, true),
-    ] {
-        let store = in_memory_store();
-        if meta_mu {
-            seed_multi_user_meta(&store);
-        }
-        let targets: [(&str, &[&str]); 3] = [
-            ("role_human", &["role:human"]),
-            ("empty", &[]),
-            ("self", &["human:alice"]),
-        ];
-        for (t_label, handles) in targets {
-            let dec_id = seed_canonical_decision(&store, handles);
-            let dec_answered = seed_answered_canonical_decision(&store, handles);
-            let leg_id = seed_legacy_decision(&store, &format!("inbox:su-{t_label}"), handles);
-            let ctx = human_auth_ctx(
-                "human:alice",
-                auth_mu,
-                CommitPrivilege::Owner,
-                Some(CommitProvenance::Directive),
-                (Some("human:alice"), Some("human:alice")),
-                None,
-            );
-            let checks = [
-                ("dec/mutate", canonical_decision_answer_ops(&dec_id, "human:alice", None)),
-                ("dec/snooze", canonical_decision_snooze_ops(&dec_id, "human:alice")),
-                (
-                    "dec/delete",
-                    vec![CommitOp::DeleteNode { id: dec_id.clone(), actor: "human:alice".into() }],
-                ),
-                (
-                    "dec/awaits_answered",
-                    canonical_decision_awaits_ops(&dec_answered, "human:alice"),
-                ),
-                ("inbox/mutate", legacy_decision_answer_ops(&leg_id, "human:alice", None)),
-            ];
-            for (op_label, ops) in checks {
-                let (sf, counts) = counting_override_state_fn(&store, Vec::new());
-                let res = rt.block_on(inbox_v.validate(&ctx, &[], &ops, &sf));
-                assert!(
-                    matches!(res, Err(CommitError::PermissionDenied(_))),
-                    "SingleUser {label} {t_label} {op_label} must be denied, got {res:?}"
-                );
-                if expect_zero_meta_reads {
-                    assert_eq!(
-                        counts.lock().unwrap().get("node:store:meta").copied().unwrap_or(0),
-                        0,
-                        "SingleUser {label} {t_label} {op_label} must do 0 store:meta reads"
-                    );
-                }
-            }
-        }
-    }
-
-    // store:meta read error fails closed with CommitError::Backend when auth.multi_user is false.
-    let err_store = in_memory_store();
-    let err_dec = seed_canonical_decision(&err_store, &["role:human"]);
-    let err_leg = seed_legacy_decision(&err_store, "inbox:su-meta-err", &["role:human"]);
-    let (err_sf, _) = counting_override_state_fn(
-        &err_store,
-        vec![("node:store:meta", Err("meta read boom".to_string()))],
-    );
-    let err_ctx = human_auth_ctx(
-        "human:alice",
-        false,
-        CommitPrivilege::None,
-        None,
-        (None, None),
-        None,
-    );
-    let err_checks = [
-        ("dec/mutate", canonical_decision_answer_ops(&err_dec, "human:alice", None)),
-        ("dec/snooze", canonical_decision_snooze_ops(&err_dec, "human:alice")),
-        (
-            "dec/delete",
-            vec![CommitOp::DeleteNode { id: err_dec.clone(), actor: "human:alice".into() }],
-        ),
-        ("inbox/mutate", legacy_decision_answer_ops(&err_leg, "human:alice", None)),
-    ];
-    for (op_label, ops) in err_checks {
-        let res = rt.block_on(inbox_v.validate(&err_ctx, &[], &ops, &err_sf));
-        assert!(
-            matches!(res, Err(CommitError::Backend(_))),
-            "SingleUser store:meta Err on {op_label} must return Backend, got {res:?}"
-        );
-    }
-
-    // Real !multi_user SingleUser stores still succeed via ProtectedWrites strict-first retry.
-    for (label, who, tenancy) in [
-        ("su_alice", "human:alice", su_alice),
-        ("none_owner", "human:owner", None),
-        ("su_owner", "human:owner", Some(TenancyMode::single_user("human:owner"))),
-    ] {
-        let store = in_memory_store();
-        store
-            .register_commit_validator(Arc::new(InboxResponseValidator::new(tenancy)))
-            .unwrap();
-        let caller = Caller::new(who);
-        let dec_ans = seed_canonical_decision(&store, &["role:owner"]);
-        let dec_del = seed_canonical_decision(&store, &["role:human"]);
-        store
-            .commit_as(&caller, &[], &canonical_decision_snooze_ops(&dec_ans, who))
-            .unwrap_or_else(|e| panic!("{label} snooze retry failed: {e}"));
-        store
-            .commit_as(&caller, &[], &canonical_decision_answer_ops(&dec_ans, who, None))
-            .unwrap_or_else(|e| panic!("{label} answer retry failed: {e}"));
-        store
-            .commit_as(&caller, &[], &canonical_decision_awaits_ops(&dec_ans, who))
-            .unwrap_or_else(|e| panic!("{label} answered awaits retry failed: {e}"));
-        store
-            .commit_as(
-                &caller,
-                &[],
-                &[CommitOp::DeleteNode { id: dec_del, actor: who.into() }],
-            )
-            .unwrap_or_else(|e| panic!("{label} delete retry failed: {e}"));
-        let leg_id = seed_legacy_decision(&store, "inbox:su-retry-leg", &[]);
-        store
-            .commit_as(&caller, &[], &legacy_decision_answer_ops(&leg_id, who, None))
-            .unwrap_or_else(|e| panic!("{label} legacy answer retry failed: {e}"));
-    }
-}
-
-#[test]
 fn v1_decision_supersede_snooze_bounds_and_policy_grant_two_step() {
     use impromptu_services::decision::{
         apply_decision_mutation, create_decision_node, decide_decision_with_policy_grant,
@@ -5672,7 +5351,7 @@ fn v1_decision_supersede_snooze_bounds_and_policy_grant_two_step() {
     }
     store.set_enforce_registered_schemas(true).unwrap();
 
-    let tenancy = TenancyMode::multi_user(
+    let tenancy = StoreRoster::new(
         ["human:alice"],
         BTreeMap::from([("human:bob".into(), PrincipalRole::Admin)]),
     );

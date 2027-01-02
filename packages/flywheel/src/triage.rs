@@ -4705,10 +4705,11 @@ pub fn reconcile_lane_stop_escalations(
         MergeTrainState, PromoteTrainState, STATE_MERGE_TRAIN_KEY, STATE_PROMOTE_TRAIN_KEY,
     };
     let state_owner = canonical_caller_principal(&caller.principal)?;
-    let promote_id = format_state_node_id(&caller.principal, STATE_PROMOTE_TRAIN_KEY)
-        .unwrap_or_else(|_| format!("state:{}:{STATE_PROMOTE_TRAIN_KEY}", caller.principal));
-    let merge_id = format_state_node_id(&caller.principal, STATE_MERGE_TRAIN_KEY)
-        .unwrap_or_else(|_| format!("state:{}:{STATE_MERGE_TRAIN_KEY}", caller.principal));
+    let store_ns = impromptu_core::state::STORE_PRINCIPAL;
+    let promote_id = format_state_node_id(store_ns, STATE_PROMOTE_TRAIN_KEY)
+        .unwrap_or_else(|_| format!("state:{store_ns}:{STATE_PROMOTE_TRAIN_KEY}"));
+    let merge_id = format_state_node_id(store_ns, STATE_MERGE_TRAIN_KEY)
+        .unwrap_or_else(|_| format!("state:{store_ns}:{STATE_MERGE_TRAIN_KEY}"));
 
     let mut active_specs = Vec::new();
     let mut queue_counts: Option<(usize, usize)> = None;

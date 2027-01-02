@@ -24,7 +24,7 @@ use impromptu_services::{
     upsert_channel_acl, upsert_store_member, AccessDecision, AodElevationRequest, ChannelAcl,
     ElevationsConfig, PowerGroup, PreflightVerdict, PrincipalRole, Rbac, RbacConfig,
     RbacReadAuthorizer, ScopedStoreGuard, StoreMember, StoreMemberRole, StoreMemberStatus,
-    StoreOperation, TenancyMode, TrustedContext, RBAC_READ_AUTHORIZER_NAME,
+    StoreOperation, StoreRoster, TrustedContext, RBAC_READ_AUTHORIZER_NAME,
 };
 use impromptu_store::adapter::{verify_pinned_store_uid, StoreAccessMode, TRUSTED_TURN_STORE};
 use impromptu_store::policy::{EDGE_KIND_OWNED_BY, PERMISSION_DENIED_PREFIX, STORE_META_NODE_ID};
@@ -83,18 +83,18 @@ fn is_node_put_denied(err: &str) -> bool {
 fn setup_multi_user_store(
     owners: &[&str],
     members: &[(&str, PrincipalRole)],
-) -> (Store, TenancyMode, Rbac, Arc<RbacReadAuthorizer>) {
-    let tenancy = TenancyMode::multi_user(
+) -> (Store, StoreRoster, Rbac, Arc<RbacReadAuthorizer>) {
+    let tenancy = StoreRoster::new(
         owners.iter().copied(),
         members
             .iter()
             .map(|(k, r)| ((*k).to_string(), *r))
             .collect::<BTreeMap<_, _>>(),
     );
-    let store = in_memory_store().with_multi_user(true).unwrap();
+    let store = in_memory_store();
     let rbac = Rbac::new(RbacConfig {
         enabled: true,
-        tenancy: Some(tenancy.clone()),
+        roster: Some(tenancy.clone()),
         ..RbacConfig::default()
     });
     store.install_hook_plugin(&rbac).unwrap();
@@ -150,7 +150,6 @@ fn policy_for(principal: &str, authz: &Arc<RbacReadAuthorizer>) -> SessionReadPo
         bound: principal.to_string(),
         is_human: principal.starts_with("human:"),
         restricted_tables: BTreeSet::new(),
-        multi_user: false,
         authorizer: Some(ReadAuthorizerHandle::new(
             Arc::clone(authz) as Arc<dyn ReadAuthorizer>,
         )),
@@ -357,7 +356,7 @@ async fn th1_to_th10_services_threat_model_regression() {
                 "human:alice",
                 None,
                 false,
-                TenancyMode::single_user("human:alice"),
+                StoreRoster::solo("human:alice"),
             ),
         ),
     )
@@ -637,19 +636,19 @@ async fn th1_to_th10_services_threat_model_regression() {
     // TH-5: Read isolation, zero existence oracle & file_action confinement (blobs/ & artifacts/ only).
     let read_fn = |req: StoreRead| store.backend().read(req);
     assert_eq!(
-        authz.can_read_node(&ReadAuthContext { principal: "human:bob".into(), is_human: true, multi_user: true }, &exec_msg, Some(&read_fn)),
+        authz.can_read_node(&ReadAuthContext { principal: "human:bob".into(), is_human: true}, &exec_msg, Some(&read_fn)),
         Ok(false)
     );
     assert_eq!(
-        authz.can_read_node(&ReadAuthContext { principal: "human:dave".into(), is_human: true, multi_user: true }, &main_msg, Some(&read_fn)),
+        authz.can_read_node(&ReadAuthContext { principal: "human:dave".into(), is_human: true}, &main_msg, Some(&read_fn)),
         Ok(false)
     );
     assert_eq!(
-        authz.can_read_node(&ReadAuthContext { principal: "human:carol".into(), is_human: true, multi_user: true }, &owner_note, Some(&read_fn)),
+        authz.can_read_node(&ReadAuthContext { principal: "human:carol".into(), is_human: true}, &owner_note, Some(&read_fn)),
         Ok(false)
     );
     assert_eq!(
-        authz.can_read_node(&ReadAuthContext { principal: "human:alice".into(), is_human: true, multi_user: true }, &owner_note, Some(&read_fn)),
+        authz.can_read_node(&ReadAuthContext { principal: "human:alice".into(), is_human: true}, &owner_note, Some(&read_fn)),
         Ok(true)
     );
 
@@ -790,7 +789,7 @@ async fn th1_to_th10_services_threat_model_regression() {
     assert!(seq > 0);
     // Revoked Bob cannot read main_msg or commit new posts; historical msg-main-1 remains intact!
     assert_eq!(
-        authz.can_read_node(&ReadAuthContext { principal: "human:bob".into(), is_human: true, multi_user: true }, &main_msg, Some(&read_fn)),
+        authz.can_read_node(&ReadAuthContext { principal: "human:bob".into(), is_human: true}, &main_msg, Some(&read_fn)),
         Ok(false)
     );
     assert!(is_node_put_denied(

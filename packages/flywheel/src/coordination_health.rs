@@ -1411,7 +1411,8 @@ fn store_policy_enforces_strict_edges(store: &dyn StoreBackend) -> bool {
     if !store.is_remote_rpc() {
         const PROBE_ID: &str = "__imp_strict_edge_probe__";
         let untyped_probe_kind: Option<String> = Option::default();
-        if let Err(err) = store.commit(
+        if let Err(err) = store.commit_as_caller(
+            impromptu_core::state::STORE_PRINCIPAL,
             &[impromptu_core::state::Precondition::NodeVersion {
                 id: PROBE_ID.to_string(),
                 expected: u64::MAX,
@@ -1419,9 +1420,10 @@ fn store_policy_enforces_strict_edges(store: &dyn StoreBackend) -> bool {
             &[impromptu_core::state::CommitOp::PutEdge {
                 src: PROBE_ID.to_string(),
                 dst: impromptu_core::state::Handle::Node(PROBE_ID.to_string()),
-                actor: impromptu_core::state::OMITTED_ACTOR.to_string(),
+                actor: impromptu_core::state::STORE_PRINCIPAL.to_string(),
                 kind: untyped_probe_kind,
             }],
+            &[],
         ) {
             if err.to_string().contains("edge kind must not be empty") {
                 return true;

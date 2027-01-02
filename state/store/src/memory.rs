@@ -9,15 +9,15 @@ use crate::backend::{
     normalize_filter_tags as normalize_tag_filter, normalize_tags, op_lease_expires_at, opt_trimmed,
     opt_trimmed_str, resolve_op_status, resolve_put_node_owner, table_event_payload,
     table_event_target, tags_match_query as node_matches_tag_filters, validate_boot_id,
-    validate_caller_principal, validate_client_op_id, validate_commit_inputs, validate_edge_kind,
+    validate_client_op_id, validate_commit_inputs, validate_edge_kind,
     validate_id,
-    validate_lease_fence_args, validate_multi_user_commit, validate_request_hash,
+    validate_commit_actors, validate_lease_fence_args, validate_request_hash,
     validate_sibling_filename, validate_snapshot_reads, validate_table_revs_request,
     verify_lease_fence, ClockFn,
     CommitError, CommitMeta, CommitOp, CommitResult, Edge, Handle, Node, NodeTagEntry,
     OpCompletion, OpDedupeLimits, OpReserveResult, OpStatusKind, OpStatusRecord, Precondition,
     StoreBackend, StoreEvent, StoreEventKind, StoreFileAction, StoreFileResult, StoreRead,
-    StoreReadResult, StoreSnapshot, StoreSyncMeta, TagCount, DEFAULT_HUMAN_PRINCIPAL,
+    StoreReadResult, StoreSnapshot, StoreSyncMeta, TagCount,
     OMITTED_ACTOR, OP_DEDUPE_PRUNE_BATCH, STORE_PRINCIPAL,
 };
 use crate::orm::{
@@ -1018,12 +1018,6 @@ impl MemoryBackend {
             siblings: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
-    fn is_store_meta_multi_user(&self) -> bool {
-        let st = lock_or_recover(&self.state);
-        st.nodes
-            .get(crate::policy::STORE_META_NODE_ID)
-            .is_some_and(crate::policy::is_multi_user_meta_node)
-    }
     pub fn with_clock(mut self, clock: ClockFn) -> Self {
         self.clock = clock;
         self
@@ -1105,15 +1099,8 @@ impl StoreBackend for MemoryBackend {
     }
 
     fn commit(&self, pre: &[Precondition], ops: &[CommitOp]) -> Result<CommitResult, CommitError> {
-        match validate_multi_user_commit(None, ops) {
-            Ok(()) => self.commit_with_meta(STORE_PRINCIPAL, pre, ops, &CommitMeta::default()),
-            Err(err) => self
-                .commit_with_meta(DEFAULT_HUMAN_PRINCIPAL, pre, ops, &CommitMeta::default())
-                .map_err(|e| match e {
-                    CommitError::PermissionDenied(_) => err,
-                    other => other,
-                }),
-        }
+        validate_commit_actors(None, ops)?;
+        self.commit_with_meta(STORE_PRINCIPAL, pre, ops, &CommitMeta::default())
     }
 
     fn commit_with_meta(
@@ -1123,16 +1110,7 @@ impl StoreBackend for MemoryBackend {
         ops: &[CommitOp],
         meta: &CommitMeta,
     ) -> Result<CommitResult, CommitError> {
-        if let Err(err) = validate_multi_user_commit(Some(caller), ops) {
-            if self.is_store_meta_multi_user() {
-                return Err(err);
-            }
-        }
-        if let Err(err @ CommitError::PermissionDenied(_)) =
-            validate_caller_principal("caller", caller)
-        {
-            return Err(err);
-        }
+        validate_commit_actors(Some(caller), ops)?;
         let dedupe_key = match meta.client_op_id.as_deref() {
             Some(raw_id) => {
                 let c_id = validate_id("caller", caller).map_err(CommitError::Validation)?;
@@ -1159,10 +1137,9 @@ impl StoreBackend for MemoryBackend {
                 next.check_pre(p)?;
             }
             next.active_client_op_id = dedupe_key.as_ref().map(|(_, id, _)| id.clone());
-            let fallback_caller = crate::backend::effective_fallback_caller(caller);
             let mut r = CommitResult::default();
             for op in ops {
-                next.apply_op(op, pre, fallback_caller, now, &mut r)?;
+                next.apply_op(op, pre, caller, now, &mut r)?;
             }
             for table in mutated_tables_from_result(&r) {
                 let rev = next.table_revs.entry(table.to_owned()).or_insert(0);

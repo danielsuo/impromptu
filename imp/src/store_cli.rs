@@ -33,10 +33,7 @@ pub struct StoreSeedArgs {
     /// Validate and compile all 8 `policy:*` documents and compute diff without mutating the Store.
     #[arg(long = "dry-run")]
     pub dry_run: bool,
-    /// Enable `multi_user` tenancy on the target Store when seeding.
-    #[arg(long = "multi-user")]
-    pub multi_user: bool,
-    /// Optional `human:<id>` principal to ensure as an active `owner` in `store_members` (requires `--multi-user`; rejects `human:owner`).
+    /// Optional canonical `human:<id>` principal to ensure as an active `owner` in `store_members`.
     #[arg(long)]
     pub owner: Option<String>,
     /// Remote HTTP(S) `imp state --http` base URL to seed over HTTP instead of opening locally.
@@ -65,7 +62,6 @@ impl fmt::Debug for StoreSeedArgs {
             .field("profile", &self.profile)
             .field("extra_policy_files", &self.extra_policy_files)
             .field("dry_run", &self.dry_run)
-            .field("multi_user", &self.multi_user)
             .field("owner", &self.owner)
             .field("url", &self.url.as_deref().map(redact_store_uri))
             .field("auth_token_env", &self.auth_token_env.as_deref().map(crate::store_server::debug_env_var_name))
@@ -111,7 +107,7 @@ fn validate_seed_flags(
         }
         let _ = validate_env_var_name("--auth-token-env", var)?;
     }
-    let _ = validate_seed_owner(seed.owner.as_deref(), seed.multi_user.then_some(true))?;
+    let _ = validate_seed_owner(seed.owner.as_deref())?;
     Ok(())
 }
 
@@ -150,7 +146,6 @@ pub async fn run_store_seed_command(
     let apply_opts = SeedApplyOpts {
         profile: seed.profile.trim().to_ascii_lowercase(),
         dry_run: seed.dry_run,
-        multi_user: seed.multi_user.then_some(true),
         owner: seed.owner.clone(),
     };
 
@@ -221,12 +216,9 @@ pub async fn run_store_seed_command(
         let registry = StoreBackendRegistry::with_defaults();
         match registry.resolve(&cli_opts) {
             Ok(resolved) => {
-                let mut server_auth = StoreServerAuth::from_env()
+                let server_auth = StoreServerAuth::from_env()
                     .with_config_path(cfg_path.clone())
                     .with_plugin_roots(Vec::new());
-                if seed.multi_user && !seed.dry_run {
-                    server_auth = server_auth.with_multi_user(true);
-                }
                 if matches!(
                     resolved,
                     crate::store_server::ResolvedStoreBackend::Registered(ref e)

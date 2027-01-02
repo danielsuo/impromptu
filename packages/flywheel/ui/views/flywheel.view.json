@@ -37,7 +37,7 @@
       "capability": "state.read:flywheel",
       "read": {
         "Node": {
-          "id": "state:human:owner:flywheel.promote_train.state"
+          "id": "state:store:flywheel.promote_train.state"
         }
       }
     },

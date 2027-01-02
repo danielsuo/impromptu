@@ -753,6 +753,7 @@ async fn ec2_ec3_standalone_oop_fails_closed_redacts_secrets_and_enforces_least_
 async fn ec4_ec5_command_backend_guard_and_inproc_host_parity() {
     assert_manifest_capabilities();
     let store = in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     store
         .register_graph_schemas(register_flywheel_graph_schemas)
         .expect("register flywheel schemas");

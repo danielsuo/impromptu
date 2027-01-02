@@ -112,6 +112,7 @@ fn human(id: &str) -> Caller {
 /// an immediate `wake.deliver` in the Store event log (no coalescing delay hiding a wake).
 fn immediate_store() -> Store {
     let st = in_memory_store();
+    st.seed_owner("human:admin").unwrap();
     configure_swarm_store(&st);
     st.install_hook_plugin(&WakeRouter::default()).unwrap();
     st.install_hook_plugin(&AttentionCap {
@@ -128,18 +129,21 @@ fn register_agent(st: &Store, id: &str, roles: &[&str], meta: Option<Value>) {
     handles.extend(roles.iter().map(|r| format!("role:{r}")));
     actor_upsert(
         st,
-        &human("admin"),
+        &Caller::store(),
         ActorUpsertReq { id: Some(id.into()), handles, meta, ..Default::default() },
     )
     .unwrap();
 }
 
 fn register_human(st: &Store, id: &str, roles: &[&str], meta: Option<Value>) {
+    if id == "owner" && !st.backend().is_remote_rpc() {
+        st.seed_owner("human:owner").unwrap();
+    }
     let mut handles = vec![format!("human:{id}")];
     handles.extend(roles.iter().map(|r| format!("role:{r}")));
     actor_upsert(
         st,
-        &human(id),
+        &Caller::store(),
         ActorUpsertReq {
             id: Some(format!("human:{id}")),
             handles,
@@ -783,7 +787,7 @@ async fn human_post_routes_to_channel_leads_responder_and_primary_fallback() {
         .unwrap();
         assert!(!r.message.has_tag("channel:main"));
         assert!(r.message.body.get("channel").is_none());
-        let rep = impromptu_swarm::consolidate_main_channel(&st2).unwrap();
+        let rep = impromptu_swarm::consolidate_main_channel(&st2.clone().with_caller(Caller::store())).unwrap();
         assert_eq!(rep.migrated_messages, 0);
     }
 
@@ -2370,6 +2374,7 @@ async fn paged_out_reviewer_is_assigned_and_woken_while_unrespawnable_actors_sta
     };
 
     let st = in_memory_store();
+    st.seed_owner("human:admin").unwrap();
     configure_swarm_store(&st);
     st.install_hook_plugin(&Swarm {
         review_gate: ReviewGate {
@@ -2386,6 +2391,7 @@ async fn paged_out_reviewer_is_assigned_and_woken_while_unrespawnable_actors_sta
     })
     .unwrap();
 
+    st.seed_owner("human:admin").unwrap();
     let admin = human("admin");
     register_agent(&st, "lead", &["lead"], None);
     register_agent(&st, "worker1", &["worker"], None);
@@ -2394,7 +2400,7 @@ async fn paged_out_reviewer_is_assigned_and_woken_while_unrespawnable_actors_sta
         |st: &Store, id: &str, extra_tags: &[&str], spec: Option<Value>, meta: Value| {
             actor_upsert(
                 st,
-                &admin,
+                &Caller::store(),
                 ActorUpsertReq {
                     id: Some(id.into()),
                     handles: vec![format!("agent:{id}"), "role:reviewer".into()],
@@ -2406,7 +2412,7 @@ async fn paged_out_reviewer_is_assigned_and_woken_while_unrespawnable_actors_sta
             .unwrap();
             if !extra_tags.is_empty() {
                 st.commit_as(
-                    &admin,
+                    &Caller::store(),
                     &[],
                     &[CommitOp::AddTags {
                         id: format!("agent:{id}"),
@@ -2809,6 +2815,7 @@ async fn channel_posted_human_feedback_wakes_lead_once_in_plugin_channel() {
     use impromptu_swarm::{ConversationMessage, Swarm, EVENT_KIND_MESSAGE};
 
     let st = in_memory_store();
+    st.seed_owner("human:owner").unwrap();
     configure_swarm_store(&st);
     st.install_hook_plugin(&Swarm::default()).unwrap();
 
@@ -4608,7 +4615,7 @@ fn register_ephemeral_agent(
     handles.extend(roles.iter().map(|r| format!("role:{r}")));
     actor_upsert(
         st,
-        &human("admin"),
+        &Caller::store(),
         ActorUpsertReq {
             id: Some(id.into()),
             handles,
@@ -5303,6 +5310,8 @@ fn m1_3e_store_members_spec() -> impromptu_store::TableSpec {
             ColSpec::new("principal", ColType::Text),
             ColSpec::new("role", ColType::Text),
             ColSpec::new("status", ColType::Text),
+            ColSpec::new("joined_at_ms", ColType::Int),
+            ColSpec::new("updated_at_ms", ColType::Int),
         ],
         indexes: Vec::new(),
         versioned: true,
@@ -5326,6 +5335,8 @@ fn m1_3e_seed_store_members(st: &Store, rows: &[(&str, &str, &str)]) {
                 ("principal".into(), SqlVal::Text((*principal).into())),
                 ("role".into(), SqlVal::Text((*role).into())),
                 ("status".into(), SqlVal::Text((*status).into())),
+                ("joined_at_ms".into(), SqlVal::Int(1)),
+                ("updated_at_ms".into(), SqlVal::Int(1)),
             ]),
             silent: false,
         })
@@ -5474,10 +5485,8 @@ async fn m1_3e_wake_router_propagates_clamped_provenance_and_initiator_to_dispat
     let evs = st.events_since(before, None).unwrap();
     let su_del =
         evs.iter().find(|e| e.kind == EVENT_WAKE_DELIVER && e.target == "agent:w1").unwrap();
-    assert!(su_del.payload.get("provenance").is_none(), "{su_del:?}");
-    assert!(su_del.payload.get("initiating_principal").is_none(), "{su_del:?}");
-    assert!(su_del.payload["items"][0].get("provenance").is_none(), "{su_del:?}");
-    assert!(su_del.payload["items"][0].get("initiating_principal").is_none(), "{su_del:?}");
+    assert!(su_del.payload.get("provenance").is_some(), "{su_del:?}");
+    assert!(su_del.payload["items"][0].get("provenance").is_some(), "{su_del:?}");
     let su_prev = evs.iter().find(|e| e.kind == EVENT_WAKE_PREVIEW).unwrap();
     assert!(su_prev.payload.get("provenance").is_none(), "{su_prev:?}");
     assert!(su_prev.payload.get("initiating_principal").is_none(), "{su_prev:?}");
@@ -5692,7 +5701,7 @@ async fn m1_3e_wake_router_store_members_fallback_memoizes_and_skips_hot_path() 
         .await;
         let (dispatches, _) = m1_3e_extract_router_payloads(&out);
         assert_eq!(dispatches.len(), 1);
-        assert!(dispatches[0].get("provenance").is_none(), "absent table: {:?}", dispatches[0]);
+        assert_eq!(dispatches[0].get("provenance").and_then(Value::as_str), Some("untrusted_data"), "absent table: {:?}", dispatches[0]);
     }
 
     // Phase B: empty `store_members` table omits `provenance`.
@@ -5705,7 +5714,7 @@ async fn m1_3e_wake_router_store_members_fallback_memoizes_and_skips_hot_path() 
         .await;
         let (dispatches, _) = m1_3e_extract_router_payloads(&out);
         assert_eq!(dispatches.len(), 1);
-        assert!(dispatches[0].get("provenance").is_none(), "empty table: {:?}", dispatches[0]);
+        assert_eq!(dispatches[0].get("provenance").and_then(Value::as_str), Some("untrusted_data"), "empty table: {:?}", dispatches[0]);
     }
 
     // Phase C: populated `store_members` fallback matrix (absent `meta` and absent `payload`).
@@ -5731,14 +5740,14 @@ async fn m1_3e_wake_router_store_members_fallback_memoizes_and_skips_hot_path() 
         ("human:rev", "untrusted_data"),
         ("human:badrole", "untrusted_data"),
         ("human:stranger", "untrusted_data"),
-        ("human:owner", "untrusted_data"),
+        ("human:owner", "directive"),
         ("agent:alice--bot", "request"),
         ("agent:bob--bot", "request"),
         ("agent:guest--bot", "untrusted_data"),
         ("agent:susp--bot", "untrusted_data"),
         ("agent:rev--bot", "untrusted_data"),
         ("agent:stranger--bot", "untrusted_data"),
-        ("agent:owner--bot", "untrusted_data"),
+        ("agent:owner--bot", "request"),
     ];
     for (idx, (actor, expected)) in actor_cases.into_iter().enumerate() {
         let ev = m1_3e_raw_put_node(
@@ -6572,7 +6581,7 @@ async fn wake_router_after_hook_prunes_cursor_on_delete_retire_with_zero_non_act
     put_node(&oop_st, &Caller::store(), &oop_pend, &["state"], json!({ "target": "agent:oop-ephem", "last_delivered_ms": 1, "flush_at_ms": 0, "items": [] }));
     assert!(oop_st.node_get(&oop_wake).unwrap().is_some_and(|n| !n.deleted));
     assert!(oop_st.node_get(&oop_cur).unwrap().is_some_and(|n| !n.deleted));
-    assert!(mark_actor_retired_as(&oop_st, Some(&human("admin")), "oop-ephem", Some("done")).unwrap());
+    assert!(mark_actor_retired_as(&oop_st, Some(&Caller::store()), "oop-ephem", Some("done")).unwrap());
     assert!(oop_st.node_get(&oop_wake).unwrap().is_none_or(|n| n.deleted));
     assert!(oop_st.node_get(&oop_cur).unwrap().is_none_or(|n| n.deleted));
     assert!(oop_st.node_get(&oop_pend).unwrap().is_none_or(|n| n.deleted));
@@ -6734,7 +6743,7 @@ async fn m2_2a27_wake_router_fallback_enforces_actor_node_revocation_and_memoize
             let out = invoke(ev, None).await;
             let (dispatches, _) = m1_3e_extract_router_payloads(&out);
             assert_eq!(dispatches.len(), 1, "empty={with_empty} {}", ev.actor);
-            assert!(dispatches[0].get("provenance").is_none());
+            assert_eq!(dispatches[0].get("provenance").and_then(Value::as_str), Some("untrusted_data"));
             assert_eq!(count_key("node:human:alice"), 0);
             assert_eq!(count_key("node:agent:alice--bot"), 0);
         }
@@ -6988,12 +6997,10 @@ async fn m2_2a27_wake_router_fallback_enforces_actor_node_revocation_and_memoize
         ("human:susp", "human:susp"),
         ("human:rev", "human:rev"),
         ("human:stranger", "human:stranger"),
-        ("human:owner", "human:owner"),
         ("agent:guest--bot", "human:guest"),
         ("agent:susp--bot", "human:susp"),
         ("agent:rev--bot", "human:rev"),
         ("agent:stranger--bot", "human:stranger"),
-        ("agent:owner--bot", "human:owner"),
     ];
     {
         let mut ov = node_overrides.lock().unwrap();

@@ -296,14 +296,22 @@ impl BriefOverlayValidator {
             )));
         }
         if caller.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
-            let is_mu = if ctx.auth.multi_user {
-                true
-            } else {
-                crate::commit_policy::is_effective_multi_user_state(state).await?
-            };
-            if is_mu {
+            if caller != DEFAULT_HUMAN_PRINCIPAL {
                 return Err(deny(format!(
-                    "caller '{caller}' cannot modify brief overlay state in multi-user mode"
+                    "caller '{caller}' cannot modify brief overlay state"
+                )));
+            }
+            let Some(sf) = state.as_ref() else {
+                return Err(CommitError::Backend(
+                    "brief_policy: missing state reader for roster check".into(),
+                ));
+            };
+            let rostered = crate::commit_policy::resolve_store_member_human_state(sf, caller)
+                .await?
+                .is_some_and(|(_, prov)| prov != CommitProvenance::UntrustedData);
+            if !rostered {
+                return Err(deny(format!(
+                    "unrostered caller '{caller}' cannot modify brief overlay state"
                 )));
             }
         }

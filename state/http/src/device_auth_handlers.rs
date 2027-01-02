@@ -4,7 +4,8 @@
 use crate::auth::{
     append_strict_web_cookies, check_ambient_csrf, check_cookie_csrf, client_ip_from_request,
     device_cookie_header, extract_bearer_token, has_any_cookie, has_named_cookie,
-    is_allowed_origin_host, is_https_request, is_multi_user_store_meta, lookup_store_member_row,
+    is_allowed_origin_host, is_https_request, lookup_store_member_row,
+    PRINCIPAL_NOT_PERMITTED_REASON,
     parse_single_origin, principal_node_revoked_reason, resolve_request_origin_with,
     session_cookie_header,
     require_principal_or_rostered_default, should_set_device_cookie_secure,
@@ -106,29 +107,8 @@ fn read_unrevoked_human_node_version(
     Ok(existing_ver)
 }
 
-fn set_cloud_bootstrap_multi_user(
-    state: &AppState,
-    backend: &dyn StoreBackend,
-) -> Result<(), ApiError> {
-    match state.store.set_multi_user(true) {
-        Ok(true) => {
-            state.invalidate_and_bump_acl();
-            Ok(())
-        }
-        Ok(false) => Ok(()),
-        Err(err @ CommitError::PreconditionFailed(_)) => {
-            if is_multi_user_store_meta(backend)? {
-                Ok(())
-            } else {
-                Err(ApiError::from_commit_error(err))
-            }
-        }
-        Err(err) => Err(ApiError::from_commit_error(err)),
-    }
-}
-
 fn accept_existing_bootstrap_owner(
-    state: &AppState,
+    _state: &AppState,
     backend: &dyn StoreBackend,
     principal: &Principal,
     recheck_node: bool,
@@ -153,9 +133,6 @@ fn accept_existing_bootstrap_owner(
             return Err(ApiError::forbidden_reason(reason));
         }
     }
-    if !state.config.read_only && !is_multi_user_store_meta(backend)? {
-        set_cloud_bootstrap_multi_user(state, backend)?;
-    }
     Ok(true)
 }
 
@@ -177,9 +154,9 @@ fn check_populated_bootstrap_roster(
     ))
 }
 
-/// Validates and records the Mode B cloud bootstrap owner in the Store before
-/// burning the offer, without forcing multi-user mode when `principal` is the
-/// single-user `human:owner` default (preserving immediate `Owner` cookie access).
+/// Validates and records the Mode B cloud bootstrap owner in `store_members`
+/// before burning the offer (including exact `human:owner` so it receives
+/// immediate `Owner` cookie access through the unified roster, ADR 0001 §4.1).
 pub(crate) fn record_cloud_bootstrap_owner(state: &AppState, principal: &str) -> Result<(), ApiError> {
     let parsed = Principal::parse(principal)
         .ok()
@@ -187,9 +164,12 @@ pub(crate) fn record_cloud_bootstrap_owner(state: &AppState, principal: &str) ->
         .ok_or_else(|| ApiError::forbidden_reason("cloud bootstrap requires a human principal"))?;
     let backend = state.store.backend().as_ref();
     let now_ms = backend.now_ms();
-    if let Ok(canon) =
+    let canon = if parsed.as_str() == impromptu_core::state::DEFAULT_HUMAN_PRINCIPAL {
+        Ok(impromptu_core::state::DEFAULT_HUMAN_PRINCIPAL.to_string())
+    } else {
         validate_human_member_principal("principal", parsed.as_str(), ApiError::forbidden)
-    {
+    };
+    if let Ok(canon) = canon {
         let bare = canon.strip_prefix("human:").ok_or_else(ApiError::forbidden)?;
         let canon_principal = Principal::Human(canon.clone());
         let existing_ver =
@@ -255,7 +235,7 @@ pub(crate) fn record_cloud_bootstrap_owner(state: &AppState, principal: &str) ->
         return match state.store.commit_as(&Caller::store(), &pre, &ops) {
             Ok(_) => {
                 state.invalidate_and_bump_acl();
-                set_cloud_bootstrap_multi_user(state, backend)
+                Ok(())
             }
             Err(err @ CommitError::PreconditionFailed(_)) => {
                 if let Some(reason) = principal_node_revoked_reason(backend, &canon_principal)? {
@@ -272,43 +252,7 @@ pub(crate) fn record_cloud_bootstrap_owner(state: &AppState, principal: &str) ->
         };
     }
 
-    let has_members = store_members_is_populated(backend).map_err(|_| ApiError::internal())?;
-    let meta_mu = is_multi_user_store_meta(backend)?;
-    if state.server_auth.is_multi_user() || has_members || meta_mu {
-        return Err(ApiError::forbidden_reason(
-            "principal is not permitted in MultiUser mode",
-        ));
-    }
-    if read_unrevoked_human_node_version(backend, &parsed)?.is_some() || state.config.read_only {
-        return Ok(());
-    }
-    let human_id = parsed.as_str();
-    let pre = vec![Precondition::NodeVersion {
-        id: human_id.to_string(),
-        expected: 0,
-    }];
-    let ops = vec![CommitOp::PutNode {
-        id: Some(human_id.to_string()),
-        tags: vec!["actor".into(), "human".into(), "role:owner".into()],
-        owner: human_id.to_string(),
-        body: serde_json::json!({
-            "principal": human_id,
-            "role": "owner",
-            "claimed_via": "cloud_bootstrap",
-            "claimed_at_ms": now_ms,
-        }),
-    }];
-    match state.store.commit_as(&Caller::store(), &pre, &ops) {
-        Ok(_) => Ok(()),
-        Err(err @ CommitError::PreconditionFailed(_)) => {
-            if read_unrevoked_human_node_version(backend, &parsed)?.is_some() {
-                Ok(())
-            } else {
-                Err(ApiError::from_commit_error(err))
-            }
-        }
-        Err(err) => Err(ApiError::from_commit_error(err)),
-    }
+    Err(ApiError::forbidden_reason(PRINCIPAL_NOT_PERMITTED_REASON))
 }
 
 fn is_prefetch_or_preview_request(headers: &HeaderMap) -> bool {
@@ -621,7 +565,6 @@ pub(crate) async fn handle_post_pair_exchange(
         };
     }
     let state_clone = state.clone();
-    let server_mu = state.server_auth.is_multi_user();
     match run_blocking(move || {
         let backend = state_clone.store.backend().as_ref();
         let outcome = store.exchange_pairing_checked(
@@ -629,7 +572,7 @@ pub(crate) async fn handle_post_pair_exchange(
             client_ip,
             &instance_id,
             ts_login,
-            |principal| check_active_device_principal(backend, server_mu, principal),
+            |principal| check_active_device_principal(backend, principal),
         );
         finish_checked_device_auth(&state_clone, &store, outcome)
     })
@@ -819,14 +762,13 @@ pub(crate) async fn handle_post_pair_web(
     }
 
     let state_clone = state.clone();
-    let server_mu = state.server_auth.is_multi_user();
     let out = match run_blocking(move || {
         let backend = state_clone.store.backend().as_ref();
         let outcome = store.exchange_web_pairing_checked(
             input,
             client_ip,
             tailscale_login,
-            |principal| check_active_device_principal(backend, server_mu, principal),
+            |principal| check_active_device_principal(backend, principal),
         );
         finish_checked_device_auth(&state_clone, &store, outcome)
     })
@@ -899,24 +841,17 @@ enum RefreshPrincipalReject {
 
 fn evaluate_device_principal_status(
     backend: &dyn StoreBackend,
-    server_mu: bool,
     raw_principal: &str,
 ) -> Result<DevicePrincipalStatus, ApiError> {
     let has_members = store_members_is_populated(backend).map_err(|_| ApiError::internal())?;
-    let meta_mu = is_multi_user_store_meta(backend)?;
-    if !(server_mu || has_members || meta_mu) {
-        if let Ok(principal) = Principal::parse(raw_principal) {
-            if principal_node_revoked_reason(backend, &principal)?.is_some() {
-                return Ok(DevicePrincipalStatus::Revoked);
-            }
-        }
-        return Ok(DevicePrincipalStatus::Active);
-    }
-    let canon =
-        require_principal_or_rostered_default(backend, has_members, "device principal", raw_principal)?;
-    let principal = Principal::parse(&canon).map_err(|_| {
-        ApiError::forbidden_reason("principal is not permitted in MultiUser mode")
-    })?;
+    let canon = require_principal_or_rostered_default(
+        backend,
+        has_members,
+        "device principal",
+        raw_principal,
+    )?;
+    let principal = Principal::parse(&canon)
+        .map_err(|_| ApiError::forbidden_reason(PRINCIPAL_NOT_PERMITTED_REASON))?;
     let lookup_human = match &principal {
         Principal::Human(h) => Some(h.clone()),
         Principal::Agent(a) => owned_agent_namespace_owner(a),
@@ -945,20 +880,18 @@ fn evaluate_device_principal_status(
 
 fn check_active_device_principal(
     backend: &dyn StoreBackend,
-    server_mu: bool,
     principal: &str,
 ) -> Result<(), RefreshPrincipalReject> {
-    check_device_refresh_subject(backend, server_mu, "", principal, false)
+    check_device_refresh_subject(backend, "", principal, false)
 }
 
 fn check_device_refresh_subject(
     backend: &dyn StoreBackend,
-    server_mu: bool,
     device_id: &str,
     principal: &str,
     is_external_sso: bool,
 ) -> Result<(), RefreshPrincipalReject> {
-    match evaluate_device_principal_status(backend, server_mu, principal) {
+    match evaluate_device_principal_status(backend, principal) {
         Ok(DevicePrincipalStatus::Active) => Ok(()),
         Ok(DevicePrincipalStatus::ActiveNonSsoOnly) if is_external_sso => {
             Err(RefreshPrincipalReject::RevokedDevice(device_id.to_string()))
@@ -1044,7 +977,6 @@ pub(crate) async fn handle_post_token(
     .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     let instance_id = state.auth_backend.instance_id().to_string();
     let state_clone = state.clone();
-    let server_mu = state.server_auth.is_multi_user();
     match run_blocking(move || {
         resolve_checked_store_uid(&state_clone.store, &headers, None)?;
         let store = require_device_store(&state_clone)?;
@@ -1054,13 +986,7 @@ pub(crate) async fn handle_post_token(
             client_ip,
             &instance_id,
             |device_id, principal, is_external_sso| {
-                check_device_refresh_subject(
-                    backend,
-                    server_mu,
-                    device_id,
-                    principal,
-                    is_external_sso,
-                )
+                check_device_refresh_subject(backend, device_id, principal, is_external_sso)
             },
         );
         finish_checked_device_auth(&state_clone, &store, outcome)
@@ -1339,4 +1265,40 @@ pub(crate) async fn handle_post_auth_logout(
         }
     }
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use impromptu_store::MemoryBackend;
+
+    #[test]
+    fn evaluate_device_principal_status_rejects_unparseable_principal_with_403_at_s0() {
+        for create_empty_table in [false, true] {
+            let be = MemoryBackend::new();
+            if create_empty_table {
+                be.ensure_table_spec(&impromptu_core::state::canonical_store_members_table_spec())
+                    .unwrap();
+            }
+            // "store" passes validate_caller_principal / require_principal_or_rostered_default
+            // yet fails Principal::parse; must return 403 (not 500 or Active) at S = 0.
+            assert!(Principal::parse("store").is_err());
+            for bad in ["store", "human:owner", "human:OWNER", "human", ""] {
+                let err = evaluate_device_principal_status(&be, bad)
+                    .err().unwrap_or_else(|| panic!("empty={create_empty_table} bad={bad:?}"));
+                assert_eq!(
+                    err.status,
+                    StatusCode::FORBIDDEN,
+                    "empty={create_empty_table} bad={bad:?}: {err:?}"
+                );
+                assert_eq!(err.message, PRINCIPAL_NOT_PERMITTED_REASON);
+            }
+            // External SSO refresh at S = 0 is revoked (never Active).
+            assert!(matches!(
+                check_device_refresh_subject(&be, "dev-1", "human:alice", true),
+                Err(RefreshPrincipalReject::RevokedDevice(ref d)) if d == "dev-1"
+            ));
+        }
+    }
 }

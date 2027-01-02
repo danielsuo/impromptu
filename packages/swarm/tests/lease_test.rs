@@ -275,6 +275,7 @@ fn open_cases(tag: &str) -> Vec<LeaseCase> {
 
     let tmp = TempDir::new().expect("tempdir");
     let db_path = tmp.path().join("lease.db");
+    impromptu_store::seed_store_owner_path(&db_path, "human:alice").expect("seed sqlite alice");
     let rpc = RpcStoreBackend::connect_stdio(
         &store_bin_path(),
         &[],
@@ -385,7 +386,6 @@ fn lease_schema_id_grammar_and_validator_only_spoofed_timestamps() {
         caller: Caller::agent("a").unwrap(),
         server_now_ms: T0,
         auth: CommitCallerAuth {
-            multi_user: false,
             privilege: CommitPrivilege::None,
             ..Default::default()
         },
@@ -526,7 +526,7 @@ fn lease_validator_clamps_multi_user_completed_lease_delete() {
     };
     let check = |sf: &Option<impromptu_core::StateFn>,
                  principal: &str,
-                 multi_user: bool,
+                 _multi_user: bool,
                  privilege: CommitPrivilege,
                  auth_prov: Option<CommitProvenance>,
                  meta_prov: Option<CommitProvenance>| {
@@ -534,7 +534,6 @@ fn lease_validator_clamps_multi_user_completed_lease_delete() {
             caller: Caller::raw(principal),
             server_now_ms: T0 + 2_000,
             auth: CommitCallerAuth {
-                multi_user,
                 privilege,
                 provenance: auth_prov,
                 ..Default::default()
@@ -591,8 +590,8 @@ fn lease_validator_clamps_multi_user_completed_lease_delete() {
             );
         } else {
             assert!(
-                default_owner_dir.is_ok(),
-                "{label} empty-roster legacy human:owner Owner+Directive: {default_owner_dir:?}"
+                matches!(default_owner_dir, Err(CommitError::PermissionDenied(_))),
+                "{label} empty-roster human:owner Owner+Directive: {default_owner_dir:?}"
             );
         }
         for (who, priv_tier, ap) in [
@@ -610,7 +609,7 @@ fn lease_validator_clamps_multi_user_completed_lease_delete() {
         (CommitPrivilege::Admin, dir),
     ] {
         let res = check(&empty_sf, "human:owner", false, priv_tier, ap, None);
-        assert!(res.is_ok(), "single_user human:owner {priv_tier:?} {ap:?}: {res:?}");
+        assert!(res.is_err(), "unrostered human:owner {priv_tier:?} {ap:?}: {res:?}");
     }
 }
 
@@ -1322,6 +1321,8 @@ fn fenced_lease_lifecycle_parity_across_backends() {
                     ColSpec::new("principal", ColType::Text),
                     ColSpec::new("role", ColType::Text),
                     ColSpec::new("status", ColType::Text),
+                    ColSpec::new("joined_at_ms", ColType::Int),
+                    ColSpec::new("updated_at_ms", ColType::Int),
                 ],
                 indexes: Vec::new(),
                 versioned: true,
@@ -1336,12 +1337,14 @@ fn fenced_lease_lifecycle_parity_across_backends() {
                 ("principal".into(), SqlVal::Text(p.into())),
                 ("role".into(), SqlVal::Text(role.into())),
                 ("status".into(), SqlVal::Text("active".into())),
+                ("joined_at_ms".into(), SqlVal::Int(1)),
+                ("updated_at_ms".into(), SqlVal::Int(1)),
             ]),
             silent: false,
         };
         store
             .commit_as(
-                &human,
+                &Caller::store(),
                 &[],
                 &[put_m("human:alice", "owner"), put_m("human:bob", "member")],
             )

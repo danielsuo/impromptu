@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use impromptu_core::StateFn;
-use impromptu_core::state::{is_multi_user_state, owned_agent_namespace_owner};
+use impromptu_core::state::owned_agent_namespace_owner;
 use impromptu_core::state::{
     apply_json_merge_patch, is_agent_principal, is_human_principal, is_store_principal,
     normalize_tag, normalize_tags, validate_id, Caller, CommitCallerAuth, CommitError, CommitMeta,
@@ -379,14 +379,12 @@ pub(crate) fn is_untrusted_ctx(ctx: &CommitValidateContext) -> bool {
         || ctx.meta.provenance == Some(CommitProvenance::UntrustedData)
 }
 
-/// Authorizes an active `human:*` caller as Store `Owner` or `Admin` in `MultiUser` mode, or as
-/// the configured owner (any active `human:*` when `single_user_owner` is `None`) in `SingleUser`.
-///
-/// Returns [`CommitError::PermissionDenied`] on strict-first `(multi_user = true, privilege = None)`
-/// so `ProtectedWrites` retries once with resolved `(multi_user, privilege)`.
+/// Authorizes an active `human:*` caller as Store `Owner` or `Admin` (via `store_members` when
+/// populated, otherwise via pre-resolved `CommitCallerAuth` or active `role:owner`/`role:admin`
+/// node tags / explicit `configured_owner` for non-default principals).
 pub(crate) async fn authorize_owner_or_admin_human(
     ctx: &CommitValidateContext,
-    single_user_owner: Option<&str>,
+    configured_owner: Option<&str>,
     state: &Option<StateFn>,
     action: &str,
 ) -> Result<(), CommitError> {
@@ -425,77 +423,66 @@ pub(crate) async fn authorize_owner_or_admin_human(
         )));
     }
 
-    let member_entry = lookup_member_tier_if_populated(state, caller).await?;
-    let multi_user = ctx.auth.multi_user
-        || member_entry.is_some()
-        || (state.is_some()
-            && is_multi_user_state(state)
-                .await
-                .map_err(CommitError::Backend)?);
-
-    if multi_user {
-        if caller.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
-            return Err(deny_perm(format!(
-                "principal '{caller}' cannot {action} on multi-user store"
-            )));
-        }
-        let allows_admin = ctx
-            .meta
-            .caller_privilege
-            .is_none_or(|cp| cp >= CommitPrivilege::Admin);
-        if let Some(entry) = member_entry {
-            let allowed = match entry {
-                Some(MemberTier::Owner) => !is_request && direct_init && allows_admin,
-                Some(MemberTier::Admin) => direct_init && allows_admin,
-                _ => false,
-            };
-            if allowed {
-                return Ok(());
-            }
-            return Err(deny_perm(format!(
-                "principal '{caller}' requires owner or admin role to {action}"
-            )));
-        }
-
-        if ctx.auth.privilege == CommitPrivilege::Owner && !is_request && direct_init && allows_admin
-        {
+    if caller.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) && caller != DEFAULT_HUMAN_PRINCIPAL {
+        return Err(deny_perm(format!(
+            "principal '{caller}' requires owner or admin role to {action}"
+        )));
+    }
+    let allows_admin = ctx
+        .meta
+        .caller_privilege
+        .is_none_or(|cp| cp >= CommitPrivilege::Admin);
+    if let Some(entry) = lookup_member_tier_if_populated(state, caller).await? {
+        let allowed = match entry {
+            Some(MemberTier::Owner) => !is_request && direct_init && allows_admin,
+            Some(MemberTier::Admin) => direct_init && allows_admin,
+            _ => false,
+        };
+        if allowed {
             return Ok(());
-        }
-        if ctx.auth.privilege == CommitPrivilege::Admin && direct_init && allows_admin {
-            return Ok(());
-        }
-        // Standalone callers without pre-resolved CommitCallerAuth (e.g. OOP LandingGate) rely on
-        // active role:owner/role:admin tags when store_members is empty and caller is not clamped.
-        if ctx.auth.provenance.is_none() && ctx.meta.caller_privilege.is_none() {
-            if let Some(ref node) = caller_node {
-                let is_owner_tag = node.has_tag("role:owner");
-                let allowed_role =
-                    if is_owner_tag { !is_request } else { node.has_tag("role:admin") };
-                if direct_init && allowed_role {
-                    return Ok(());
-                }
-            }
         }
         return Err(deny_perm(format!(
             "principal '{caller}' requires owner or admin role to {action}"
         )));
     }
 
-    if let Some(owner) = single_user_owner.map(str::trim).filter(|s| !s.is_empty()) {
-        if !caller.eq_ignore_ascii_case(owner) {
-            return Err(deny_perm(format!(
-                "principal '{caller}' requires configured owner '{owner}' to {action}"
-            )));
+    if caller.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+        return Err(deny_perm(format!(
+            "principal '{caller}' requires owner or admin role to {action}"
+        )));
+    }
+    if ctx.auth.privilege == CommitPrivilege::Owner && !is_request && direct_init && allows_admin {
+        return Ok(());
+    }
+    if ctx.auth.privilege == CommitPrivilege::Admin && direct_init && allows_admin {
+        return Ok(());
+    }
+    if let Some(owner) = configured_owner.map(str::trim).filter(|s| !s.is_empty()) {
+        if caller.eq_ignore_ascii_case(owner) && !is_request && direct_init && allows_admin {
+            return Ok(());
         }
     }
-    Ok(())
+    // Standalone callers without pre-resolved CommitCallerAuth rely on active
+    // role:owner/role:admin tags when store_members is empty and caller is not clamped.
+    if ctx.auth.provenance.is_none() && ctx.meta.caller_privilege.is_none() {
+        if let Some(ref node) = caller_node {
+            let is_owner_tag = node.has_tag("role:owner");
+            let allowed_role =
+                if is_owner_tag { !is_request } else { node.has_tag("role:admin") };
+            if direct_init && allowed_role {
+                return Ok(());
+            }
+        }
+    }
+    Err(deny_perm(format!(
+        "principal '{caller}' requires owner or admin role to {action}"
+    )))
 }
 
 async fn matches_configured_receipt_writer(
     principal: &str,
     writers: &[String],
     state: &Option<StateFn>,
-    multi_user_hint: bool,
 ) -> Result<bool, CommitError> {
     let clean = principal.trim();
     if writers.is_empty()
@@ -549,7 +536,9 @@ async fn matches_configured_receipt_writer(
             return Ok(false);
         }
         if let Some(entry) = lookup_member_tier_if_populated(state, &human).await? {
-            if human.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+            if human.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+                && human != DEFAULT_HUMAN_PRINCIPAL
+            {
                 return Ok(false);
             }
             if !matches!(
@@ -558,13 +547,7 @@ async fn matches_configured_receipt_writer(
             ) {
                 return Ok(false);
             }
-        } else if human.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
-            && (multi_user_hint
-                || (state.is_some()
-                    && is_multi_user_state(state)
-                        .await
-                        .map_err(CommitError::Backend)?))
-        {
+        } else if human.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
             return Ok(false);
         }
     }
@@ -597,7 +580,7 @@ async fn authorize_receipt_writer(
             Err(other) => return Err(other),
         }
     }
-    if matches_configured_receipt_writer(caller, writers, state, ctx.auth.multi_user).await? {
+    if matches_configured_receipt_writer(caller, writers, state).await? {
         return Ok(());
     }
     Err(deny_perm(format!(
@@ -630,7 +613,7 @@ async fn is_trusted_persisted_receipt_author(
             Err(e) => return Err(e.to_string()),
         }
     }
-    matches_configured_receipt_writer(clean, &config.landing.receipt_writers, &state, false)
+    matches_configured_receipt_writer(clean, &config.landing.receipt_writers, &state)
         .await
         .map_err(|e| e.to_string())
 }
@@ -924,14 +907,13 @@ pub(crate) async fn validate_landing_receipt_ops_from_before(
         }
         Some(_) => Some(CommitPrivilege::None),
     };
-    let auth = match meta.get("multi_user") {
-        Some(Value::Bool(mu)) => CommitCallerAuth {
-            multi_user: *mu,
-            privilege: caller_privilege.unwrap_or(CommitPrivilege::None),
+    let auth = match caller_privilege {
+        Some(privilege) => CommitCallerAuth {
+            privilege,
             provenance,
             initiating_principal: initiating_principal.clone(),
         },
-        _ => CommitCallerAuth::default(),
+        None => CommitCallerAuth::default(),
     };
     let ctx = CommitValidateContext {
         caller: Caller::raw(caller.trim().to_string()),

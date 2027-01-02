@@ -359,10 +359,10 @@ use impromptu_core::plugin::{
 };
 use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use impromptu_core::state::{
-    epoch_now_ms, human_caller, is_effective_multi_user_backend, is_noop_target, opt_trimmed,
+    epoch_now_ms, inspect_sovereign_roster, is_noop_target, opt_trimmed,
     parse_store_uri_scheme, redact_store_uri,
     redact_uri_passwords_in_text, resolve_shared_store_socket_path_with, socket_backend_matches,
-    validate_multi_user_principal, BridgeStoreBackend, Caller, PluginStoreHost, StoreBackend,
+    validate_caller_principal, BridgeStoreBackend, Caller, PluginStoreHost, StoreBackend,
     StoreBackendExt, StoreBackendKind, StoreEventKind, StoreTarget, EVENT_STORE_COMMIT_AFTER,
     EVENT_STORE_COMMIT_BEFORE, OMITTED_ACTOR, PERMISSION_DENIED_PREFIX, STORE_PRINCIPAL,
     STORE_SOCKET_BACKEND_ENV, STORE_SOCKET_ENV,
@@ -592,41 +592,23 @@ fn is_privileged_caller(caller: &Caller) -> bool {
     caller.is_human() || caller.is_store()
 }
 
-fn config_is_multi_user(cfg_path: Option<&std::path::Path>) -> Result<bool, String> {
-    let Some(path) = cfg_path.filter(|p| p.exists()) else {
-        return Ok(false);
-    };
-    let root = load_config_json(path)?;
-    let entry = impromptu_core::plugin::resolve_named_plugin_group(
-        root.as_object(),
-        "store",
-        "rbac",
-        true,
-        None,
-        None,
-    )?;
-    Ok(entry
-        .config
-        .pointer("/tenancy/mode")
-        .and_then(Value::as_str)
-        .is_some_and(|m| m.trim().eq_ignore_ascii_case("multi_user")))
-}
-
 fn resolve_default_host_caller(
-    multi_user: bool,
+    store: Option<&dyn StoreBackend>,
     cfg_path: Option<&std::path::Path>,
     cfg: &FlywheelConfig,
 ) -> Result<Caller, String> {
-    if !multi_user {
-        return Ok(human_caller());
-    }
     if let Some(raw) = read_identity_principal(cfg_path)? {
-        validate_multi_user_principal("identity.principal", &raw)
+        validate_caller_principal("identity.principal", &raw)
             .map_err(|e| e.to_string())?;
         return Caller::from_external(&raw);
     }
+    if let Some(st) = store {
+        if let Some(sole) = inspect_sovereign_roster(st)?.sole_active_owner() {
+            return Caller::from_external(sole);
+        }
+    }
     if let Some(owner) = cfg.instance_owner.as_deref() {
-        if validate_multi_user_principal("instance_owner", owner).is_ok() {
+        if validate_caller_principal("instance_owner", owner).is_ok() {
             if let Ok(caller) = Caller::from_external(owner) {
                 return Ok(caller);
             }
@@ -643,8 +625,7 @@ struct PendingStoreSpec {
     is_ui_host: bool,
     uses_default_host_caller: bool,
     explicit_human_principal: Option<String>,
-    cfg_multi_user: bool,
-    store_multi_user: Option<bool>,
+    store_caller_resolved: bool,
     target: Option<StoreTarget>,
     target_is_noop: bool,
     cfg_path: Option<PathBuf>,
@@ -1004,11 +985,9 @@ impl StoreSlot {
             params.granted.iter().any(|c| c == Capability::GraphRead.as_str());
         let bridge_can_write =
             params.granted.iter().any(|c| c == Capability::GraphWrite.as_str());
-        // Preserve `human_caller()` on `SingleUser` Stores so durable
-        // `state:human:owner:flywheel.*` train state and bootstrap RBAC `Owner` status stay
-        // intact. Keep explicit `principal` precedence for `ui-plugin-host`. On `MultiUser`
-        // Stores, resolve `[identity].principal` ahead of `cfg.instance_owner` and fail closed
-        // to `OMITTED_ACTOR` (never `human:owner`) when absent. Keep bridged `on_hello` 100%
+        // Keep explicit `principal` precedence for `ui-plugin-host`. Otherwise resolve
+        // `[identity].principal`, then `cfg.instance_owner`, then the Store's sole active owner
+        // (`S = 1`), failing closed to `OMITTED_ACTOR` when absent. Keep bridged `on_hello` 100%
         // zero-I/O (never performing synchronous reverse-RPC during handshake).
         let uses_default_host_caller =
             is_store_host || (is_ui_host && explicit_principal.is_none());
@@ -1016,24 +995,20 @@ impl StoreSlot {
             let g = lock_or_recover(&self.inner);
             (!g.1.bridged).then(|| g.0.clone()).flatten()
         };
-        let (cfg_multi_user, store_multi_user, caller) = if uses_default_host_caller {
-            let cfg_mu = config_is_multi_user(cfg_path.as_deref())?;
-            let store_mu = match existing_non_bridged {
-                Some(st) => Some(is_effective_multi_user_backend(st.as_ref())?),
-                None => None,
-            };
+        let (store_caller_resolved, caller) = if uses_default_host_caller {
+            let resolved = existing_non_bridged.is_some();
             let caller = resolve_default_host_caller(
-                cfg_mu || store_mu == Some(true),
+                existing_non_bridged.as_deref(),
                 cfg_path.as_deref(),
                 &cfg,
             )?;
-            (cfg_mu, store_mu, caller)
+            (resolved, caller)
         } else {
             let caller = match principal_raw.as_deref() {
                 Some(raw) => Caller::from_external(raw)?,
                 None => Caller::agent(PLUGIN_NAME)?,
             };
-            (false, None, caller)
+            (false, caller)
         };
         let mut g = lock_or_recover(&self.inner);
         if !g.1.preconfigured
@@ -1049,8 +1024,7 @@ impl StoreSlot {
         g.1.is_ui_host = is_ui_host;
         g.1.uses_default_host_caller = uses_default_host_caller;
         g.1.explicit_human_principal = explicit_human_principal;
-        g.1.cfg_multi_user = cfg_multi_user;
-        g.1.store_multi_user = store_multi_user;
+        g.1.store_caller_resolved = store_caller_resolved;
         g.1.target = target;
         g.1.target_is_noop = target_is_noop;
         g.1.cfg_path = cfg_path;
@@ -1062,26 +1036,27 @@ impl StoreSlot {
     }
 
     fn update_config(&self, cfg: FlywheelConfig) -> Result<(), String> {
-        let (uses_default, cfg_path, store_mu) = {
+        let (uses_default, cfg_path, existing_non_bridged) = {
             let g = lock_or_recover(&self.inner);
-            (g.1.uses_default_host_caller, g.1.cfg_path.clone(), g.1.store_multi_user)
+            (
+                g.1.uses_default_host_caller,
+                g.1.cfg_path.clone(),
+                (!g.1.bridged).then(|| g.0.clone()).flatten(),
+            )
         };
         let refreshed = if uses_default {
-            let cfg_mu = config_is_multi_user(cfg_path.as_deref())?;
-            let caller = resolve_default_host_caller(
-                cfg_mu || store_mu == Some(true),
+            Some(resolve_default_host_caller(
+                existing_non_bridged.as_deref(),
                 cfg_path.as_deref(),
                 &cfg,
-            )?;
-            Some((cfg_mu, caller))
+            )?)
         } else {
             None
         };
         let mut g = lock_or_recover(&self.inner);
         g.1.config = cfg;
-        if let Some((cfg_mu, caller)) = refreshed {
+        if let Some(caller) = refreshed {
             if g.1.uses_default_host_caller {
-                g.1.cfg_multi_user = cfg_mu;
                 g.1.caller = caller;
             }
         }
@@ -1115,12 +1090,9 @@ impl StoreSlot {
         if spec.bridged {
             return Ok((spec.config.clone(), Self::bridge_caller_for(&spec)));
         }
-        if spec.uses_default_host_caller
-            && !spec.cfg_multi_user
-            && spec.store_multi_user != Some(true)
-            && is_effective_multi_user_backend(store)?
-        {
-            let caller = resolve_default_host_caller(true, spec.cfg_path.as_deref(), &spec.config)?;
+        if spec.uses_default_host_caller {
+            let caller =
+                resolve_default_host_caller(Some(store), spec.cfg_path.as_deref(), &spec.config)?;
             return Ok((spec.config, caller));
         }
         Ok((spec.config, spec.caller))
@@ -1249,7 +1221,7 @@ impl StoreSlot {
                     }
                     return Ok(Arc::clone(st));
                 }
-                if !g.1.uses_default_host_caller || g.1.store_multi_user.is_some() {
+                if !g.1.uses_default_host_caller || g.1.store_caller_resolved {
                     return Ok(Arc::clone(st));
                 }
             }
@@ -1274,14 +1246,12 @@ impl StoreSlot {
                 (opened, via_bridge)
             }
         };
-        let resolved_mu = if !opened_via_bridge && spec.uses_default_host_caller {
-            let store_mu = is_effective_multi_user_backend(store.as_ref())?;
-            let caller = resolve_default_host_caller(
-                spec.cfg_multi_user || store_mu,
+        let resolved_caller = if !opened_via_bridge && spec.uses_default_host_caller {
+            Some(resolve_default_host_caller(
+                Some(store.as_ref()),
                 spec.cfg_path.as_deref(),
                 &spec.config,
-            )?;
-            Some((store_mu, caller))
+            )?)
         } else {
             None
         };
@@ -1289,12 +1259,10 @@ impl StoreSlot {
         if opened_via_bridge {
             g.1.bridged = true;
         }
-        if let Some((store_mu, caller)) = resolved_mu {
+        if let Some(caller) = resolved_caller {
             if g.1.uses_default_host_caller {
-                g.1.store_multi_user = Some(store_mu);
-                if !g.1.cfg_multi_user || spec.cfg_multi_user || store_mu {
-                    g.1.caller = caller;
-                }
+                g.1.store_caller_resolved = true;
+                g.1.caller = caller;
             }
         }
         g.0 = Some(Arc::clone(&store));
@@ -3570,6 +3538,7 @@ mod tests {
     async fn ui_plugin_host_triage_rpc_propagates_human_auth_and_blocks_agent_spoof() {
         let tmp = tempfile::tempdir().unwrap();
         let store = in_memory_store();
+        store.seed_owner("human:alice").unwrap();
         let item = SourceItem {
             source_name: "patch_queue".into(),
             source_item_id: "p-1".into(),
@@ -3715,6 +3684,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let db_file = tmp.path().join("primary.db");
         let store = in_memory_store();
+        store.seed_owner("human:alice").unwrap();
         let caller = Caller::human("alice").unwrap();
         let cfg: FlywheelConfig = serde_json::from_value(json!({
             "enabled": true,
@@ -3925,9 +3895,9 @@ mod tests {
         }));
 
         let stop = tokio_util::sync::CancellationToken::new();
-        let train = PromoteTrain::new(store.as_hooked_backend(), human_caller(), Arc::clone(&cfg));
+        let train = PromoteTrain::new(store.as_hooked_backend(), impromptu_core::state::human_caller(), Arc::clone(&cfg));
         let train_handle = train.clone().spawn_loop(stop.clone());
-        let pipe = FlywheelPipeline::new(store.as_hooked_backend(), human_caller(), Arc::clone(&cfg));
+        let pipe = FlywheelPipeline::new(store.as_hooked_backend(), impromptu_core::state::human_caller(), Arc::clone(&cfg));
         pipe.spawn_loop(stop.clone());
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -4077,7 +4047,7 @@ mod tests {
         let su_explicit = tmp.path().join("su_explicit.toml");
         std::fs::write(
             &su_explicit,
-            "[ui]\nuser_name = \"alice\"\n[plugins.rbac.tenancy]\nmode = \"single_user\"\nowner = \"human:owner\"\n",
+            "[ui]\nuser_name = \"alice\"\n[plugins.rbac.roster]\nowners = [\"human:owner\"]\n",
         )
         .unwrap();
         for cfg_path in [&su_default, &su_explicit] {
@@ -4092,15 +4062,15 @@ mod tests {
                 slot.configure_from_hello(&params, cfg).unwrap();
                 assert_eq!(
                     slot.current_config_and_caller().1.principal,
-                    DEFAULT_HUMAN_PRINCIPAL,
-                    "SingleUser ({agent_id}, {principal:?}) must stay human:owner"
+                    "human:alice",
+                    "({agent_id}, {principal:?}) uses configured instance_owner before store open"
                 );
-                // Opening a SingleUser Store preserves human:owner.
+                // Opening an empty Store preserves configured instance_owner.
                 lock_or_recover(&slot.inner).0 = Some(in_memory_store().as_hooked_backend());
                 slot.get_or_open().unwrap();
                 assert_eq!(
                     slot.current_config_and_caller().1.principal,
-                    DEFAULT_HUMAN_PRINCIPAL
+                    "human:alice"
                 );
             }
         }
@@ -4109,7 +4079,7 @@ mod tests {
         let mu_ident = tmp.path().join("mu_ident.toml");
         std::fs::write(
             &mu_ident,
-            "[identity]\nprincipal = \"human:carol\"\n[ui]\nuser_name = \"alice\"\n[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = [\"human:carol\"]\n",
+            "[identity]\nprincipal = \"human:carol\"\n[ui]\nuser_name = \"alice\"\n[plugins.rbac.roster]\nowners = [\"human:carol\"]\n",
         )
         .unwrap();
         let slot = StoreSlot::with_env(&alice_env);
@@ -4123,7 +4093,7 @@ mod tests {
         let mu_bare = tmp.path().join("mu_bare.toml");
         std::fs::write(
             &mu_bare,
-            "[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = [\"human:alice\"]\n",
+            "[plugins.rbac.roster]\nowners = [\"human:alice\"]\n",
         )
         .unwrap();
         let slot_alice = StoreSlot::with_env(&alice_env);
@@ -4148,11 +4118,11 @@ mod tests {
         }
 
         // 4. MultiUser config rejects invalid [identity].principal ("human:owner", "Human").
-        for bad in [DEFAULT_HUMAN_PRINCIPAL, "Human"] {
+        for bad in ["human", "Human"] {
             let mu_bad = tmp.path().join(format!("mu_bad_{}.toml", bad.replace(':', "_")));
             std::fs::write(
                 &mu_bad,
-                format!("[identity]\nprincipal = \"{bad}\"\n[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = [\"human:alice\"]\n"),
+                format!("[identity]\nprincipal = \"{bad}\"\n[plugins.rbac.roster]\nowners = [\"human:alice\"]\n"),
             )
             .unwrap();
             let slot_bad = StoreSlot::with_env(&alice_env);
@@ -4174,12 +4144,12 @@ mod tests {
         //    from human:owner once opened (and never falls back to human:owner when owner is None).
         let empty_cfg = tmp.path().join("empty.toml");
         std::fs::write(&empty_cfg, "").unwrap();
-        let mu_store = in_memory_store().with_multi_user(true).unwrap();
+        let mu_store = in_memory_store();
         let slot_lazy = StoreSlot::with_env(&root_env);
         let params_lazy = hello_for("store", Some(STORE_PRINCIPAL), &empty_cfg);
         let cfg_lazy = resolve_cfg(&slot_lazy, &params_lazy);
         slot_lazy.configure_from_hello(&params_lazy, cfg_lazy).unwrap();
-        assert_eq!(slot_lazy.current_config_and_caller().1.principal, DEFAULT_HUMAN_PRINCIPAL);
+        assert_eq!(slot_lazy.current_config_and_caller().1.principal, OMITTED_ACTOR);
         lock_or_recover(&slot_lazy.inner).0 = Some(mu_store.as_hooked_backend());
         slot_lazy.get_or_open().unwrap();
         assert_eq!(slot_lazy.current_config_and_caller().1.principal, OMITTED_ACTOR);
@@ -4192,195 +4162,6 @@ mod tests {
         let cfg_open = resolve_cfg(&slot_open, &params_open);
         slot_open.configure_from_hello(&params_open, cfg_open).unwrap();
         assert_eq!(slot_open.current_config_and_caller().1.principal, "human:carol");
-    }
-
-    #[test]
-    fn store_slot_uses_effective_tenancy_for_store_members_only_and_fails_closed() {
-        use crate::control::tests::{
-            ensure_store_members_table, put_store_member, GuardedNodeReadBackend,
-        };
-        use impromptu_store::{DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR};
-        use std::sync::atomic::Ordering;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let empty_cfg = tmp.path().join("empty.toml");
-        std::fs::write(&empty_cfg, "").unwrap();
-        let ident_only = tmp.path().join("ident_only.toml");
-        std::fs::write(&ident_only, "[identity]\nprincipal = \"human:carol\"\n").unwrap();
-
-        let hello_for = |agent_id: &str, principal: Option<&str>, cfg_path: &std::path::Path| {
-            HelloParams {
-                rpc_version: CORE_PLUGIN_RPC_VERSION,
-                agent_id: agent_id.to_string(),
-                host: HostContext {
-                    principal: principal.map(str::to_string),
-                    config_path: Some(cfg_path.to_path_buf()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        };
-        let resolve_cfg = |slot: &StoreSlot, params: &HelloParams| {
-            let fallback_owner = slot.env_var("USER").or_else(|| slot.env_var("LOGNAME"));
-            resolve_flywheel_config(
-                params.host.config_path.as_deref(),
-                None,
-                fallback_owner.as_deref(),
-                &params.host,
-                &params.config,
-                &params.group_configs,
-            )
-            .unwrap()
-        };
-
-        let alice_env = BTreeMap::from([
-            ("USER".to_string(), "alice".to_string()),
-            ("LOGNAME".to_string(), "alice".to_string()),
-            ("IMP_PRINCIPAL".to_string(), String::new()),
-        ]);
-        let root_env = BTreeMap::from([
-            ("USER".to_string(), "root".to_string()),
-            ("LOGNAME".to_string(), "nobody".to_string()),
-            ("IMP_PRINCIPAL".to_string(), String::new()),
-        ]);
-
-        // 1. Precedence `[identity].principal` > `instance_owner` > `OMITTED_ACTOR` across
-        //    pre-attached `configure_from_hello`, lazy `get_or_open`, and live-flip
-        //    `config_and_caller_for_store` when `store:meta` is unset and `store_members` is set.
-        for (cfg_path, env, expected) in [
-            (&ident_only, &alice_env, "human:carol"),
-            (&empty_cfg, &alice_env, "human:alice"),
-            (&empty_cfg, &root_env, OMITTED_ACTOR),
-        ] {
-            for (agent_id, principal) in
-                [("store", Some(STORE_PRINCIPAL)), ("ui-plugin-host", None)]
-            {
-                let members_store = in_memory_store();
-                put_store_member(&members_store, "human:alice", "owner", "active");
-                assert_eq!(members_store.is_multi_user(), Ok(false));
-
-                // Pre-attached `configure_from_hello`.
-                let slot_pre = StoreSlot::with_env(env);
-                lock_or_recover(&slot_pre.inner).0 = Some(members_store.as_hooked_backend());
-                let params = hello_for(agent_id, principal, cfg_path);
-                let cfg = resolve_cfg(&slot_pre, &params);
-                slot_pre.configure_from_hello(&params, cfg).unwrap();
-                let pre_caller = slot_pre.current_config_and_caller().1;
-                assert_eq!(pre_caller.principal, expected, "pre-attached ({agent_id})");
-                assert_eq!(is_privileged_caller(&pre_caller), expected != OMITTED_ACTOR);
-                assert_eq!(lock_or_recover(&slot_pre.inner).1.store_multi_user, Some(true));
-
-                // Lazy `get_or_open`.
-                let slot_lazy = StoreSlot::with_env(env);
-                let cfg_lazy = resolve_cfg(&slot_lazy, &params);
-                slot_lazy.configure_from_hello(&params, cfg_lazy).unwrap();
-                assert_eq!(
-                    slot_lazy.current_config_and_caller().1.principal,
-                    DEFAULT_HUMAN_PRINCIPAL
-                );
-                lock_or_recover(&slot_lazy.inner).0 = Some(members_store.as_hooked_backend());
-                slot_lazy.get_or_open().unwrap();
-                assert_eq!(
-                    slot_lazy.current_config_and_caller().1.principal,
-                    expected,
-                    "lazy ({agent_id})"
-                );
-                assert_eq!(lock_or_recover(&slot_lazy.inner).1.store_multi_user, Some(true));
-
-                // SingleUser parity (absent & empty `store_members`, 0 DDL) -> live flip.
-                let backing = in_memory_store();
-                let (tracked, counts, _) =
-                    GuardedNodeReadBackend::wrap_tracked(&backing, true, &[], false, false);
-                let slot_flip = StoreSlot::with_env(env);
-                let cfg_flip = resolve_cfg(&slot_flip, &params);
-                slot_flip.configure_from_hello(&params, cfg_flip).unwrap();
-                lock_or_recover(&slot_flip.inner).0 = Some(tracked.as_hooked_backend());
-                slot_flip.get_or_open().unwrap();
-                assert_eq!(lock_or_recover(&slot_flip.inner).1.store_multi_user, Some(false));
-                assert_eq!(
-                    slot_flip.config_and_caller_for_store(tracked.as_hooked_backend().as_ref()).unwrap().1.principal,
-                    DEFAULT_HUMAN_PRINCIPAL
-                );
-                assert_eq!(counts.ddl_calls.load(Ordering::SeqCst), 0);
-
-                ensure_store_members_table(&backing);
-                assert_eq!(
-                    slot_flip.config_and_caller_for_store(tracked.as_hooked_backend().as_ref()).unwrap().1.principal,
-                    DEFAULT_HUMAN_PRINCIPAL
-                );
-                assert_eq!(counts.ddl_calls.load(Ordering::SeqCst), 0);
-
-                put_store_member(&backing, "human:alice", "owner", "active");
-                assert_eq!(backing.is_multi_user(), Ok(false));
-                let flipped = slot_flip.config_and_caller_for_store(tracked.as_hooked_backend().as_ref()).unwrap().1;
-                assert_eq!(flipped.principal, expected, "live flip ({agent_id})");
-                assert_eq!(is_privileged_caller(&flipped), expected != OMITTED_ACTOR);
-                assert_eq!(counts.ddl_calls.load(Ordering::SeqCst), 0);
-            }
-        }
-
-        // 2. Explicit `ui-plugin-host` principal keeps precedence on `store_members`-only Stores.
-        let members_store = in_memory_store();
-        put_store_member(&members_store, "human:alice", "owner", "active");
-        for explicit in [DEFAULT_HUMAN_PRINCIPAL, "human:ops"] {
-            let slot_ui = StoreSlot::with_env(&root_env);
-            lock_or_recover(&slot_ui.inner).0 = Some(members_store.as_hooked_backend());
-            let params_ui = hello_for("ui-plugin-host", Some(explicit), &empty_cfg);
-            let cfg_ui = resolve_cfg(&slot_ui, &params_ui);
-            slot_ui.configure_from_hello(&params_ui, cfg_ui).unwrap();
-            assert_eq!(slot_ui.current_config_and_caller().1.principal, explicit);
-            slot_ui.get_or_open().unwrap();
-            assert_eq!(
-                slot_ui.config_and_caller_for_store(members_store.as_hooked_backend().as_ref()).unwrap().1.principal,
-                explicit
-            );
-        }
-
-        // 3. Read-restricted `store_members` fails closed when `store:meta` is unset, and
-        //    short-circuits to `Ok(true)` once `store:meta` sets `multi_user = true`.
-        let restricted_backing = in_memory_store();
-        let (restricted, counts, deny_query) =
-            GuardedNodeReadBackend::wrap_tracked(&restricted_backing, true, &[], true, false);
-        let params = hello_for("store", Some(STORE_PRINCIPAL), &empty_cfg);
-
-        let slot_pre_err = StoreSlot::with_env(&root_env);
-        lock_or_recover(&slot_pre_err.inner).0 = Some(restricted.as_hooked_backend());
-        let cfg_pre_err = resolve_cfg(&slot_pre_err, &params);
-        let err_pre = slot_pre_err.configure_from_hello(&params, cfg_pre_err).unwrap_err();
-        assert!(err_pre.contains("E_PERMISSION_DENIED"), "{err_pre}");
-
-        let slot_lazy_err = StoreSlot::with_env(&root_env);
-        let cfg_lazy_err = resolve_cfg(&slot_lazy_err, &params);
-        slot_lazy_err.configure_from_hello(&params, cfg_lazy_err).unwrap();
-        lock_or_recover(&slot_lazy_err.inner).0 = Some(restricted.as_hooked_backend());
-        let err_lazy = slot_lazy_err.get_or_open().err().unwrap();
-        assert!(err_lazy.contains("E_PERMISSION_DENIED"), "{err_lazy}");
-        assert_eq!(lock_or_recover(&slot_lazy_err.inner).1.store_multi_user, None);
-
-        deny_query.store(false, Ordering::SeqCst);
-        let slot_for_err = StoreSlot::with_env(&root_env);
-        let cfg_for_err = resolve_cfg(&slot_for_err, &params);
-        slot_for_err.configure_from_hello(&params, cfg_for_err).unwrap();
-        lock_or_recover(&slot_for_err.inner).0 = Some(restricted.as_hooked_backend());
-        slot_for_err.get_or_open().unwrap();
-        assert_eq!(lock_or_recover(&slot_for_err.inner).1.store_multi_user, Some(false));
-        deny_query.store(true, Ordering::SeqCst);
-        let err_for = slot_for_err.config_and_caller_for_store(restricted.as_hooked_backend().as_ref()).unwrap_err();
-        assert!(err_for.contains("E_PERMISSION_DENIED"), "{err_for}");
-
-        restricted_backing.set_multi_user(true).unwrap();
-        counts.reset();
-        let cfg_pre_ok = resolve_cfg(&slot_pre_err, &params);
-        slot_pre_err.configure_from_hello(&params, cfg_pre_ok).unwrap();
-        assert_eq!(slot_pre_err.current_config_and_caller().1.principal, OMITTED_ACTOR);
-        slot_lazy_err.get_or_open().unwrap();
-        assert_eq!(slot_lazy_err.current_config_and_caller().1.principal, OMITTED_ACTOR);
-        assert_eq!(
-            slot_for_err.config_and_caller_for_store(restricted.as_hooked_backend().as_ref()).unwrap().1.principal,
-            OMITTED_ACTOR
-        );
-        assert_eq!(counts.members_queries.load(Ordering::SeqCst), 0);
-        assert_eq!(counts.ddl_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -4444,7 +4225,7 @@ mod tests {
         assert!(pure_slot.is_store_host());
         assert_eq!(
             pure_slot.current_config_and_caller().1.principal,
-            DEFAULT_HUMAN_PRINCIPAL
+            OMITTED_ACTOR
         );
         lock_or_recover(&pure_slot.inner).0 = Some(in_memory_store().as_hooked_backend());
         let pure_cfg_slot = Arc::new(RwLock::new(pure_cfg.clone()));
@@ -4473,7 +4254,9 @@ mod tests {
         // 2. Default legacy mode auto-starts PromoteTrain, source pipeline, and media poller
         //    with SingleUser human:owner caller, and flipping to pure_store stops all three.
         let legacy_slot = StoreSlot::with_env(&BTreeMap::new());
-        legacy_slot.configure_from_hello(&hello, base_cfg.clone()).unwrap();
+        let mut legacy_cfg = base_cfg.clone();
+        legacy_cfg.instance_owner = Some(DEFAULT_HUMAN_PRINCIPAL.to_string());
+        legacy_slot.configure_from_hello(&hello, legacy_cfg).unwrap();
         assert!(legacy_slot.is_store_host());
         assert_eq!(
             legacy_slot.current_config_and_caller().1.principal,
@@ -4593,7 +4376,7 @@ mod tests {
                 FlywheelConfig::default(),
             )
             .unwrap();
-        assert!(slot_mismatch.can_backfill_on_hello());
+        assert!(!slot_mismatch.can_backfill_on_hello());
 
         let missing_sock = tmp.path().join("missing-pg.sock");
         let missing_env = BTreeMap::from([
@@ -4625,7 +4408,7 @@ mod tests {
         slot_unset
             .configure_from_hello(
                 &hello_for(&db_path.to_string_lossy()),
-                FlywheelConfig::default(),
+                FlywheelConfig { instance_owner: Some("human:alice".into()), ..Default::default() },
             )
             .unwrap();
         assert_eq!(
@@ -4652,7 +4435,7 @@ mod tests {
         slot_fallthrough
             .configure_from_hello(
                 &hello_for(&db_path.to_string_lossy()),
-                FlywheelConfig::default(),
+                FlywheelConfig { instance_owner: Some("human:alice".into()), ..Default::default() },
             )
             .unwrap();
         assert_eq!(

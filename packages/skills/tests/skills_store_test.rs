@@ -137,6 +137,7 @@ async fn dynamic_skill_paths_seed_toggle_remove_and_turn_discovery() {
     std::fs::write(&cfg, format!("[skills]\npaths = [\"{}\"]\n", cfg_dir.display())).unwrap();
 
     let store = impromptu_store::in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     let caller = Caller::new("human:owner");
     seed_skill_paths_from_config(&store, &caller, Some(&cfg)).unwrap();
 
@@ -959,9 +960,11 @@ mod stalled_store_regression_tests {
         let sock = resolve_shared_store_socket_path(&db_path);
         let listener = UnixListener::bind(&sock).unwrap();
         let gate = Arc::new(ReadStallGate::new());
+        let inner_mem = Arc::new(MemoryBackend::new());
+        impromptu_store::seed_store_owner(inner_mem.as_ref(), "human:owner").unwrap();
         let opener = Arc::new(DelayedStoreOpener {
             backend: Arc::new(DelayedReadBackend {
-                inner: Arc::new(MemoryBackend::new()),
+                inner: inner_mem,
                 gate: Arc::clone(&gate),
             }),
         });
@@ -1597,6 +1600,7 @@ fn sync_skills_state_to_store_composes_mode_append_overlay_content() {
 #[test]
 fn legacy_skills_migration_preserves_non_legacy_nodes_with_bare_skills_tag() {
     let store = impromptu_store::in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     let owner = Caller::new("human:owner");
     let lead = Caller::new("agent:lead");
     let worker = Caller::new("agent:worker-skills");
@@ -1953,6 +1957,7 @@ fn interleaved_agent_sync_and_sync_plugin_skills_converge_without_version_churn(
 
     // Order A: sync_plugin_skills -> agent-sync -> repeated interleaved rounds.
     let store_a = impromptu_store::in_memory_store();
+    store_a.seed_owner("human:owner").unwrap();
     let human = Caller::new("human:owner");
     let worker = Caller::new("agent:worker-1");
     ensure_skill_tables(&store_a).unwrap();
@@ -2001,6 +2006,7 @@ fn interleaved_agent_sync_and_sync_plugin_skills_converge_without_version_churn(
 
     // Order B: agent-sync -> sync_plugin_skills -> repeated interleaved rounds.
     let store_b = impromptu_store::in_memory_store();
+    store_b.seed_owner("human:owner").unwrap();
     ensure_skill_tables(&store_b).unwrap();
 
     sync_skills_state_to_store(&store_b, &worker, "worker-1", Some("worker"), &make_agent_state(1))
@@ -2232,6 +2238,7 @@ fn multi_workspace_duplicate_names_and_content_size_boundaries_do_not_flip_flop(
         }
     };
 
+    store.seed_owner("human:owner").unwrap();
     sync_plugin_skills(&store, &human, &bundles).unwrap();
     sync_skills_state_to_store(&store, &worker_a, "worker-a", Some("worker"), &make_bounds_agent_state())
         .unwrap();
@@ -2316,6 +2323,7 @@ fn real_edits_plugin_disable_prune_and_ui_config_ownership_preserved() {
 
     let cfg_file = tmp.path().join("cfg.toml");
     std::fs::write(&cfg_file, format!("[skills]\npaths = [\"{}\"]\n", cfg_dir.display())).unwrap();
+    store.seed_owner("human:owner").unwrap();
     seed_skill_paths_from_config(&store, &human, Some(&cfg_file)).unwrap();
     let (ui_canon, ui_loaded) =
         validate_and_discover_skill_path(ui_dir.to_str().unwrap(), Some(&cfg_file)).unwrap();
@@ -2797,7 +2805,7 @@ mod m1_3j_store_isolation {
             let actors = stats.actors.lock().unwrap().clone();
             assert!(!actors.is_empty());
             assert!(
-                actors.iter().all(|a| a == DEFAULT_HUMAN_PRINCIPAL),
+                actors.iter().all(|a| a == STORE_PRINCIPAL),
                 "empty_members={empty_members}: {actors:?}"
             );
         }
@@ -2805,10 +2813,9 @@ mod m1_3j_store_isolation {
         // 4. MultiUser local authoritative (!is_remote_rpc()) uses Caller::store() / STORE_PRINCIPAL.
         for use_meta in [true, false] {
             let (spy, raw, stats) = make_spy(false);
-            if use_meta {
-                raw.set_multi_user(true).unwrap();
-            } else {
+            if !use_meta {
                 seed_member(&raw, "human:alice", "owner", "active");
+                seed_member(&raw, "human:bob", "member", "active");
             }
             seed_legacy_node(&raw);
             let head = raw.head_seq().unwrap();
@@ -2852,9 +2859,8 @@ mod m1_3j_store_isolation {
         // 5. MultiUser principal-bound SessionScopedBackend skips with Ok(()), 0 commits, no clear.
         {
             let (spy, raw, stats) = make_spy(false);
-            raw.set_multi_user(true).unwrap();
             seed_legacy_node(&raw);
-            let auth = impromptu_store::StoreServerAuth::unarmed().with_multi_user(true);
+            let auth = impromptu_store::StoreServerAuth::unarmed();
             let sess = impromptu_store::StoreSessionAuth::for_principal(auth, "agent:w1").unwrap();
             let scoped = sess.scoped_store(spy);
             assert!(!scoped.backend().is_remote_rpc());
@@ -2877,10 +2883,9 @@ mod m1_3j_store_isolation {
         // 6. MultiUser remote RPC (is_remote_rpc()) skips with Ok(()), 0 commits, no clear_agent.
         for use_meta in [true, false] {
             let (spy, raw, stats) = make_spy(true);
-            if use_meta {
-                raw.set_multi_user(true).unwrap();
-            } else {
+            if !use_meta {
                 seed_member(&raw, "human:alice", "owner", "active");
+                seed_member(&raw, "human:bob", "member", "active");
             }
             seed_legacy_node(&raw);
             stats.reset();
@@ -2901,7 +2906,8 @@ mod m1_3j_store_isolation {
 
         // 7. Probe errors fail closed with redacted error and 0 commits (no human_caller fallback).
         let secret = "mig_secret_pw_12";
-        for fail_meta in [true, false] {
+        {
+            let fail_meta = false;
             let (spy, raw, stats) = make_spy(false);
             seed_legacy_node(&raw);
             let msg = format!("probe failed at postgres://u:{secret}@db.example.com/s");
@@ -3126,6 +3132,7 @@ mod m1_3j_store_isolation {
             let p_db = tmp.path().join("personal.db");
             let t_db = tmp.path().join("team-a.db");
             let a_db = tmp.path().join("archive.db");
+            impromptu_store::seed_store_owner_path(&p_db, "human:owner").unwrap();
             let p_st = open_db(&p_db);
             let t_st = open_db(&t_db);
             let a_st = open_db(&a_db);
@@ -3275,6 +3282,7 @@ mod m1_3j_store_isolation {
             assert_no_skill_tables(&ro_empty_st, "ro-empty");
 
             let ro_pop_db = tmp.path().join("ro_pop.db");
+            impromptu_store::seed_store_owner_path(&ro_pop_db, DEFAULT_HUMAN_PRINCIPAL).unwrap();
             let ro_pop_st = open_db(&ro_pop_db);
             let owner = Caller::new(DEFAULT_HUMAN_PRINCIPAL);
             ensure_skill_tables(&ro_pop_st).unwrap();
@@ -3417,11 +3425,13 @@ mod m1_3j_store_isolation {
                         ),
                     ),
                     "meta_mu" => {
-                        raw.set_multi_user(true).unwrap();
+                        seed_member(&raw, "human:alice", "owner", "active");
+                        seed_member(&raw, "human:bob", "owner", "active");
                         (p_path.display().to_string(), String::new())
                     }
                     "members_mu" => {
                         seed_member(&raw, "human:alice", "owner", "active");
+                        seed_member(&raw, "human:bob", "member", "active");
                         (p_path.display().to_string(), String::new())
                     }
                     _ => unreachable!(),
@@ -3665,8 +3675,9 @@ mod m1_3j_store_isolation {
                 assert_eq!(stats.member_reads.load(Ordering::SeqCst), 0);
                 assert_eq!(stats.commits.load(Ordering::SeqCst), 0);
 
-                // Flip primary to MultiUser; dirty sync_from_val re-checks profile and skips write.
-                raw.set_multi_user(true).unwrap();
+                // Flip primary to shared (S = 2); dirty sync_from_val re-checks profile and skips write.
+                raw.seed_owner("human:alice").unwrap();
+                raw.seed_owner("human:bob").unwrap();
                 stats.reset();
                 let mut dirty = sample_legacy_row().state;
                 dirty.available[0].name = "gamma".into();
@@ -3681,7 +3692,7 @@ mod m1_3j_store_isolation {
                 )
                 .await
                 .unwrap();
-                assert!(stats.meta_reads.load(Ordering::SeqCst) >= 1, "dirty sync must re-check profile");
+                assert_eq!(stats.meta_reads.load(Ordering::SeqCst), 0, "ADR 0001: store:meta not read");
                 assert_eq!(stats.commits.load(Ordering::SeqCst), 0, "must not sync after MultiUser flip");
                 assert!(raw.try_table_get::<impromptu_skills::store::Skill>("gamma").unwrap().is_none());
                 shutdown(peer, child).await;

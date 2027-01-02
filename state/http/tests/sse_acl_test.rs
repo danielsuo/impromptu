@@ -138,6 +138,7 @@ impl ReadAuthorizer for ScopeAuthorizer {
 #[tokio::test]
 async fn sse_filters_per_viewer_emits_acl_resync_and_fails_closed_on_error() {
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let auth = Arc::new(DigestTokenAuthBackend::new("inst_acl"));
     auth.insert(
         "owner",
@@ -273,7 +274,7 @@ async fn sse_closes_on_periodic_revocation_poll_without_cancel_token() {
     let auth = Arc::new(PollOnlyAuth {
         active: AtomicBool::new(true),
     });
-    let server = StoreHttpServer::builder(Arc::new(MemoryBackend::new()))
+    let server = StoreHttpServer::builder({ let b = Arc::new(MemoryBackend::new()); impromptu_store::seed_store_owner(b.as_ref(), "human:owner").unwrap(); b })
         .auth_backend(Arc::clone(&auth) as Arc<dyn AuthBackend>)
         .sse_revocation_poll_interval(Duration::from_millis(60))
         .sse_heartbeat_interval(Duration::from_secs(30))
@@ -300,6 +301,7 @@ async fn sse_topic_since_alias_inbox_isolation_ring_emit_and_fanout_cap() {
     use impromptu_store::{ColSpec, ColType, SqlVal, TableSpec};
 
     let backend = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     backend
         .ensure_table_spec(&TableSpec::new(
             "plugins",
@@ -809,6 +811,7 @@ async fn read_node_status(http: &Client, base: &str, token: &str, id: &str) -> (
 #[tokio::test]
 async fn http_ring_gap_invalidates_cached_authorizer_and_commit_batches_acl_events() {
     let backend = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let auth = Arc::new(DigestTokenAuthBackend::new("inst_gap"));
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut id_raw = CachingTestAuthz::new(&["acl:"], false);
@@ -1011,7 +1014,7 @@ async fn http_invite_revoke_and_router_only_traces_stream_invalidate_immediately
     let srv_authz = Arc::new(CachingTestAuthz::new(&["store_members", "acl:"], true));
 
     let server = StoreHttpServer::builder(Arc::clone(&backend) as Arc<dyn StoreBackend>)
-        .server_auth(StoreServerAuth::default().with_multi_user(true))
+        .server_auth(StoreServerAuth::default())
         .auth_backend(auth)
         .read_authorizer(srv_authz.clone())
         .sse_heartbeat_interval(Duration::from_secs(30))
@@ -1145,7 +1148,7 @@ async fn sse_filtered_stream_evicts_cached_visibility_on_unmatched_node_mutation
     .unwrap();
     let engine = Arc::new(DeclarativePolicyEngine::new());
     let server = StoreHttpServer::builder(Arc::clone(&backend) as Arc<dyn StoreBackend>)
-        .server_auth(StoreServerAuth::default().with_multi_user(true))
+        .server_auth(StoreServerAuth::default())
         .auth_backend(auth)
         .read_authorizer(engine.read_authorizer())
         .sse_heartbeat_interval(Duration::from_millis(100))
@@ -1521,7 +1524,7 @@ async fn sse_endpoints_enforce_headers_prespawn_auth_and_idle_expiry() {
     auth.expire_on_rev_token.store(true, Ordering::Release);
 
     let server = StoreHttpServer::builder(Arc::clone(&backend) as Arc<dyn StoreBackend>)
-        .server_auth(StoreServerAuth::default().with_multi_user(true))
+        .server_auth(StoreServerAuth::default())
         .auth_backend(Arc::clone(&auth) as Arc<dyn AuthBackend>)
         .sse_heartbeat_interval(Duration::from_secs(30))
         .sse_revocation_poll_interval(Duration::from_secs(60))
@@ -1719,7 +1722,7 @@ async fn standalone_relay_tailer_and_traces_initial_catchup_parity() {
     .unwrap();
     let srv_authz = Arc::new(CachingTestAuthz::new(&["store_members", "acl:"], true));
     let server = StoreHttpServer::builder(Arc::clone(&backend) as Arc<dyn StoreBackend>)
-        .server_auth(StoreServerAuth::default().with_multi_user(true))
+        .server_auth(StoreServerAuth::default())
         .auth_backend(auth)
         .read_authorizer(srv_authz.clone())
         .sse_heartbeat_interval(Duration::from_secs(30))
@@ -1795,7 +1798,7 @@ async fn standalone_relay_tailer_and_traces_initial_catchup_parity() {
     .unwrap();
 
     let server = StoreHttpServer::builder(Arc::clone(&backend) as Arc<dyn StoreBackend>)
-        .server_auth(StoreServerAuth::default().with_multi_user(true))
+        .server_auth(StoreServerAuth::default())
         .auth_backend(auth)
         .read_authorizer(srv_authz.clone())
         .sse_heartbeat_interval(Duration::from_secs(30))
@@ -1850,7 +1853,7 @@ async fn standalone_relay_tailer_and_traces_initial_catchup_parity() {
     g2.read_authorizer = Some(id_acl.clone());
     auth2.insert("carol-id", g2).unwrap();
     let server2 = StoreHttpServer::builder(Arc::clone(&backend) as Arc<dyn StoreBackend>)
-        .server_auth(StoreServerAuth::default().with_multi_user(true))
+        .server_auth(StoreServerAuth::default())
         .auth_backend(auth2)
         .read_authorizer(srv_authz2.clone())
         .sse_heartbeat_interval(Duration::from_secs(30))

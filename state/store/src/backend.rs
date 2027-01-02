@@ -20,7 +20,7 @@ pub use impromptu_core::state::{
     build_node, canonical_agent_principal, canonical_caller_principal, canonical_human_principal,
     cas_conflict, compute_commit_request_hash, decode_commit_outcome, decode_scope_segment,
     default_active_nodes_page, default_query_events_page, default_query_incoming_tree,
-    default_query_tagged_page, edge_event_payload, effective_fallback_caller,
+    default_query_tagged_page, edge_event_payload,
     encode_bounded_commit_outcome, encode_bounded_op_outcome, encode_scope_segment, epoch_now_ms,
     has_create_if_absent_node_pre, id_event_payload, is_actor_principal, is_agent_principal,
     is_human_principal, is_store_principal, is_valid_store_uid, mutated_tables_from_result,
@@ -32,7 +32,7 @@ pub use impromptu_core::state::{
     tags_match_query, validate_boot_id, validate_caller_principal, validate_canonical_principal,
     validate_client_op_id,
     validate_commit_inputs, validate_droppable_table, validate_edge_kind, validate_id,
-    validate_lease_fence_args, validate_multi_user_commit, validate_multi_user_principal,
+    validate_commit_actors, validate_lease_fence_args,
     validate_non_empty, validate_noncore_table, validate_put_edge_kind, validate_request_hash,
     validate_sibling_filename, validate_snapshot_reads, validate_store_relative_path,
     validate_table_revs_request, verify_lease_fence, BlobLocator, BlobRef, Caller,
@@ -265,10 +265,12 @@ pub(crate) use impromptu_core::state::{
     member_status_is_active, member_tier_from_role_status, STORE_MEMBERS_TABLE,
 };
 pub use impromptu_core::state::{
-    canonical_store_members_table_spec, has_legacy_multi_user_meta_tag, inspect_sovereign_roster,
-    is_multi_user_backend, is_multi_user_meta_node, resolve_store_members_caller_auth,
-    store_members_is_populated, strip_legacy_store_meta_tenancy, SovereignRosterSummary,
-    LEGACY_MULTI_USER_META_TAG, LEGACY_STORE_META_TENANCY_KEYS, TENANCY_MIGRATION_VERSION_KEY,
+    canonical_store_members_table_spec, has_legacy_shared_store_meta, inspect_sovereign_roster,
+    merge_legacy_store_wide_state, resolve_store_members_caller_auth, store_members_is_populated,
+    strip_legacy_store_meta_tenancy, LegacyStateKeyMerge, LegacyStoreWideStateKey,
+    SovereignRosterSummary, LEGACY_MULTI_USER_META_TAG, LEGACY_STORE_META_TENANCY_KEYS,
+    LEGACY_STORE_WIDE_STATE_KEYS, STORE_WIDE_STATE_MIGRATION_VERSION_KEY,
+    STORE_WIDE_STATE_MIGRATION_VERSION_V1, TENANCY_MIGRATION_VERSION_KEY,
     TENANCY_MIGRATION_VERSION_V1,
 };
 
@@ -306,13 +308,14 @@ pub(crate) fn resolve_store_members_caller_auth_with_revocation(
     Ok(Some(auth))
 }
 
-/// Default fallback resolving `(multi_user, privilege)` for a human caller from `store_members`
-/// (when non-empty, clamping revoked privileged actor nodes to `None`), otherwise `store:meta`
-/// and `node:<caller>`, when no explicit [`CommitCallerAuth`] was supplied.
+/// Default fallback resolving [`CommitPrivilege`] for a human caller from `store_members`
+/// (when non-empty, clamping revoked privileged actor nodes to `None`), otherwise `node:<caller>`
+/// (failing closed to `None` on empty-roster Stores with no active `role:owner` node and for
+/// unrostered `human:owner`), when no explicit [`CommitCallerAuth`] was supplied.
 pub(crate) async fn resolve_human_auth_from_state(
     caller: &str,
     state: &Option<impromptu_core::StateFn>,
-) -> Result<(bool, CommitPrivilege), CommitError> {
+) -> Result<CommitPrivilege, CommitError> {
     let c = caller.trim();
     let non_canonical_default =
         c.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) && c != DEFAULT_HUMAN_PRINCIPAL;
@@ -321,14 +324,14 @@ pub(crate) async fn resolve_human_auth_from_state(
     if let Some(sf) = state.as_ref() {
         if store_members_is_populated_state(sf).await.map_err(CommitError::Backend)? {
             if ineligible_for_roster {
-                return Ok((true, CommitPrivilege::None));
+                return Ok(CommitPrivilege::None);
             }
             let pk_key = format!(
                 "table:{STORE_MEMBERS_TABLE}?pk={}",
                 crate::policy::engine::percent_encode(c)
             );
             let row = match sf(pk_key).await.map_err(CommitError::Backend)? {
-                None => return Ok((true, CommitPrivilege::None)),
+                None => return Ok(CommitPrivilege::None),
                 Some(Value::Object(row)) => row,
                 Some(_) => {
                     return Err(CommitError::Backend(
@@ -341,7 +344,7 @@ pub(crate) async fn resolve_human_auth_from_state(
             let (priv_tier, _) =
                 member_tier_from_role_status(role, status).map_err(CommitError::Backend)?;
             if priv_tier == CommitPrivilege::None {
-                return Ok((true, CommitPrivilege::None));
+                return Ok(CommitPrivilege::None);
             }
             let node: Option<Node> =
                 impromptu_core::state_get_typed(state, &format!("node:{c}"))
@@ -352,28 +355,21 @@ pub(crate) async fn resolve_human_auth_from_state(
             } else {
                 priv_tier
             };
-            return Ok((true, eff));
+            return Ok(eff);
         }
     }
-    let is_mu = crate::policy::is_multi_user_state(state)
-        .await
-        .map_err(CommitError::Backend)?;
-    if !is_mu {
-        return Ok((false, CommitPrivilege::Owner));
-    }
     if ineligible {
-        return Ok((true, CommitPrivilege::None));
+        return Ok(CommitPrivilege::None);
     }
     let key = format!("node:{c}");
     let node: Option<Node> = impromptu_core::state_get_typed(state, &key)
         .await
         .map_err(CommitError::Backend)?;
-    let priv_tier = if node.as_ref().is_some_and(node_is_active_owner) {
+    Ok(if node.as_ref().is_some_and(node_is_active_owner) {
         CommitPrivilege::Owner
     } else {
         CommitPrivilege::None
-    };
-    Ok((true, priv_tier))
+    })
 }
 
 /// Generates an immutable 128-bit lowercase hex `store_uid` (`32` hex chars) from OS CSPRNG.
@@ -382,43 +378,63 @@ pub fn generate_store_uid() -> Result<String, String> {
     Ok(hex::encode(&bytes[..16]))
 }
 
-/// Resolves the effective commit caller and stamps `ops`, running strict multi-user validation
-/// first so canonical commits perform zero `store:meta` reads and only consulting `store:meta`
-/// (fail-closed) when strict validation fails or caller canonicalization differs by mode.
+/// Ensures the canonical `store_members` table exists and silently upserts `principal`
+/// as an active `owner` row as [`STORE_PRINCIPAL`] (ADR 0001 §4.1 explicit `S = 1`
+/// bootstrap; rejects non-human principals, non-canonical `human:owner` casing, and
+/// remote RPC backends).
+pub fn seed_store_owner(backend: &dyn StoreBackend, principal: &str) -> Result<(), String> {
+    if backend.is_remote_rpc() {
+        return Err("cannot seed store_members owner directly over a remote RPC backend".into());
+    }
+    let canon = validate_caller_principal("owner", principal).map_err(String::from)?;
+    if !is_human_principal(&canon) {
+        return Err(format!("store owner must be a canonical 'human:<id>' principal, got '{canon}'"));
+    }
+    if canon.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) && canon != DEFAULT_HUMAN_PRINCIPAL {
+        return Err(format!(
+            "store owner '{canon}' must use exact canonical casing '{DEFAULT_HUMAN_PRINCIPAL}'"
+        ));
+    }
+    backend.ensure_table_spec(&canonical_store_members_table_spec())?;
+    let now_ms = backend.now_ms();
+    let values = std::collections::BTreeMap::from([
+        ("principal".to_string(), SqlVal::Text(canon.clone())),
+        ("external_iss".to_string(), SqlVal::Null),
+        ("external_sub".to_string(), SqlVal::Null),
+        ("role".to_string(), SqlVal::Text("owner".to_string())),
+        ("status".to_string(), SqlVal::Text("active".to_string())),
+        ("invited_by".to_string(), SqlVal::Text(STORE_PRINCIPAL.to_string())),
+        ("joined_at_ms".to_string(), SqlVal::Int(now_ms)),
+        ("updated_at_ms".to_string(), SqlVal::Int(now_ms)),
+    ]);
+    backend
+        .commit_with_meta(
+            STORE_PRINCIPAL,
+            &[],
+            &[CommitOp::TablePut {
+                table: STORE_MEMBERS_TABLE.to_string(),
+                pk: SqlVal::Text(canon),
+                values,
+                actor: STORE_PRINCIPAL.to_string(),
+                silent: true,
+            }],
+            &CommitMeta::default(),
+        )
+        .map(|_| ())
+        .map_err(String::from)
+}
+
+/// Resolves the effective commit caller and stamps `ops`, validating canonical
+/// callers and op actors unconditionally for all `N` with zero `store:meta` reads.
 pub(crate) fn prepare_commit_caller_and_ops(
-    backend: &dyn StoreBackend,
+    _backend: &dyn StoreBackend,
     caller: &Caller,
     ops: &[CommitOp],
-    has_client_op_id: bool,
+    _has_client_op_id: bool,
 ) -> Result<(String, Vec<CommitOp>), CommitError> {
-    if let Ok(canon) = validate_multi_user_principal("caller", &caller.principal) {
-        if has_client_op_id || canon == caller.principal {
-            let stamped = stamp_ops_for_caller(&canon, ops);
-            if let Err(err) = validate_multi_user_commit(Some(&canon), &stamped) {
-                if is_multi_user_backend(backend)? {
-                    return Err(err);
-                }
-            }
-            return Ok((canon, stamped));
-        }
-    }
-    let is_multi_user = is_multi_user_backend(backend)?;
-    let caller_canon = if is_multi_user {
-        validate_multi_user_principal("caller", &caller.principal)?
-    } else if has_client_op_id {
-        validate_caller_principal("caller", &caller.principal)?
-    } else {
-        if let Err(err @ CommitError::PermissionDenied(_)) =
-            validate_caller_principal("caller", &caller.principal)
-        {
-            return Err(err);
-        }
-        caller.principal.clone()
-    };
+    let caller_canon = validate_caller_principal("caller", &caller.principal)?;
     let stamped = stamp_ops_for_caller(&caller_canon, ops);
-    if is_multi_user {
-        validate_multi_user_commit(Some(&caller_canon), &stamped)?;
-    }
+    validate_commit_actors(Some(&caller_canon), &stamped)?;
     Ok((caller_canon, stamped))
 }
 

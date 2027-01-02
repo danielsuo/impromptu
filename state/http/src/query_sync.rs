@@ -1353,7 +1353,7 @@ pub(crate) async fn handle_incoming_trees(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use impromptu_core::state::{CommitOp, OMITTED_ACTOR};
+    use impromptu_core::state::CommitOp;
     use impromptu_store::{MemoryBackend, StoreServerAuth, StoreSessionAuth};
 
     #[test]
@@ -1366,7 +1366,7 @@ mod tests {
                     &[CommitOp::PutNode {
                         id: Some(format!("n:secret{i}")),
                         tags: vec!["visibility:owner_only".into()],
-                        owner: OMITTED_ACTOR.into(),
+                        owner: "human:alice".into(),
                         body: json!({ "i": i }),
                     }],
                 )

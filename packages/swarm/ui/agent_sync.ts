@@ -250,7 +250,7 @@ function toTableRow(tableName: string, raw: unknown): TableRowRecord | null {
   return version !== undefined ? { table: tableName, pk, fields, version } : { table: tableName, pk, fields };
 }
 
-const ROLE_POOL_STOPPED_NODE_ID = 'state:human:owner:swarm.pool.stopped';
+const ROLE_POOL_STOPPED_NODE_ID = 'policy:swarm.pool.stopped';
 const AGENTS_FALLBACK_STALLED_MS = 350;
 const AGENTS_FALLBACK_LIVE_MS = 1000;
 

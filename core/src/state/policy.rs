@@ -9,7 +9,6 @@ use super::orm::{EdgeSchema, FieldType, NodeKind, NodeSchema, SqlVal};
 use super::wire::{is_human_principal, CommitProvenance, DEFAULT_HUMAN_PRINCIPAL};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const POLICY_ID_PREFIX: &str = "policy:";
@@ -228,6 +227,51 @@ impl StoreRoster {
         Self { owners, members: BTreeMap::new() }
     }
 
+    /// Constructs a roster from `owners` and `members`, trimming and dropping empty keys.
+    pub fn new<I, S>(owners: I, members: BTreeMap<String, PolicyRole>) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let owners = owners
+            .into_iter()
+            .map(|s| s.into().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut norm_members: BTreeMap<String, PolicyRole> = BTreeMap::new();
+        for (k, v) in members {
+            let clean = k.trim();
+            if !clean.is_empty() {
+                norm_members
+                    .entry(clean.to_string())
+                    .and_modify(|cur| *cur = (*cur).min(v))
+                    .or_insert(v);
+            }
+        }
+        Self { owners, members: norm_members }
+    }
+
+    /// Returns `true` when both `owners` and `members` are empty.
+    pub fn is_empty(&self) -> bool {
+        self.owners.is_empty() && self.members.is_empty()
+    }
+
+    /// Returns the total number of distinct configured principals (`owners ∪ members`).
+    pub fn sovereign_count(&self) -> usize {
+        self.owners
+            .iter()
+            .chain(self.members.keys())
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
+    /// Returns `true` when the roster contains more than one distinct principal (`S > 1`).
+    pub fn is_shared(&self) -> bool {
+        self.sovereign_count() > 1
+    }
+
     /// Validates that every principal key is non-empty and `owners ∩ members.keys() == ∅`
     /// (compared trimmed, ASCII case-insensitively).
     pub fn validate(&self) -> Result<(), String> {
@@ -270,42 +314,81 @@ impl StoreRoster {
             .copied()
             .or_else(|| self.members.iter().find(|(k, _)| k.trim() == p).map(|(_, r)| *r))
     }
-}
-
-// Phase 1b deletion: legacy dual-mode tenancy enum retained as a thin
-// compatibility adapter for downstream callers; use `StoreRoster` instead.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-pub enum PolicyTenancyMode {
-    SingleUser {
-        owner: String,
-    },
-    MultiUser {
-        owners: BTreeSet<String>,
-        #[serde(default)]
-        members: BTreeMap<String, PolicyRole>,
-    },
-}
-
-impl PolicyTenancyMode {
-    /// Converts a legacy dual-mode tenancy entry into a uniform [`StoreRoster`].
-    pub fn to_roster(&self) -> StoreRoster {
-        match self {
-            Self::SingleUser { owner } => StoreRoster::solo(owner.as_str()),
-            Self::MultiUser { owners, members } => {
-                let mut norm_members: BTreeMap<String, PolicyRole> = BTreeMap::new();
-                for (k, &v) in members {
-                    norm_members
-                        .entry(k.trim().to_string())
-                        .and_modify(|cur| *cur = (*cur).min(v))
-                        .or_insert(v);
-                }
-                StoreRoster {
-                    owners: owners.iter().map(|o| o.trim().to_string()).collect(),
-                    members: norm_members,
-                }
-            }
+    /// Returns the effective [`PolicyRole`] for `principal`, clamping `members` entries
+    /// of `Owner` to `Admin` and checking explicit members before agent-prefix heuristics.
+    pub fn role_for(&self, principal: &str) -> PolicyRole {
+        let p = principal.trim();
+        if p.is_empty() {
+            return PolicyRole::Guest;
         }
+        if self.is_owner(p) {
+            return PolicyRole::Owner;
+        }
+        if let Some(role) = self.member_role(p) {
+            return match role {
+                PolicyRole::Owner => PolicyRole::Admin,
+                other => other,
+            };
+        }
+        if p.starts_with("agent:") || p.starts_with("worker") || p.starts_with("plugin:") {
+            return PolicyRole::Agent;
+        }
+        PolicyRole::Guest
+    }
+}
+
+/// Strictly parses a pre-migration `policy:rbac.tenancy` JSON object into
+/// `(roster, was_solo_mode)` without retaining a dual-mode enum (ADR 0001 §5.5).
+fn parse_legacy_tenancy_json(raw: &Value) -> Result<(StoreRoster, bool), String> {
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| format!("invalid {POLICY_RBAC} tenancy: expected object"))?;
+    let mode = obj
+        .get("mode")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("invalid {POLICY_RBAC} tenancy: missing string field 'mode'"))?;
+    match mode {
+        "single_user" => {
+            if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "mode" | "owner")) {
+                return Err(format!("invalid {POLICY_RBAC} tenancy: unknown field '{k}'"));
+            }
+            let owner = obj.get("owner").and_then(Value::as_str).ok_or_else(|| {
+                format!("invalid {POLICY_RBAC} tenancy: missing string field 'owner'")
+            })?;
+            Ok((StoreRoster::solo(owner), true))
+        }
+        "multi_user" => {
+            if let Some(k) =
+                obj.keys().find(|k| !matches!(k.as_str(), "mode" | "owners" | "members"))
+            {
+                return Err(format!("invalid {POLICY_RBAC} tenancy: unknown field '{k}'"));
+            }
+            let owners_raw = obj.get("owners").ok_or_else(|| {
+                format!("invalid {POLICY_RBAC} tenancy: missing field 'owners'")
+            })?;
+            let owners: BTreeSet<String> = serde_json::from_value(owners_raw.clone())
+                .map_err(|e| format!("invalid {POLICY_RBAC} tenancy: {e}"))?;
+            let members: BTreeMap<String, PolicyRole> = match obj.get("members") {
+                None => BTreeMap::new(),
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| format!("invalid {POLICY_RBAC} tenancy: {e}"))?,
+            };
+            let mut norm_members: BTreeMap<String, PolicyRole> = BTreeMap::new();
+            for (k, v) in members {
+                norm_members
+                    .entry(k.trim().to_string())
+                    .and_modify(|cur| *cur = (*cur).min(v))
+                    .or_insert(v);
+            }
+            Ok((
+                StoreRoster {
+                    owners: owners.into_iter().map(|o| o.trim().to_string()).collect(),
+                    members: norm_members,
+                },
+                false,
+            ))
+        }
+        other => Err(format!("invalid {POLICY_RBAC} tenancy: unknown mode '{other}'")),
     }
 }
 
@@ -322,7 +405,7 @@ fn normalize_and_validate_legacy_roster(mut roster: StoreRoster) -> Result<Store
     Ok(roster)
 }
 
-/// Strips legacy `enforce_owner_only_in_multi_user` and rewrites legacy
+/// Strips the legacy write-only owner-only flag and rewrites legacy
 /// `tenancy` (`single_user` / `multi_user`) into `roster` on a `policy:rbac`
 /// JSON object in place (ADR 0001 §5.5). Returns `Ok(true)` when modified.
 pub fn normalize_policy_rbac_body(body: &mut Value) -> Result<bool, String> {
@@ -333,9 +416,8 @@ pub fn normalize_policy_rbac_body(body: &mut Value) -> Result<bool, String> {
     if let Some(raw_tenancy) = obj.remove("tenancy") {
         changed = true;
         if !raw_tenancy.is_null() {
-            let legacy: PolicyTenancyMode = serde_json::from_value(raw_tenancy)
-                .map_err(|e| format!("invalid {POLICY_RBAC} tenancy: {e}"))?;
-            let converted = normalize_and_validate_legacy_roster(legacy.to_roster())?;
+            let (legacy_roster, _) = parse_legacy_tenancy_json(&raw_tenancy)?;
+            let converted = normalize_and_validate_legacy_roster(legacy_roster)?;
             match obj.get("roster") {
                 None | Some(Value::Null) => {
                     let val = serde_json::to_value(&converted)
@@ -385,9 +467,9 @@ pub fn resolve_solo_seed_owner_from_rbac(body: Option<&Value>) -> Option<String>
             .then(|| clean.to_string())
     };
     if let Some(raw_tenancy) = obj.get("tenancy").filter(|v| !v.is_null()) {
-        return match serde_json::from_value::<PolicyTenancyMode>(raw_tenancy.clone()) {
-            Ok(PolicyTenancyMode::SingleUser { owner }) => canonical_seed_human(&owner),
-            Ok(PolicyTenancyMode::MultiUser { .. }) | Err(_) => None,
+        return match parse_legacy_tenancy_json(raw_tenancy) {
+            Ok((roster, true)) => canonical_seed_human(roster.owners.iter().next()?),
+            Ok((_, false)) | Err(_) => None,
         };
     }
     if let Some(raw_roster) = obj.get("roster").filter(|v| !v.is_null()) {
@@ -457,9 +539,6 @@ pub struct PolicyRbacDoc {
     pub revoked_tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roster: Option<StoreRoster>,
-    // Phase 1b deletion: legacy compatibility field; normalized into `roster` on load/save.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tenancy: Option<PolicyTenancyMode>,
     pub restricted_read_tables: BTreeSet<String>,
     pub table_rules: BTreeMap<String, RbacTableRule>,
     pub node_kind_rules: BTreeMap<String, RbacNodeRule>,
@@ -472,48 +551,6 @@ pub struct PolicyRbacDoc {
     pub guest_write_allow_tables: BTreeSet<String>,
     #[serde(default = "default_true")]
     pub reject_untrusted_writes: bool,
-    // Phase 1b deletion: write-only legacy field, accepted on load and stripped on save.
-    #[serde(default = "default_true", skip_serializing)]
-    pub enforce_owner_only_in_multi_user: bool,
-}
-
-impl PolicyRbacDoc {
-    /// Returns the effective uniform [`StoreRoster`], preferring `self.roster`
-    /// and falling back to converting the legacy `self.tenancy` field.
-    pub fn effective_roster(&self) -> Option<Cow<'_, StoreRoster>> {
-        if let Some(roster) = &self.roster {
-            return Some(Cow::Borrowed(roster));
-        }
-        self.tenancy.as_ref().map(|t| Cow::Owned(t.to_roster()))
-    }
-
-    /// Migrates legacy `self.tenancy` into `self.roster` in place, clearing
-    /// `self.tenancy` and rejecting invalid or conflicting `roster` + `tenancy` values.
-    pub fn normalize_roster(&mut self) -> Result<(), String> {
-        if let Some(legacy) = self.tenancy.take() {
-            let converted = match normalize_and_validate_legacy_roster(legacy.to_roster()) {
-                Ok(r) => r,
-                Err(e) => {
-                    self.tenancy = Some(legacy);
-                    return Err(e);
-                }
-            };
-            match &self.roster {
-                None => self.roster = Some(converted),
-                Some(existing) if existing != &converted => {
-                    self.tenancy = Some(legacy);
-                    return Err(format!(
-                        "invalid {POLICY_RBAC}: conflicting 'roster' and legacy 'tenancy'"
-                    ));
-                }
-                Some(_) => {}
-            }
-        }
-        if let Some(roster) = &self.roster {
-            roster.validate()?;
-        }
-        Ok(())
-    }
 }
 
 impl Default for PolicyRbacDoc {
@@ -538,7 +575,6 @@ impl Default for PolicyRbacDoc {
             acl_manage_elevation: None,
             revoked_tags: Vec::new(),
             roster: None,
-            tenancy: None,
             restricted_read_tables: BTreeSet::new(),
             table_rules: BTreeMap::new(),
             node_kind_rules: BTreeMap::new(),
@@ -550,7 +586,6 @@ impl Default for PolicyRbacDoc {
             guest_write_allow_tags: BTreeSet::new(),
             guest_write_allow_tables: BTreeSet::new(),
             reject_untrusted_writes: true,
-            enforce_owner_only_in_multi_user: true,
         }
     }
 }
@@ -1099,7 +1134,7 @@ mod tests {
         assert!(serde_json::from_value::<PolicyStateMachineDoc>(json!({"bogus": 1})).is_err());
 
         let rbac = PolicyRbacDoc {
-            tenancy: Some(PolicyTenancyMode::SingleUser { owner: "human:owner".into() }),
+            roster: Some(StoreRoster::solo("human:owner")),
             ..Default::default()
         };
         let raw = serde_json::to_string(&rbac).unwrap();

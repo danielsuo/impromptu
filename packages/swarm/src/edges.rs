@@ -17,7 +17,8 @@ use crate::store_host::{SwarmHookTarget, SwarmHookRegistrar};
 use impromptu_core::state::{
     actor_has_fork_marker, can_act_in_owner_namespace, controller_of_backend,
     effective_controller_backend, host_protected_writes_rules, immediate_parent_agents,
-    is_authorized_self_target_caller, is_effective_multi_user_backend, matches_urgent_kind,
+    is_authorized_self_target_caller, matches_urgent_kind, resolve_store_members_caller_auth,
+    store_members_is_populated,
     parse_owned_agent_id, urgent_targets_principal, validate_member_id, validate_team_agent_id,
     ProtectedWritesRules, StoreBackend, StoreBackendExt, StoreWatchFilter,
     MAX_OWNED_AGENT_LOCAL_LEN, OWNER_HANDLE_DELIM,
@@ -317,8 +318,16 @@ pub(crate) fn prepare_actor_ownership_ops(
                 "invalid human principal '{actor_id}': '{OWNER_HANDLE_DELIM}' is reserved for user-owned agent handles"
             ));
         }
-        if existing.is_none() && is_effective_multi_user_backend(store)? {
-            validate_member_id(bare)?;
+        if existing.is_none() && store_members_is_populated(store)? {
+            let rostered_default_owner = actor_id == impromptu_core::state::DEFAULT_HUMAN_PRINCIPAL
+                && resolve_store_members_caller_auth(store, actor_id)?.is_some_and(|a| {
+                    a.provenance.is_some_and(|p| {
+                        p != impromptu_core::state::CommitProvenance::UntrustedData
+                    })
+                });
+            if !rostered_default_owner {
+                validate_member_id(bare)?;
+            }
             if store.node_get(&format!("agent:{bare}"))?.is_some_and(|n| !n.deleted) {
                 return Err(format!(
                     "human principal '{actor_id}' collides with existing team agent 'agent:{bare}'"
@@ -358,7 +367,7 @@ pub(crate) fn prepare_actor_ownership_ops(
             }),
         }
         expected_ctrl = Some(target);
-    } else if existing.is_none() && is_effective_multi_user_backend(store)? {
+    } else if existing.is_none() && store_members_is_populated(store)? {
         validate_team_agent_id(bare, is_fork)?;
         if store.node_get(&format!("human:{bare}"))?.is_some_and(|n| !n.deleted) {
             return Err(format!(
@@ -1372,7 +1381,6 @@ mod m03_ownership_tests {
 
         // Populated store_members with store:meta unset enforces ID grammar and collisions.
         probe.seed_member("human:alice", "owner", "active");
-        assert!(!store.is_multi_user().unwrap());
 
         let mut ops = Vec::new();
         let h_collide =
@@ -1459,15 +1467,8 @@ mod m03_ownership_tests {
             assert!(err.contains(fault), "{actor_id}: {err}");
         }
 
-        // store:meta multi_user short-circuits with 0 store_members reads even when denied.
-        store.set_multi_user(true).unwrap();
+        // ADR 0001: no store:meta short-circuit; restricted store_members stays fail-closed.
         probe.reset_counts();
-        prepare_actor_ownership_ops(&store, "store", "human:bob", None, &[], None, &mut ops)
-            .unwrap();
-        let err =
-            prepare_actor_ownership_ops(&store, "store", "agent:alice", None, &[], None, &mut ops)
-                .unwrap_err();
-        assert!(err.contains("collides with existing human 'human:alice'"), "{err}");
-        assert_eq!(probe.state.lock().unwrap().store_members_reads(), 0);
+        assert!(prepare_actor_ownership_ops(&store, "store", "human:bob", None, &[], None, &mut ops).is_err());
     }
 }

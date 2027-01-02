@@ -1106,7 +1106,7 @@ pub(crate) fn attach_supervised_wake_hooks(
 /// Under `split_store_sqlite`, wraps the shared `impromptu_core::state::StoreBackend` returned by
 /// `SqliteStoreOpener` directly via `wrap_opened_http_store` (matching the non-split build) instead
 /// of routing through an in-process `RpcStoreBackend`, so authoritative internal `Caller::store()`
-/// commits (cloud bootstrap pairing, Tailscale owner claim, `set_multi_user`) succeed while
+/// commits (cloud bootstrap pairing, Tailscale owner claim, solo owner bootstrap) succeed while
 /// `StoreHttpServer` still enforces `StoreSessionAuth` on every external HTTP request.
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
 pub(crate) fn open_sqlite_http_store_blocking(
@@ -1227,13 +1227,6 @@ fn seed_split_sqlite_inner(
     }
     let caller = impromptu_store_sqlite::store_caller();
     let seed_store = store.clone().with_caller(caller.clone());
-    if opts.multi_user == Some(true)
-        && !opts.dry_run
-        && !seed_store.is_multi_user().map_err(|e| e.to_string())?
-    {
-        seed_store.set_multi_user(true).map_err(|e| e.to_string())?;
-    }
-
     let expected_tags = vec!["policy".to_string()];
     let mut items = Vec::with_capacity(ALL_POLICY_NODE_IDS.len());
     let mut preconditions = Vec::new();
@@ -1395,7 +1388,6 @@ fn seed_split_sqlite_inner(
     Ok(StoreSeedReport {
         profile: opts.profile.clone(),
         dry_run: opts.dry_run,
-        multi_user: opts.multi_user,
         owner_seeded,
         created,
         updated,
@@ -1416,7 +1408,6 @@ pub(crate) async fn seed_sqlite_store(
         None => impromptu_store::generate_store_secret()?,
     };
     let scope = server_auth.scope().map(str::to_string);
-    let multi_user = server_auth.is_multi_user();
     let admin_token = hex::encode(secret);
     let read_only = opts.dry_run;
     let report_slot: Arc<std::sync::Mutex<Option<crate::store_seed::StoreSeedReport>>> =
@@ -1424,7 +1415,7 @@ pub(crate) async fn seed_sqlite_store(
     let report_slot_cb = Arc::clone(&report_slot);
     tokio::task::spawn_blocking(move || {
         let init: store_sqlite_rpc::StoreInitFn = Arc::new(move |store, _open_cfg| {
-            configure_pure_split_sqlite_http_store(store, multi_user && !read_only)?;
+            configure_pure_split_sqlite_http_store(store)?;
             let rep = seed_split_sqlite_inner(store, &docs, &opts)?;
             *impromptu_core::lock_or_recover(&report_slot_cb) = Some(rep);
             Ok(())
@@ -1432,7 +1423,6 @@ pub(crate) async fn seed_sqlite_store(
         let backend = impromptu_store::RpcStoreBackend::connect_in_process_registry_with_token(
             move |shutdown| {
                 let auth = store_sqlite_rpc::StoreServerAuth::with_secret(secret, scope)
-                    .with_multi_user(multi_user)
                     .with_config_path(None)
                     .with_plugin_roots(Vec::new())
                     .with_store_initializer(init);
@@ -1701,7 +1691,7 @@ fn inbox_response_validator_from_config(
 ) -> Result<impromptu_services::InboxResponseValidator, String> {
     let rbac = impromptu_services::Rbac::from_config_path(cfg_path)?;
     Ok(impromptu_services::InboxResponseValidator::new(
-        rbac.config.enabled.then_some(rbac.config.tenancy).flatten(),
+        rbac.config.enabled.then_some(rbac.config.roster).flatten(),
     ))
 }
 
@@ -1776,12 +1766,8 @@ fn copy_schema_registry_to_split_sqlite(
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", split_store_sqlite))]
 fn configure_pure_split_sqlite_http_store(
     store: &impromptu_store_sqlite::Store,
-    set_multi_user: bool,
 ) -> Result<(), String> {
     let seed_store = store.clone().with_caller(impromptu_store_sqlite::store_caller());
-    if set_multi_user && !seed_store.is_multi_user().map_err(|e| e.to_string())? {
-        seed_store.set_multi_user(true).map_err(|e| e.to_string())?;
-    }
     if seed_store.hooks().is_some_and(|h| h.has_schema_registry()) {
         let mut src = impromptu_store::GraphSchemaRegistry::new();
         impromptu_store_http::register_store_http_graph_schemas(&mut src)?;

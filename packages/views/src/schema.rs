@@ -2251,6 +2251,7 @@ mod tests {
         assert_eq!(bundle.node_rules.len(), 1);
 
         let store = hooked_views_store();
+        store.seed_owner("human:alice").unwrap();
         let alice = Caller::new("human:alice");
         for (id, body) in &docs {
             store

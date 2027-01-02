@@ -1613,7 +1613,7 @@ async fn multi_backend_agent_conformance_sqlite_http_and_plugin() {
     run_agent_backend_conformance("sqlite", &sq_a, &sq_b, move |body| {
         sq_seed_store
             .commit_as(
-                &Caller::new(ALICE),
+                &Caller::store(),
                 &[],
                 &[CommitOp::PutNode {
                     id: Some(POLICY_PROTECTED_WRITES.into()),
@@ -1688,6 +1688,10 @@ digest_sha256 = "{}"
     let http_srv_cfg = write_fast_http_config(tmp.path(), "mb_http_srv.toml");
     let http_addr = free_loopback_addr();
     let http_url = format!("http://{http_addr}");
+    {
+        let st = impromptu::supervise::open_sqlite_store_at(&tmp.path().join("mb_http.db"), false).await.unwrap();
+        st.seed_owner(ALICE).unwrap();
+    }
     let mut http_srv = spawn_store_http(
         &home,
         &state,
@@ -1949,7 +1953,7 @@ digest_sha256 = "{}"
     run_agent_backend_conformance("custommem", &pl_a, &pl_b, move |body| {
         pl_seed
             .commit_as(
-                &Caller::new(ALICE),
+                &Caller::store(),
                 &[],
                 &[CommitOp::PutNode {
                     id: Some(POLICY_PROTECTED_WRITES.into()),
@@ -2553,7 +2557,7 @@ async fn ephemeral_postgres_tcp_tls_conformance_and_agent_e2e_if_available() {
     run_agent_backend_conformance("postgres-tcp-tls", &pg_a, &pg_b, move |body| {
         pg_seed
             .commit_as(
-                &Caller::new(ALICE),
+                &Caller::store(),
                 &[],
                 &[CommitOp::PutNode {
                     id: Some(POLICY_PROTECTED_WRITES.into()),

@@ -1766,7 +1766,6 @@ async fn require_live_message_with_state(
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ReactionAuth<'a> {
     pub caller_norm: &'a str,
-    pub multi_user: bool,
     pub privilege: impromptu_core::state::CommitPrivilege,
     pub untrusted: bool,
 }
@@ -1782,17 +1781,12 @@ impl ReactionAuth<'_> {
 
     fn can_edit_catalog(self) -> bool {
         use impromptu_core::state::CommitPrivilege;
-        self.is_store()
-            || (self.is_trusted_human()
-                && (!self.multi_user || self.privilege >= CommitPrivilege::Admin))
+        self.is_store() || (self.is_trusted_human() && self.privilege >= CommitPrivilege::Admin)
     }
 
     fn can_reconcile_external(self) -> bool {
-        use impromptu_core::state::{CommitPrivilege, DEFAULT_HUMAN_PRINCIPAL};
-        self.is_store()
-            || (self.is_trusted_human()
-                && ((!self.multi_user && self.caller_norm == DEFAULT_HUMAN_PRINCIPAL)
-                    || (self.multi_user && self.privilege >= CommitPrivilege::Admin)))
+        use impromptu_core::state::CommitPrivilege;
+        self.is_store() || (self.is_trusted_human() && self.privilege >= CommitPrivilege::Admin)
     }
 
     fn can_act_as(self, actor: &str, is_external: bool) -> bool {
@@ -1800,17 +1794,11 @@ impl ReactionAuth<'_> {
         if actor.is_empty() || is_store_principal(actor) {
             return false;
         }
-        if self.multi_user && actor.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+        if actor.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) && actor != DEFAULT_HUMAN_PRINCIPAL {
             return false;
         }
         if self.is_store() || (is_external && self.can_reconcile_external()) {
             return true;
-        }
-        if !self.multi_user
-            && self.is_trusted_human()
-            && self.caller_norm == DEFAULT_HUMAN_PRINCIPAL
-        {
-            return is_human_principal(actor);
         }
         actor == self.caller_norm
     }

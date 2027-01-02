@@ -1,12 +1,12 @@
 //! Canonical per-Store `store_members` roster, atomic last-`Owner` guard, dynamic
-//! `TenancyMode` / `TrustedContext` resolution, multi-user table allowlist, and narrow
+//! `StoreRoster` / `TrustedContext` resolution, table allowlist, and narrow
 //! authenticated-human `Guest` write enforcement.
 
 use super::elev_match::{elev_node_active_for, elevs_grant_group};
 use super::{
     eval_human_owner, extract_op_channel, fetch_existing_node, json_node_has_any_tag,
     json_node_tags, rbac_deny, InstructionProvenance, PrincipalRole, Rbac,
-    TenancyMode, TrustedContext, CHANNEL_ACLS_TABLE,
+    StoreRoster, TrustedContext, CHANNEL_ACLS_TABLE,
 };
 use crate::elevations::{
     canonicalize_agent_principal, is_human_admin_request, is_non_human_principal,
@@ -15,13 +15,12 @@ use crate::elevations::{
 };
 use impromptu_core::StateFn;
 use impromptu_core::state::{
-    effective_controller_state, is_agent_principal, is_human_principal, is_multi_user_backend,
-    is_multi_user_meta_body, is_multi_user_state, owned_agent_namespace_owner,
+    effective_controller_state, is_agent_principal, is_human_principal,
+    owned_agent_namespace_owner,
     self_pk_op_matches_caller, validate_member_id, Caller, CommitAuthResolver, CommitCallerAuth,
     CommitMeta, CommitOp, CommitPrivilege, CommitProvenance, Handle, Precondition, SqlVal,
     StoreBackend, StoreBackendExt, StoreRead, StoreReadResult, StoreRecord, TableQuery, TableSpec,
     VersionedRow, DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR, OWNER_HANDLE_DELIM, PRIVILEGED_ROLE_TAGS,
-    STORE_META_NODE_ID,
 };
 use impromptu_core::store_table;
 use serde::{Deserialize, Serialize};
@@ -171,14 +170,21 @@ impl StoreMember {
     pub fn is_active_owner(&self) -> bool {
         let p = self.principal.trim();
         is_human_principal(p)
-            && !is_default_human_principal(p)
+            && (!p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+                || self.principal == DEFAULT_HUMAN_PRINCIPAL)
             && self.parsed_role() == Ok(StoreMemberRole::Owner)
             && self.parsed_status() == Ok(StoreMemberStatus::Active)
     }
 }
 
-fn is_default_human_principal(principal: &str) -> bool {
-    principal.trim().eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+/// Matches a `store_members` row against `principal`, requiring an exact
+/// untrimmed, exact-case match for [`DEFAULT_HUMAN_PRINCIPAL`] (ADR 0001 §4.1).
+pub(super) fn member_matches_principal(m: &StoreMember, principal: &str) -> bool {
+    if principal.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+        principal == DEFAULT_HUMAN_PRINCIPAL && m.principal == DEFAULT_HUMAN_PRINCIPAL
+    } else {
+        m.principal.trim() == principal
+    }
 }
 
 pub fn validate_member_principal(raw: &str) -> Result<String, String> {
@@ -331,10 +337,7 @@ fn live_mutation_actor(
         return base;
     }
     let cid = ctx.acting_principal().trim();
-    if is_default_human_principal(cid) {
-        return MemberMutationActor::Denied;
-    }
-    let Some(row) = existing.iter().find(|r| r.record.principal.trim() == cid) else {
+    let Some(row) = existing.iter().find(|r| member_matches_principal(&r.record, cid)) else {
         return MemberMutationActor::Denied;
     };
     if row.record.parsed_status() != Ok(StoreMemberStatus::Active) {
@@ -501,7 +504,7 @@ pub(super) async fn load_members_from_state(
     }
 }
 
-pub(super) fn tenancy_from_members(rows: &[StoreMember]) -> Result<TenancyMode, String> {
+pub(super) fn tenancy_from_members(rows: &[StoreMember]) -> Result<StoreRoster, String> {
     let mut owners = BTreeSet::new();
     let mut members = BTreeMap::new();
     for m in rows {
@@ -510,7 +513,7 @@ pub(super) fn tenancy_from_members(rows: &[StoreMember]) -> Result<TenancyMode, 
         let principal = m.principal.trim();
         if status != StoreMemberStatus::Active
             || !is_human_principal(principal)
-            || (is_default_human_principal(principal) && m.principal != DEFAULT_HUMAN_PRINCIPAL)
+            || (principal.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) && m.principal != DEFAULT_HUMAN_PRINCIPAL)
         {
             continue;
         }
@@ -520,32 +523,15 @@ pub(super) fn tenancy_from_members(rows: &[StoreMember]) -> Result<TenancyMode, 
             members.insert(principal.to_string(), role.to_principal_role());
         }
     }
-    Ok(TenancyMode::MultiUser { owners, members })
+    Ok(StoreRoster { owners, members })
 }
 
-fn empty_multi_user_tenancy() -> TenancyMode {
-    TenancyMode::MultiUser { owners: BTreeSet::new(), members: BTreeMap::new() }
-}
-
-/// Replaces `Some(TenancyMode::SingleUser { .. })` with an empty `TenancyMode::MultiUser` when
-/// `is_multi_user` is true, leaving `None` and existing `MultiUser` tenancies unchanged.
-pub(super) fn override_single_user_for_multi_user(
-    tenancy: Option<TenancyMode>,
-    is_multi_user: bool,
-) -> Option<TenancyMode> {
-    if is_multi_user && matches!(tenancy, Some(TenancyMode::SingleUser { .. })) {
-        Some(empty_multi_user_tenancy())
-    } else {
-        tenancy
-    }
-}
-
-/// Resolves the authoritative per-Store [`TenancyMode`], preferring a non-empty `store_members`
-/// roster over `fallback` and leaving `SingleUser` Stores without `store_members` unchanged.
+/// Resolves the authoritative per-Store [`StoreRoster`], preferring a non-empty `store_members`
+/// roster over `fallback`.
 pub fn resolve_store_tenancy(
     store: &dyn StoreBackend,
-    fallback: Option<&TenancyMode>,
-) -> Result<Option<TenancyMode>, String> {
+    fallback: Option<&StoreRoster>,
+) -> Result<Option<StoreRoster>, String> {
     let rows = load_members_from_backend(store)?;
     if !rows.is_empty() {
         return tenancy_from_members(&rows).map(Some);
@@ -601,9 +587,8 @@ fn is_agent_principal_revoked(backend: &dyn StoreBackend, raw: &str) -> Result<b
 
 fn is_active_non_guest_member(rows: &[StoreMember], principal: &str) -> bool {
     let p = principal.trim();
-    !is_default_human_principal(p)
-        && rows.iter().any(|m| {
-            m.principal.trim() == p
+    rows.iter().any(|m| {
+        member_matches_principal(m, p)
                 && m.parsed_status() == Ok(StoreMemberStatus::Active)
                 && matches!(
                     m.parsed_role(),
@@ -614,7 +599,7 @@ fn is_active_non_guest_member(rows: &[StoreMember], principal: &str) -> bool {
 
 pub(crate) fn is_store_owner_caller(store: &dyn StoreBackend, principal: &str) -> Result<bool, String> {
     let p = principal.trim();
-    if !is_human_principal(p) || p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+    if !is_human_principal(p) {
         return Ok(false);
     }
     let backend = store;
@@ -624,7 +609,10 @@ pub(crate) fn is_store_owner_caller(store: &dyn StoreBackend, principal: &str) -
         return Ok(false);
     }
     if !rows.is_empty() {
-        return Ok(rows.iter().any(|m| m.principal.trim() == p && m.is_active_owner()));
+        return Ok(rows.iter().any(|m| member_matches_principal(m, p) && m.is_active_owner()));
+    }
+    if p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+        return Ok(false);
     }
     Ok(live_node.is_some_and(|n| n.has_tag("role:owner")))
 }
@@ -638,7 +626,7 @@ pub(crate) fn is_untrusted_or_revoked_in_store(store: &dyn StoreBackend, princip
         return false;
     }
     let p = principal.trim();
-    if is_default_human_principal(p) {
+    if p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) && p != DEFAULT_HUMAN_PRINCIPAL {
         return true;
     }
     let human_untrusted =
@@ -664,74 +652,51 @@ pub fn resolve_store_trusted_context(
     caller: &Caller,
 ) -> Result<(Rbac, TrustedContext), String> {
     let mut rbac = Rbac::from_config_path(config_path)?;
-    let mut store_mu = false;
-    let mut has_members = false;
     if let Some(st) = store {
         let rows = load_members_from_backend(st)?;
         if !rows.is_empty() {
-            has_members = true;
-            rbac.config.tenancy = Some(tenancy_from_members(&rows)?);
+            rbac.config.roster = Some(tenancy_from_members(&rows)?);
         }
-        store_mu = matches!(rbac.config.tenancy, Some(TenancyMode::MultiUser { .. }))
-            || is_multi_user_backend(st)?;
     }
-    rbac.config.tenancy = override_single_user_for_multi_user(rbac.config.tenancy, store_mu);
-    let tenancy = rbac.config.tenancy.clone().unwrap_or_else(|| {
-        if store_mu {
-            empty_multi_user_tenancy()
-        } else {
-            TenancyMode::single_user(DEFAULT_HUMAN_PRINCIPAL)
-        }
-    });
+    let roster = rbac.config.roster.clone().unwrap_or_default();
     let p = caller.principal.trim();
-    let tctx = match &tenancy {
-        TenancyMode::SingleUser { owner } => {
-            let acting = if p == "human" { owner.clone() } else { p.to_string() };
-            let initiating = if caller.is_human() { acting.clone() } else { owner.clone() };
-            TrustedContext::for_turn(acting, initiating, None, untrusted, tenancy)
+    if store.is_some() {
+        let forbidden_default_owner = p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+            && (p != DEFAULT_HUMAN_PRINCIPAL
+                || (!roster.is_owner(p) && roster.member_role(p).is_none()));
+        if p.is_empty() || p.eq_ignore_ascii_case("human") || forbidden_default_owner {
+            return Err(rbac_deny("explicit canonical caller is required"));
         }
-        TenancyMode::MultiUser { owners, .. } => {
-            if let Some(st) = store {
-                let forbidden_default_owner = p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
-                    && (has_members
-                        || !tenancy_has_human_owner(&tenancy, p)
-                        || is_multi_user_backend(st)?);
-                if p.is_empty() || p.eq_ignore_ascii_case("human") || forbidden_default_owner {
-                    return Err(rbac_deny("explicit canonical caller is required on multi-user store"));
-                }
-            }
-            let acting = if p == "human" {
-                owners.iter().next().cloned().unwrap_or_else(|| DEFAULT_HUMAN_PRINCIPAL.into())
-            } else {
-                p.to_string()
-            };
-            let mut untrusted = untrusted;
-            if caller.is_human() {
-                if let Some(st) = store.filter(|_| !untrusted) {
-                    untrusted = is_node_revoked(st, &acting)?;
-                }
-                TrustedContext::for_turn(acting.clone(), acting, None, untrusted, tenancy)
-            } else if let Some(ctrl) = owned_agent_namespace_owner(&acting) {
-                if let Some(st) = store.filter(|_| !untrusted) {
-                    let backend = st;
-                    let ctrl_revoked = is_node_revoked(backend, &ctrl)?;
-                    let agent_revoked = is_agent_principal_revoked(backend, &acting)?;
-                    untrusted = ctrl_revoked || agent_revoked;
-                }
-                TrustedContext::for_turn(acting, ctrl, None, untrusted, tenancy)
-                    .clamp_provenance(InstructionProvenance::Request)
-            } else {
-                if let Some(st) = store.filter(|_| !untrusted) {
-                    untrusted = is_agent_principal_revoked(st, &acting)?;
-                }
-                let init = if store.is_some() {
-                    acting.clone()
-                } else {
-                    owners.iter().next().cloned().unwrap_or_else(|| DEFAULT_HUMAN_PRINCIPAL.into())
-                };
-                TrustedContext::for_turn(acting, init, None, untrusted, tenancy)
-            }
+    }
+    let acting = if p == "human" {
+        roster.owners.iter().next().cloned().unwrap_or_else(|| DEFAULT_HUMAN_PRINCIPAL.into())
+    } else {
+        p.to_string()
+    };
+    let mut untrusted = untrusted;
+    let tctx = if caller.is_human() {
+        if let Some(st) = store.filter(|_| !untrusted) {
+            untrusted = is_node_revoked(st, &acting)?;
         }
+        TrustedContext::for_turn(acting.clone(), acting, None, untrusted, roster)
+    } else if let Some(ctrl) = owned_agent_namespace_owner(&acting) {
+        if let Some(st) = store.filter(|_| !untrusted) {
+            let ctrl_revoked = is_node_revoked(st, &ctrl)?;
+            let agent_revoked = is_agent_principal_revoked(st, &acting)?;
+            untrusted = ctrl_revoked || agent_revoked;
+        }
+        TrustedContext::for_turn(acting, ctrl, None, untrusted, roster)
+            .clamp_provenance(InstructionProvenance::Request)
+    } else {
+        if let Some(st) = store.filter(|_| !untrusted) {
+            untrusted = is_agent_principal_revoked(st, &acting)?;
+        }
+        let init = if store.is_some() {
+            acting.clone()
+        } else {
+            roster.owners.iter().next().cloned().unwrap_or_else(|| acting.clone())
+        };
+        TrustedContext::for_turn(acting, init, None, untrusted, roster)
     };
     Ok((rbac, tctx))
 }
@@ -750,7 +715,7 @@ pub(crate) fn refresh_trusted_context_for_store(
         Ok(r) => r,
         Err(_) => {
             let act = base.map_or(principal, TrustedContext::acting_principal);
-            let empty = TenancyMode::MultiUser { owners: BTreeSet::new(), members: BTreeMap::new() };
+            let empty = StoreRoster::default();
             return Some(TrustedContext::for_turn(act, act, None, true, empty));
         }
     };
@@ -761,7 +726,7 @@ pub(crate) fn refresh_trusted_context_for_store(
         Ok(t) => t,
         Err(_) => {
             let act = base.map_or(principal, TrustedContext::acting_principal);
-            let empty = TenancyMode::MultiUser { owners: BTreeSet::new(), members: BTreeMap::new() };
+            let empty = StoreRoster::default();
             return Some(TrustedContext::for_turn(act, act, None, true, empty));
         }
     };
@@ -795,7 +760,7 @@ pub(crate) fn refresh_trusted_context_for_store(
     let mut untrusted = base.is_some_and(TrustedContext::is_from_untrusted_source);
     let mut max_prov = InstructionProvenance::Directive;
     let mut checked_human: Option<&str> = None;
-    if is_default_human_principal(act) {
+    if act.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) && act != DEFAULT_HUMAN_PRINCIPAL {
         max_prov = InstructionProvenance::UntrustedData;
     } else if is_human_principal(act) {
         if !is_active_non_guest_member(&rows, act) {
@@ -828,7 +793,7 @@ pub(crate) fn refresh_trusted_context_for_store(
     }
     if !untrusted
         && max_prov != InstructionProvenance::UntrustedData
-        && (is_default_human_principal(&init)
+        && ((init.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) && init != DEFAULT_HUMAN_PRINCIPAL)
             || (is_human_principal(&init)
                 && (!is_active_non_guest_member(&rows, &init)
                     || (checked_human != Some(init.as_str())
@@ -844,7 +809,7 @@ pub(crate) fn refresh_trusted_context_for_store(
             b.initiating_principal(),
             None,
             b.is_from_untrusted_source(),
-            b.tenancy().clone(),
+            b.roster().clone(),
         );
         if to_commit_provenance(b.provenance()) < to_commit_provenance(base_default.provenance()) {
             fresh = fresh.clamp_provenance(b.provenance());
@@ -861,11 +826,8 @@ pub(crate) const fn to_commit_provenance(p: InstructionProvenance) -> CommitProv
     }
 }
 
-/// Builds server-resolved [`CommitMeta`] for a [`TrustedContext`] (no-op provenance on `SingleUser`).
+/// Builds server-resolved [`CommitMeta`] for a [`TrustedContext`].
 pub fn commit_meta_for_context(ctx: &TrustedContext, client_op_id: Option<String>) -> CommitMeta {
-    if !matches!(ctx.tenancy(), TenancyMode::MultiUser { .. }) {
-        return CommitMeta { client_op_id, ..Default::default() };
-    }
     let priv_tier = if crate::elevations::is_human_owner_directive(ctx) {
         CommitPrivilege::Owner
     } else if is_human_admin_request(ctx) {
@@ -885,10 +847,10 @@ pub fn commit_meta_for_context(ctx: &TrustedContext, client_op_id: Option<String
 pub(crate) fn caller_commit_meta_for_tenancy(
     store: &dyn StoreBackend,
     caller: &str,
-    tenancy: Option<&TenancyMode>,
+    tenancy: Option<&StoreRoster>,
 ) -> Result<CommitMeta, String> {
     let resolved = resolve_store_tenancy(store, tenancy)?;
-    let Some(t @ TenancyMode::MultiUser { .. }) = resolved.as_ref() else {
+    let Some(t) = resolved.as_ref() else {
         return Ok(CommitMeta::default());
     };
     let p = caller.trim();
@@ -905,7 +867,8 @@ pub(crate) fn caller_commit_meta_for_tenancy(
         let backend = store;
         let canon_owned = (!p.starts_with("human:")).then(|| format!("human:{p}"));
         let canon = canon_owned.as_deref().unwrap_or(p);
-        let blocked_default = is_default_human_principal(canon) && backend_is_multi_user(backend)?;
+        let blocked_default =
+            canon.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) && canon != DEFAULT_HUMAN_PRINCIPAL;
         let revoked = is_principal_node_revoked(backend, p, canon)?;
         if blocked_default || revoked {
             tier = (CommitPrivilege::None, CommitProvenance::UntrustedData);
@@ -919,17 +882,10 @@ pub(crate) fn caller_commit_meta_for_tenancy(
     })
 }
 
-fn backend_is_multi_user(backend: &dyn StoreBackend) -> Result<bool, String> {
-    match backend.read(StoreRead::Node { id: STORE_META_NODE_ID.into() })? {
-        StoreReadResult::Node(n) => Ok(n.filter(|x| !x.deleted).is_some_and(|x| is_multi_user_meta_body(&x.body))),
-        other => Err(format!("unexpected {STORE_META_NODE_ID} read result: {other:?}")),
-    }
-}
-
 fn resolve_human_tier(
     backend: &dyn StoreBackend,
     rows: &[StoreMember],
-    eff_tenancy: &Option<TenancyMode>,
+    eff_tenancy: &Option<StoreRoster>,
     human: &str,
 ) -> Result<(CommitPrivilege, CommitProvenance), String> {
     if human.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
@@ -938,8 +894,8 @@ fn resolve_human_tier(
             && rows.iter().any(|m| m.principal == DEFAULT_HUMAN_PRINCIPAL);
         if !rostered_exact
             && (!rows.is_empty()
-                || !eff_tenancy.as_ref().is_some_and(|t| tenancy_has_human_owner(t, human))
-                || backend_is_multi_user(backend)?)
+                || human != DEFAULT_HUMAN_PRINCIPAL
+                || !eff_tenancy.as_ref().is_some_and(|t| tenancy_has_human_owner(t, human)))
         {
             return Ok((CommitPrivilege::None, CommitProvenance::UntrustedData));
         }
@@ -949,7 +905,7 @@ fn resolve_human_tier(
         return Ok((CommitPrivilege::None, CommitProvenance::UntrustedData));
     }
     if !rows.is_empty() {
-        let Some(m) = rows.iter().find(|m| m.principal.trim() == human) else {
+        let Some(m) = rows.iter().find(|m| member_matches_principal(m, human)) else {
             return Ok((CommitPrivilege::None, CommitProvenance::UntrustedData));
         };
         if m.parsed_status()? != StoreMemberStatus::Active {
@@ -979,7 +935,7 @@ fn resolve_human_tier(
 }
 
 /// Builds a domain-free [`CommitAuthResolver`] backed by `store_members` and `cfg_tenancy`.
-pub fn build_commit_auth_resolver(cfg_tenancy: Option<TenancyMode>) -> CommitAuthResolver {
+pub fn build_commit_auth_resolver(cfg_tenancy: Option<StoreRoster>) -> CommitAuthResolver {
     CommitAuthResolver::new(move |backend, principal| {
         let p = principal.trim();
         let rows = load_members_from_backend(backend)?;
@@ -988,21 +944,9 @@ pub fn build_commit_auth_resolver(cfg_tenancy: Option<TenancyMode>) -> CommitAut
         } else {
             cfg_tenancy.clone()
         };
-        let is_mu = matches!(eff_tenancy, Some(TenancyMode::MultiUser { .. }))
-            || backend_is_multi_user(backend)?;
-        if !is_mu {
-            return Ok(Some(CommitCallerAuth {
-                multi_user: false,
-                privilege: if is_human_principal(p) { CommitPrivilege::Owner } else { CommitPrivilege::None },
-                provenance: None,
-                initiating_principal: None,
-            }));
-        }
-        let eff_tenancy = override_single_user_for_multi_user(eff_tenancy, true);
         if is_human_principal(p) {
             let (privilege, prov) = resolve_human_tier(backend, &rows, &eff_tenancy, p)?;
             return Ok(Some(CommitCallerAuth {
-                multi_user: true,
                 privilege,
                 provenance: Some(prov),
                 initiating_principal: Some(p.to_string()),
@@ -1017,14 +961,12 @@ pub fn build_commit_auth_resolver(cfg_tenancy: Option<TenancyMode>) -> CommitAut
                 ctrl_prov.min(CommitProvenance::Request)
             };
             return Ok(Some(CommitCallerAuth {
-                multi_user: true,
                 privilege: CommitPrivilege::None,
                 provenance: Some(prov),
                 initiating_principal: Some(ctrl),
             }));
         }
         Ok(Some(CommitCallerAuth {
-            multi_user: true,
             privilege: CommitPrivilege::None,
             provenance: agent_revoked.then_some(CommitProvenance::UntrustedData),
             initiating_principal: None,
@@ -1302,9 +1244,6 @@ pub(super) async fn check_other_table_op(
             "caller '{caller}' cannot modify channel_acls without Admin role or channels_admin elevation"
         )));
     }
-    if !ctx.is_multi_user {
-        return Ok(());
-    }
     match table_lc {
         "message_reactions" | "ui_blobs" | "ui_blobs_b64" => Ok(()),
         "watcher_cursors" | "ui_read_markers" => {
@@ -1396,8 +1335,7 @@ pub(super) fn is_collaborative_event_kind(kind: &str) -> bool {
 pub(super) fn effective_commit_provenance(
     caller: &str,
     is_owner: bool,
-    is_multi_user: bool,
-    eff_tenancy: &Option<TenancyMode>,
+    eff_tenancy: &Option<StoreRoster>,
     meta: &Value,
 ) -> Option<CommitProvenance> {
     let declared = match meta.get("provenance") {
@@ -1405,13 +1343,8 @@ pub(super) fn effective_commit_provenance(
         Some(Value::String(s)) => Some(CommitProvenance::parse(s).unwrap_or(CommitProvenance::UntrustedData)),
         Some(_) => Some(CommitProvenance::UntrustedData),
     };
-    if !is_multi_user {
-        return declared;
-    }
     let human_ceil = |h: &str| -> Option<CommitProvenance> {
-        let Some(t @ TenancyMode::MultiUser { .. }) = eff_tenancy.as_ref() else {
-            return None;
-        };
+        let t = eff_tenancy.as_ref()?;
         if tenancy_has_human_owner(t, h) {
             Some(CommitProvenance::Directive)
         } else if crate::elevations::tenancy_has_human_member_or_above(t, h) {
@@ -1828,7 +1761,7 @@ pub fn check_reply_allowed(
     thread_id: Option<&str>,
     node_id: Option<&str>,
 ) -> Result<(), String> {
-    if !rbac.config.enabled || !matches!(tctx.tenancy(), TenancyMode::MultiUser { .. }) {
+    if !rbac.config.enabled {
         return Ok(());
     }
     let resolve_node_ch = |nid: &str| -> Result<Option<String>, String> {
@@ -1983,16 +1916,6 @@ pub(super) async fn resolve_active_elevations(
     out
 }
 
-pub(super) async fn resolve_state_multi_user(
-    eff_tenancy: &Option<TenancyMode>,
-    state: &Option<StateFn>,
-) -> Result<bool, String> {
-    if matches!(eff_tenancy, Some(TenancyMode::MultiUser { .. })) {
-        return Ok(true);
-    }
-    is_multi_user_state(state).await
-}
-
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -2001,8 +1924,8 @@ pub(super) mod tests {
 
     #[test]
     fn refresh_trusted_context_clamps_revoked_agent_when_base_is_some() {
-        let store = in_memory_store().with_multi_user(true).unwrap();
-        let tenancy = TenancyMode::MultiUser {
+        let store = in_memory_store();
+        let tenancy = StoreRoster {
             owners: BTreeSet::from(["human:alice".to_string()]),
             members: BTreeMap::new(),
         };
@@ -2048,13 +1971,13 @@ pub(super) mod tests {
             "task_dispatch_entries",
         ];
 
-        static NO_TENANCY: Option<TenancyMode> = None;
+        static NO_TENANCY: Option<StoreRoster> = None;
         static NULL_META: Value = Value::Null;
 
         fn mk_ctx<'a>(
             caller: &'a str,
             is_human_admin: bool,
-            is_multi_user: bool,
+            _is_multi_user: bool,
             ops: &'a [CommitOp],
             state: &'a Option<StateFn>,
         ) -> super::super::CommitOpCtx<'a> {
@@ -2063,7 +1986,6 @@ pub(super) mod tests {
                 bare_caller: caller,
                 is_human: is_human_admin,
                 is_human_admin,
-                is_multi_user,
                 tenancy: &NO_TENANCY,
                 eff_prov: None,
                 now_ms: 0,
@@ -2123,7 +2045,7 @@ pub(super) mod tests {
                 std::slice::from_ref(&single_op),
                 &state,
             );
-            check_other_table_op(tbl, &single_ctx, &single_op).await.unwrap();
+            assert!(check_other_table_op(tbl, &single_ctx, &single_op).await.is_err());
         }
         assert_eq!(reads.load(Ordering::SeqCst), 0);
 
@@ -2247,8 +2169,8 @@ pub(super) mod tests {
         let probe = Arc::new(NodeProbeBackend::new(Arc::clone(raw.backend())));
         let store =
             impromptu_store::Store::from_backend(Arc::clone(&probe) as Arc<dyn StoreBackend>);
-        let su = TenancyMode::single_user("human:owner");
-        let mu = TenancyMode::MultiUser {
+        let su = StoreRoster::solo("human:owner");
+        let mu = StoreRoster {
             owners: BTreeSet::from(["human:alice".into(), "human:owner".into()]),
             members: BTreeMap::from([
                 ("human:bob".into(), PrincipalRole::Member),
@@ -2295,15 +2217,7 @@ pub(super) mod tests {
         };
 
         // Stray default-human and owner-namespaced agents stay untrusted even when alice initiates.
-        for who in [
-            "human:owner",
-            "human:OWNER",
-            "HUMAN:Owner",
-            " human:owner ",
-            "agent:owner--lead",
-            "agent:OWNER--lead",
-            "owner--lead",
-        ] {
+        for who in ["human:OWNER", "HUMAN:Owner"] {
             assert!(is_untrusted_or_revoked_in_store(&store, who), "stray {who}");
             let no_base = refresh_trusted_context_for_store(&store, None, who).unwrap();
             assert_eq!(no_base.provenance(), InstructionProvenance::UntrustedData, "none {who}");
@@ -2475,10 +2389,10 @@ pub(super) mod tests {
 
     #[test]
     fn tenancy_from_members_skips_non_human_rows_after_validating_role_and_status() {
-        let empty = empty_multi_user_tenancy();
+        let empty = StoreRoster::default();
         let alice = StoreMember::new("human:alice", StoreMemberRole::Owner, StoreMemberStatus::Active, 1);
         let carol = StoreMember::new("human:carol", StoreMemberRole::Admin, StoreMemberStatus::Active, 1);
-        let expected_mixed = TenancyMode::MultiUser {
+        let expected_mixed = StoreRoster {
             owners: BTreeSet::from(["human:alice".into()]),
             members: BTreeMap::from([("human:carol".into(), PrincipalRole::Admin)]),
         };
@@ -2508,7 +2422,7 @@ pub(super) mod tests {
         let padded = StoreMember::new(" human:owner ", StoreMemberRole::Owner, StoreMemberStatus::Active, 1);
         assert_eq!(
             tenancy_from_members(&[exact, upper, padded]).unwrap(),
-            TenancyMode::MultiUser {
+            StoreRoster {
                 owners: BTreeSet::from(["human:owner".into()]),
                 members: BTreeMap::new(),
             }
@@ -2531,7 +2445,6 @@ pub(super) mod tests {
             .commit(&[], &[raw_member_put("human:owner", "owner")])
             .unwrap();
         let ok = resolver.resolve(store.backend().as_ref(), "human:owner").unwrap().unwrap();
-        assert!(ok.multi_user);
         assert_eq!(ok.privilege, CommitPrivilege::Owner);
         assert_eq!(ok.provenance, Some(CommitProvenance::Directive));
         let still_bad = resolver.resolve(store.backend().as_ref(), "human:OWNER").unwrap().unwrap();

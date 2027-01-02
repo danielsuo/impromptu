@@ -1858,11 +1858,11 @@ pub(crate) mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(rec.invalidations(), vec![(1, None), (2, None)]);
-        assert_eq!(state.sse_hub.acl_epoch(), 3);
+        assert_eq!(rec.invalidations(), vec![(1, None)]);
+        assert_eq!(state.sse_hub.acl_epoch(), 2);
         assert!(!rec.check_cached("n:doc"));
 
-        // 3. Cloud bootstrap (store_members commit at epoch 1, then set_multi_user Ok(true) at 2).
+        // 3. Cloud bootstrap (store_members commit at epoch 1; store:meta is no longer written).
         let be = Arc::new(MetaBackend::new());
         let rec = Arc::new(RecordingAcl::new("srv"));
         let state = make_state(Arc::clone(&be) as Arc<dyn StoreBackend>, rec.clone());
@@ -1870,15 +1870,9 @@ pub(crate) mod tests {
         be.fail_store_meta_commit.store(true, Ordering::Release);
         rec.prime_cached("n:doc", true);
         rec.set_hidden(&["n:doc"]);
-        assert!(record_cloud_bootstrap_owner(&state, "human:alice").is_err());
+        record_cloud_bootstrap_owner(&state, "human:alice").unwrap();
         assert_eq!(rec.invalidations(), vec![(1, None)]);
         assert_eq!(state.sse_hub.acl_epoch(), 2);
-        assert!(!rec.check_cached("n:doc"));
-        be.fail_store_meta_commit.store(false, Ordering::Release);
-        rec.prime_cached("n:doc", true);
-        record_cloud_bootstrap_owner(&state, "human:alice").unwrap();
-        assert_eq!(rec.invalidations(), vec![(1, None), (2, None)]);
-        assert_eq!(state.sse_hub.acl_epoch(), 3);
         assert!(!rec.check_cached("n:doc"));
 
         // 4. Tailscale first-owner claim (commit at epoch 1, set_multi_user Ok(true) at 2).
@@ -1898,13 +1892,13 @@ pub(crate) mod tests {
             tags: Vec::new(),
         };
         resolve_or_claim_tailscale_owner(&state, &whois).unwrap();
-        assert_eq!(rec.invalidations(), vec![(1, None), (2, None)]);
-        assert_eq!(state.sse_hub.acl_epoch(), 3);
+        assert_eq!(rec.invalidations(), vec![(1, None)]);
+        assert_eq!(state.sse_hub.acl_epoch(), 2);
         assert!(!rec.check_cached("n:doc"));
-        // Second claim when already pinned/multi-user does not bump or invalidate.
+        // Second claim when already pinned does not bump or invalidate.
         resolve_or_claim_tailscale_owner(&state, &whois).unwrap();
-        assert_eq!(rec.invalidations().len(), 2);
-        assert_eq!(state.sse_hub.acl_epoch(), 3);
+        assert_eq!(rec.invalidations().len(), 1);
+        assert_eq!(state.sse_hub.acl_epoch(), 2);
 
         // 5. authorizer: None parity for StoreHttpServer::invalidate_acl and cloud bootstrap.
         let be = Arc::new(MemoryBackend::new());
@@ -1923,7 +1917,7 @@ pub(crate) mod tests {
         server.invalidate_acl();
         assert_eq!(server.state.sse_hub.acl_epoch(), 2);
         record_cloud_bootstrap_owner(&server.state, "human:alice").unwrap();
-        assert_eq!(server.state.sse_hub.acl_epoch(), 4);
+        assert_eq!(server.state.sse_hub.acl_epoch(), 3);
     }
 
     #[tokio::test]

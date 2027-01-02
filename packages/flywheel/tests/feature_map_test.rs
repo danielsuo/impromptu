@@ -933,6 +933,7 @@ async fn pipeline_status_triage_filter_health_suite_and_cli_wire_feature_map() {
         DoorClass::Read,
     );
     spec.params = json!({});
+    store.seed_owner(DEFAULT_HUMAN_PRINCIPAL).unwrap();
     let ops = spec.to_commit_ops(DEFAULT_HUMAN_PRINCIPAL).unwrap();
     backend
         .commit_with_meta(

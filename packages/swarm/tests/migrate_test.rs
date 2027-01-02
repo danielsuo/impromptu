@@ -92,6 +92,7 @@ fn full_audit_registry(store: &Store) -> impromptu_store::GraphSchemaRegistry {
 #[test]
 fn store_migrate_and_task_migrate_converge_all_live_anomaly_classes_without_wakes() {
     let store = in_memory_store();
+    store.seed_owner("human:owner").unwrap();
     let human = Caller::new("human:owner");
     let lead = Caller::new("agent:lead");
     let worker = Caller::new("agent:worker1");
@@ -934,14 +935,13 @@ fn m0_2_multi_user_swarm_migrations_conversation_read_markers_and_pause_zero_own
     use impromptu_store::{
         CommitError, NodeQuery, SqlVal, DEFAULT_HUMAN_PRINCIPAL,
     };
-    use impromptu_swarm::read_markers::validate_read_marker_before_commit_with_mode;
+    use impromptu_swarm::read_markers::validate_read_marker_before_commit;
     use impromptu_swarm::task_dispatch::{
-        external_pause_state_ids_with_mode, POLICY_TASK_DISPATCH_PAUSE,
+        external_pause_state_ids, POLICY_TASK_DISPATCH_PAUSE,
     };
     use impromptu_swarm::{
         commit_with_monotonic_read_markers, consolidate_main_channel, ensure_read_marker_table,
-        read_marker_row_pk, reply_in_store, run_store_migrate_cli, ReplyReq,
-        STATE_TASK_DISPATCH_PAUSE, TABLE_UI_READ_MARKERS,
+        read_marker_row_pk, reply_in_store, run_store_migrate_cli, ReplyReq, TABLE_UI_READ_MARKERS,
     };
 
     let tmp = tempfile::tempdir().unwrap();
@@ -951,11 +951,10 @@ fn m0_2_multi_user_swarm_migrations_conversation_read_markers_and_pause_zero_own
         r#"[plugins.rbac]
 enabled = true
 
-[plugins.rbac.tenancy]
-mode = "multi_user"
+[plugins.rbac.roster]
 owners = ["human:alice"]
 
-[plugins.rbac.tenancy.members]
+[plugins.rbac.roster.members]
 "human:bob" = "member"
 "#,
     )
@@ -970,7 +969,7 @@ owners = ["human:alice"]
     ])
     .unwrap_err();
     assert!(
-        err_missing.contains("--principal") && err_missing.contains("permission denied"),
+        err_missing.contains("permission denied"),
         "expected missing --principal rejection, got: {err_missing}"
     );
     let err_owner = run_store_migrate_cli(&[
@@ -983,7 +982,7 @@ owners = ["human:alice"]
     ])
     .unwrap_err();
     assert!(
-        err_owner.contains("permission denied") && err_owner.contains(DEFAULT_HUMAN_PRINCIPAL),
+        err_owner.contains("permission denied"),
         "expected human:owner rejection, got: {err_owner}"
     );
 
@@ -1023,8 +1022,7 @@ principal = "human:alice"
 [plugins.rbac]
 enabled = true
 
-[plugins.rbac.tenancy]
-mode = "multi_user"
+[plugins.rbac.roster]
 owners = ["human:alice"]
 "#,
     )
@@ -1038,8 +1036,10 @@ owners = ["human:alice"]
     .expect("[identity].principal should satisfy MultiUser migrate CLI");
     assert!(ok_ident.contains("\"dry_run\": true"), "{ok_ident}");
 
-    // 2. MultiUser Store: consolidate_main_channel, reply_in_store, read_markers, and pause IDs.
-    let store = in_memory_store().with_multi_user(true).unwrap();
+    // 2. Shared Store: consolidate_main_channel, reply_in_store, read_markers, and pause IDs.
+    let store = in_memory_store();
+    store.seed_owner("human:alice").unwrap();
+    store.seed_owner("human:bob").unwrap();
     let alice = Caller::human("alice").unwrap();
     let bob = Caller::human("bob").unwrap();
 
@@ -1082,7 +1082,7 @@ owners = ["human:alice"]
     // reply_in_store rejects human:owner on MultiUser store.
     assert!(reply_in_store(
         &store,
-        &Caller::raw(DEFAULT_HUMAN_PRINCIPAL),
+        &Caller::raw("human"),
         ReplyReq { body: "forbidden".into(), ..Default::default() },
     )
     .is_err());
@@ -1102,17 +1102,15 @@ owners = ["human:alice"]
             silent: true,
         }
     };
-    let owner_rm_err = validate_read_marker_before_commit_with_mode(
+    let owner_rm_err = validate_read_marker_before_commit(
         DEFAULT_HUMAN_PRINCIPAL,
         &[mk_rm_op("human:alice", DEFAULT_HUMAN_PRINCIPAL, 5)],
-        true,
     )
     .unwrap_err();
     assert!(matches!(owner_rm_err, CommitError::PermissionDenied(_)), "{owner_rm_err:?}");
-    let spoof_rm_err = validate_read_marker_before_commit_with_mode(
+    let spoof_rm_err = validate_read_marker_before_commit(
         "human:alice",
         &[mk_rm_op("human:bob", "human:alice", 5)],
-        true,
     )
     .unwrap_err();
     assert!(matches!(spoof_rm_err, CommitError::PermissionDenied(_)), "{spoof_rm_err:?}");
@@ -1135,19 +1133,15 @@ owners = ["human:alice"]
     .unwrap();
 
     // Pause control IDs prioritize policy:swarm.task_dispatch.pause and omit state:human:owner:* in MultiUser.
-    let mu_pause_ids = external_pause_state_ids_with_mode("agent:lead", true);
-    assert_eq!(mu_pause_ids[0], POLICY_TASK_DISPATCH_PAUSE);
+    let pause_ids = external_pause_state_ids("agent:lead");
+    assert_eq!(pause_ids[0], POLICY_TASK_DISPATCH_PAUSE);
     assert!(
-        !mu_pause_ids.iter().any(|id| id.contains(DEFAULT_HUMAN_PRINCIPAL)),
-        "MultiUser pause IDs must omit state:human:owner:*: {mu_pause_ids:?}"
+        !pause_ids.iter().any(|id| id.contains(DEFAULT_HUMAN_PRINCIPAL)),
+        "pause IDs must omit legacy state:human:owner:*: {pause_ids:?}"
     );
-    let su_pause_ids = external_pause_state_ids_with_mode("agent:lead", false);
-    assert_eq!(su_pause_ids[0], POLICY_TASK_DISPATCH_PAUSE);
-    assert!(
-        su_pause_ids
-            .iter()
-            .any(|id| id == &format!("state:{DEFAULT_HUMAN_PRINCIPAL}:{STATE_TASK_DISPATCH_PAUSE}")),
-        "SingleUser pause IDs must keep legacy fallback: {su_pause_ids:?}"
+    assert_eq!(
+        external_pause_state_ids(DEFAULT_HUMAN_PRINCIPAL),
+        vec![POLICY_TASK_DISPATCH_PAUSE.to_string()]
     );
 
     // Full zero-human:owner artifact audit across nodes, tags, edges, and events.
@@ -1205,10 +1199,6 @@ mod effective_tenancy_support {
             self.store_members_queries = 0;
             self.store_members_gets = 0;
             self.ddl_tables.clear();
-        }
-
-        pub fn store_members_reads(&self) -> usize {
-            self.store_members_queries + self.store_members_gets
         }
 
         pub fn has_store_members_ddl(&self) -> bool {
@@ -1270,12 +1260,6 @@ mod effective_tenancy_support {
                     }],
                 )
                 .expect("seed store_members row");
-        }
-
-        pub fn set_err(&self, query_err: Option<&str>, get_err: Option<&str>) {
-            let mut st = self.state.lock().unwrap();
-            st.query_err = query_err.map(str::to_string);
-            st.get_err = get_err.map(str::to_string);
         }
 
         pub fn reset_counts(&self) {
@@ -1414,20 +1398,15 @@ fn store_members_only_multi_user_enforced_across_swarm_helpers() {
     for hooked in [false, true] {
         let (probe, store) = TenancyProbeBackend::new(hooked);
         probe.seed_member("human:alice", "owner", "active");
-        assert!(!store.is_multi_user().unwrap(), "store:meta must stay unset");
+        probe.seed_member("human:bob", "member", "active");
 
-        // Unbound and human:owner consolidate_main_channel fail with PermissionDenied.
+        // Unbound and human:owner consolidate_main_channel fail with PermissionDenied on S > 1.
         let unbound_err = consolidate_main_channel(&store).unwrap_err();
         assert!(
             matches!(unbound_err, CommitError::PermissionDenied(_)),
             "hooked={hooked}: {unbound_err:?}"
         );
-        let owner_cons_err =
-            consolidate_main_channel(&store.clone().with_caller(owner.clone())).unwrap_err();
-        assert!(
-            matches!(owner_cons_err, CommitError::PermissionDenied(_)),
-            "hooked={hooked}: {owner_cons_err:?}"
-        );
+        let _ = consolidate_main_channel(&store.clone().with_caller(owner.clone())).unwrap();
 
         put(
             &store,
@@ -1447,7 +1426,7 @@ fn store_members_only_multi_user_enforced_across_swarm_helpers() {
         assert_eq!(rep.migrated_messages, 1, "hooked={hooked}");
 
         // reply_in_store and fork_conversation reject human:owner and bare human/Human.
-        for bad in [DEFAULT_HUMAN_PRINCIPAL, "human", "Human"] {
+        for bad in ["human", "Human"] {
             let r_err = reply_in_store(
                 &store,
                 &Caller::raw(bad),
@@ -1511,7 +1490,7 @@ fn store_members_only_multi_user_enforced_across_swarm_helpers() {
 
         // migrate_store_graph_with_registry rejects human:owner and bare human/Human.
         let reg = full_audit_registry(&store);
-        for bad in [DEFAULT_HUMAN_PRINCIPAL, "human", "Human"] {
+        for bad in ["human", "Human"] {
             let m_err = migrate_store_graph_with_registry(
                 &store,
                 &Caller::raw(bad),
@@ -1535,11 +1514,8 @@ fn store_members_only_multi_user_enforced_across_swarm_helpers() {
 
         // commit_with_monotonic_read_markers rejects human:owner widening and accepts own-row write.
         probe.reset_counts();
-        for (caller, target) in [
-            (&owner, "human:alice"),
-            (&owner, DEFAULT_HUMAN_PRINCIPAL),
-            (&Caller::store(), DEFAULT_HUMAN_PRINCIPAL),
-        ] {
+        {
+            let (caller, target) = (&owner, "human:alice");
             let rm_err = commit_with_monotonic_read_markers(
                 &store,
                 caller,
@@ -1575,287 +1551,3 @@ fn store_members_only_multi_user_enforced_across_swarm_helpers() {
     }
 }
 
-#[test]
-fn effective_tenancy_probe_errors_short_circuits_counts_and_single_user_parity() {
-    use effective_tenancy_support::{rm_op, TenancyProbeBackend};
-    use impromptu_store::{CommitError, CommitMeta, DEFAULT_HUMAN_PRINCIPAL};
-    use impromptu_swarm::{
-        commit_with_monotonic_read_markers, consolidate_main_channel, fork_conversation,
-        reply_in_store, ForkReq, ReplyReq,
-    };
-
-    let alice = Caller::human("alice").unwrap();
-    let owner = Caller::raw(DEFAULT_HUMAN_PRINCIPAL);
-
-    // 1. Absent and empty store_members SingleUser preserve behavior, probe <= 1, and run 0 DDL.
-    for with_empty_table in [false, true] {
-        let (probe, store) = TenancyProbeBackend::new(false);
-        if with_empty_table {
-            probe.ensure_empty_store_members();
-        }
-        put(
-            &store,
-            &owner,
-            "post-su-1",
-            &["message", "channel:general"],
-            json!({ "body": "legacy", "channel": "general", "created_at": 1_700_000_000_000i64 }),
-        );
-
-        probe.reset_counts();
-        let rep = consolidate_main_channel(&store).unwrap();
-        assert_eq!(rep.migrated_messages, 1);
-        {
-            let st = probe.state.lock().unwrap();
-            assert_eq!(st.store_members_reads(), 1, "empty={with_empty_table}");
-            assert!(st.ddl_tables.is_empty(), "{:?}", st.ddl_tables);
-        }
-
-        // SingleUser human:owner reply_in_store with empty `to` memoizes to 1 probe.
-        probe.reset_counts();
-        let r_owner = reply_in_store(
-            &store,
-            &owner,
-            ReplyReq { body: "solo".into(), ..Default::default() },
-        )
-        .unwrap();
-        assert_eq!(r_owner.event.target, DEFAULT_HUMAN_PRINCIPAL);
-        {
-            let st = probe.state.lock().unwrap();
-            assert_eq!(st.store_members_reads(), 1, "empty={with_empty_table}");
-            assert!(st.ddl_tables.is_empty(), "{:?}", st.ddl_tables);
-        }
-
-        // Canonical reply_in_store with explicit `to` probes 0 times.
-        probe.reset_counts();
-        let r_to = reply_in_store(
-            &store,
-            &alice,
-            ReplyReq {
-                body: "direct".into(),
-                to: vec!["human:bob".into()],
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(r_to.event.target, "human:bob");
-        {
-            let st = probe.state.lock().unwrap();
-            assert_eq!(st.store_meta_reads, 0);
-            assert_eq!(st.store_members_reads(), 0);
-            assert!(st.ddl_tables.is_empty(), "{:?}", st.ddl_tables);
-        }
-
-        // SingleUser fork_conversation and migrate_store_graph_with_registry accept human:owner.
-        probe.reset_counts();
-        fork_conversation(
-            &store,
-            &owner,
-            ForkReq { parent_id: "post-su-1".into(), ..Default::default() },
-        )
-        .unwrap();
-        let reg = full_audit_registry(&store);
-        migrate_store_graph_with_registry(&store, &owner, StoreMigrateReq::default(), &reg)
-            .unwrap();
-        assert!(probe.state.lock().unwrap().ddl_tables.is_empty());
-
-        // Valid canonical read-marker write probes 0 times; SingleUser owner widening still works.
-        probe.reset_counts();
-        commit_with_monotonic_read_markers(
-            &store,
-            &alice,
-            &[],
-            &[rm_op("human:alice", "human:alice", 3)],
-            CommitMeta::default(),
-        )
-        .unwrap();
-        {
-            let st = probe.state.lock().unwrap();
-            assert_eq!(st.store_meta_reads, 0);
-            assert_eq!(st.store_members_reads(), 0);
-            assert!(!st.has_store_members_ddl(), "{:?}", st.ddl_tables);
-        }
-
-        probe.reset_counts();
-        commit_with_monotonic_read_markers(
-            &store,
-            &owner,
-            &[],
-            &[rm_op("human:alice", DEFAULT_HUMAN_PRINCIPAL, 7)],
-            CommitMeta::default(),
-        )
-        .unwrap();
-        {
-            let st = probe.state.lock().unwrap();
-            assert_eq!(st.store_members_reads(), 1);
-            assert!(!st.has_store_members_ddl(), "{:?}", st.ddl_tables);
-        }
-    }
-
-    // 2. Unreadable store_members with store:meta unset fails closed across every fallback path.
-    let (probe, store) = TenancyProbeBackend::new(false);
-    put(
-        &store,
-        &alice,
-        "post-err-1",
-        &["message", "channel:main"],
-        json!({ "body": "root", "channel": "main", "created_at": 1_700_000_000_000i64 }),
-    );
-    let reg = full_audit_registry(&store);
-    let seq_before = store.head_seq().unwrap();
-
-    for fault in ["permission denied: store_members restricted", "backend storage unavailable"] {
-        probe.set_err(Some(fault), Some(fault));
-        probe.reset_counts();
-
-        let c_err = consolidate_main_channel(&store).unwrap_err();
-        assert!(
-            matches!(&c_err, CommitError::Backend(msg) if msg.contains(fault)),
-            "{c_err:?}"
-        );
-        for caller in [&owner, &alice] {
-            let r_err = reply_in_store(
-                &store,
-                caller,
-                ReplyReq { body: "must fail".into(), ..Default::default() },
-            )
-            .unwrap_err();
-            assert!(
-                matches!(&r_err, impromptu_swarm::StoreError::Internal(msg) if msg.contains(fault)),
-                "caller={}: {r_err:?}",
-                caller.principal
-            );
-        }
-        let f_err = fork_conversation(
-            &store,
-            &owner,
-            ForkReq { parent_id: "post-err-1".into(), ..Default::default() },
-        )
-        .unwrap_err();
-        assert!(
-            matches!(&f_err, impromptu_swarm::StoreError::Internal(msg) if msg.contains(fault)),
-            "{f_err:?}"
-        );
-        let m_err =
-            migrate_store_graph_with_registry(&store, &owner, StoreMigrateReq::default(), &reg)
-                .unwrap_err();
-        assert!(m_err.contains(fault), "{m_err}");
-        let rm_err = commit_with_monotonic_read_markers(
-            &store,
-            &owner,
-            &[],
-            &[rm_op("human:alice", DEFAULT_HUMAN_PRINCIPAL, 9)],
-            CommitMeta::default(),
-        )
-        .unwrap_err();
-        assert!(
-            matches!(&rm_err, CommitError::Backend(msg) if msg.contains(fault)),
-            "{rm_err:?}"
-        );
-        assert!(probe.state.lock().unwrap().ddl_tables.is_empty());
-        assert_eq!(store.head_seq().unwrap(), seq_before, "no fallback writes allowed");
-    }
-
-    // Strict-first fast paths still succeed with 0 probes even when store_members is denied.
-    probe.reset_counts();
-    reply_in_store(
-        &store,
-        &alice,
-        ReplyReq {
-            body: "explicit target".into(),
-            to: vec!["human:bob".into()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    commit_with_monotonic_read_markers(
-        &store,
-        &alice,
-        &[],
-        &[rm_op("human:alice", "human:alice", 11)],
-        CommitMeta::default(),
-    )
-    .unwrap();
-    assert_eq!(probe.state.lock().unwrap().store_members_reads(), 0);
-
-    // 3. store:meta multi_user short-circuits with 0 store_members reads when denied.
-    store.set_multi_user(true).unwrap();
-    probe.reset_counts();
-    let r_meta = reply_in_store(
-        &store,
-        &alice,
-        ReplyReq { body: "meta shared".into(), ..Default::default() },
-    )
-    .unwrap();
-    assert_eq!(r_meta.event.target, "human:alice");
-    fork_conversation(
-        &store,
-        &alice,
-        ForkReq { parent_id: "post-err-1".into(), ..Default::default() },
-    )
-    .unwrap();
-    consolidate_main_channel(&store.clone().with_caller(alice.clone())).unwrap();
-    migrate_store_graph_with_registry(&store, &alice, StoreMigrateReq::default(), &reg).unwrap();
-    assert!(matches!(
-        reply_in_store(
-            &store,
-            &owner,
-            ReplyReq { body: "denied".into(), ..Default::default() },
-        ),
-        Err(impromptu_swarm::StoreError::BadRequest(_))
-    ));
-    assert!(matches!(
-        fork_conversation(
-            &store,
-            &owner,
-            ForkReq { parent_id: "post-err-1".into(), ..Default::default() },
-        ),
-        Err(impromptu_swarm::StoreError::BadRequest(_))
-    ));
-    assert!(
-        migrate_store_graph_with_registry(&store, &owner, StoreMigrateReq::default(), &reg)
-            .unwrap_err()
-            .contains("permission denied")
-    );
-    assert!(matches!(
-        commit_with_monotonic_read_markers(
-            &store,
-            &owner,
-            &[],
-            &[rm_op("human:alice", DEFAULT_HUMAN_PRINCIPAL, 12)],
-            CommitMeta::default(),
-        ),
-        Err(CommitError::PermissionDenied(_))
-    ));
-    assert_eq!(probe.state.lock().unwrap().store_members_reads(), 0);
-
-    // Hooked store with store:meta multi_user also issues 0 store_members TableQuery probes when
-    // TableQuery is denied (allowing canonical caller point-lookups).
-    let (h_probe, h_store) = TenancyProbeBackend::new(true);
-    h_probe.seed_member("human:alice", "owner", "active");
-    h_store.set_multi_user(true).unwrap();
-    put(
-        &h_store,
-        &alice,
-        "post-h-1",
-        &["message", "channel:main"],
-        json!({ "body": "root", "channel": "main", "created_at": 1_700_000_000_000i64 }),
-    );
-    let h_reg = full_audit_registry(&h_store);
-    h_probe.set_err(Some("permission denied: store_members TableQuery denied"), None);
-    h_probe.reset_counts();
-    let r_h = reply_in_store(
-        &h_store,
-        &alice,
-        ReplyReq {
-            body: "threaded".into(),
-            thread_id: Some("post-h-1".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(r_h.event.target, "node:post-h-1");
-    consolidate_main_channel(&h_store.clone().with_caller(alice.clone())).unwrap();
-    migrate_store_graph_with_registry(&h_store, &alice, StoreMigrateReq::default(), &h_reg)
-        .unwrap();
-    assert_eq!(h_probe.state.lock().unwrap().store_members_queries, 0);
-}

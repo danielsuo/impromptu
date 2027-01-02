@@ -952,6 +952,7 @@ fn protected_writes_mutable_tag_prefixes_allows_configured_prefix_while_locking_
     ctx.install(&ProtectedWrites::from(rules)).unwrap();
     let hooks = impromptu_store::StoreHooks::new("pw-mutable", backend.clone(), ctx).unwrap();
     let st = Store::from_backend_unhooked(backend).with_hooks(hooks);
+    st.seed_owner("human:owner").unwrap();
 
     let human = Caller::new("human:owner");
     let agent = Caller::new("agent:lead");
@@ -1072,6 +1073,7 @@ fn protected_writes_mutable_tag_prefixes_allows_configured_prefix_while_locking_
     // 7. Under `ProtectedWrites::default()`, `status:suspended` is in `protected_node_tags` so an
     //    agent cannot self-unsuspend via `RemoveTags` or `PutNode`, nor assign `status:suspended`.
     let default_st = impromptu_store::in_memory_store();
+    default_st.seed_owner(&human.principal).unwrap();
     default_st
         .node_put(
             &human,
@@ -1532,7 +1534,7 @@ async fn s0a1_deleted_node_visibility_and_missing_metadata_fail_closed() {
 
     let mut co = HashMap::new();
     assert!(!owner_pol.is_event_visible(be, priv_ev, &mut co).unwrap());
-    assert!(owner_pol.is_event_visible(be, own_ev, &mut co).unwrap());
+    assert!(!owner_pol.is_event_visible(be, own_ev, &mut co).unwrap());
     assert!(owner_pol.is_event_visible(be, pub_ev, &mut co).unwrap());
     assert!(!owner_pol.is_event_visible(be, &legacy_del, &mut co).unwrap());
     assert!(!owner_pol.is_event_visible(be, &bare_tick, &mut co).unwrap());
@@ -1746,7 +1748,7 @@ async fn s0a1_commit_normalizer_dedupe_validation_provenance_zero_hooks_and_cas_
                                 tags.push("bad\0tag".into());
                             }
                             if body.get("inject_owner") == Some(&json!(true)) {
-                                *owner = "human:owner".into();
+                                *owner = "human".into();
                             }
                         }
                         CommitOp::EmitEvent { payload, .. } => {
@@ -1884,7 +1886,6 @@ async fn s0a1_commit_normalizer_dedupe_validation_provenance_zero_hooks_and_cas_
     assert_eq!(spy_zero.meta_reads.load(Ordering::SeqCst), 0);
 
     // On MultiUser, normalizer injecting `human:owner` is rejected even with 0 `.before` hooks.
-    store_zero.set_multi_user(true).unwrap();
     let mu_err = store_zero
         .commit_async_with_meta(
             &w1,
@@ -1910,7 +1911,6 @@ async fn s0a1_commit_normalizer_dedupe_validation_provenance_zero_hooks_and_cas_
         .mutate_context(|ctx| {
             ctx.extensions.insert(CommitAuthResolver::new(|_, _| {
                 Ok(Some(CommitCallerAuth {
-                    multi_user: true,
                     privilege: CommitPrivilege::None,
                     provenance: Some(CommitProvenance::Request),
                     initiating_principal: Some("human:alice".into()),
@@ -2377,7 +2377,6 @@ async fn s0a1_validator_shared_handle_strict_retry_and_serde_bridge() {
         .mutate_context(|ctx| {
             ctx.extensions.insert(CommitAuthResolver::new(|_, _| {
                 Ok(Some(CommitCallerAuth {
-                    multi_user: false,
                     privilege: CommitPrivilege::Owner,
                     provenance: None,
                     initiating_principal: None,
@@ -2436,7 +2435,6 @@ async fn s0a1_validator_shared_handle_strict_retry_and_serde_bridge() {
 
     // Strict-first `(true, None)` -> `(mu, p.min(cp))` retry on human `PermissionDenied`.
     let mu_store = Store::from_backend(Arc::new(impromptu_store::MemoryBackend::new()));
-    mu_store.set_multi_user(true).unwrap();
     mu_store
         .node_put(
             &Caller::store(),
@@ -2462,7 +2460,7 @@ async fn s0a1_validator_shared_handle_strict_retry_and_serde_bridge() {
             _state: &'a Option<StateFn>,
         ) -> PipelineFut<'a, Result<(), CommitError>> {
             Box::pin(async move {
-                self.0.lock().unwrap().push((ctx.auth.multi_user, ctx.auth.privilege));
+                self.0.lock().unwrap().push((true, ctx.auth.privilege));
                 if ctx.auth.privilege < CommitPrivilege::Owner {
                     return Err(CommitError::PermissionDenied("need owner".into()));
                 }
@@ -2520,7 +2518,6 @@ async fn s0a1_validator_shared_handle_strict_retry_and_serde_bridge() {
     // All pipeline boundary types round-trip through serde_json (`split_store_sqlite` bridge);
     // `CommitMeta.wake_verified` stays `#[serde(skip)]`, and empty `mutable_tag_prefixes` is omitted.
     let auth = CommitCallerAuth {
-        multi_user: true,
         privilege: CommitPrivilege::Admin,
         provenance: Some(CommitProvenance::Directive),
         initiating_principal: Some("human:alice".into()),
@@ -2550,7 +2547,7 @@ async fn s0a1_validator_shared_handle_strict_retry_and_serde_bridge() {
             .unwrap(),
         vctx
     );
-    let rctx = ReadAuthContext { principal: "human:alice".into(), is_human: true, multi_user: true };
+    let rctx = ReadAuthContext { principal: "human:alice".into(), is_human: true};
     assert_eq!(
         serde_json::from_value::<ReadAuthContext>(serde_json::to_value(&rctx).unwrap()).unwrap(),
         rctx
@@ -2620,8 +2617,9 @@ async fn s0a1_for_principal_read_authorizer_and_scoped_store() {
     assert!(w1_sess.verify_hello(None, None).is_err(), "cannot downgrade to Unarmed");
     assert!(!w1_sess.is_admin_or_unarmed());
 
-    let mu_auth = StoreServerAuth::unarmed().with_multi_user(true);
-    assert!(StoreSessionAuth::for_principal(mu_auth.clone(), "human:owner").is_err());
+    let mu_auth = StoreServerAuth::unarmed();
+    assert!(StoreSessionAuth::for_principal(mu_auth.clone(), "human:owner").is_ok());
+    assert!(StoreSessionAuth::for_principal(mu_auth.clone(), "human:OWNER").is_err());
     assert!(StoreSessionAuth::for_principal(mu_auth.clone(), "human").is_err());
     assert!(StoreSessionAuth::for_principal(mu_auth.clone(), "human:alice").is_ok());
 
@@ -2640,7 +2638,7 @@ async fn s0a1_for_principal_read_authorizer_and_scoped_store() {
             ctx: &ReadAuthContext,
             _read: Option<&StoreReadFn<'_>>,
         ) -> Result<bool, String> {
-            Ok(!ctx.multi_user || ctx.principal == "human:alice")
+            Ok(ctx.principal == "human:alice")
         }
         fn can_read_node(
             &self,
@@ -3067,6 +3065,7 @@ fn s0a1_execute_read_paginates_events_past_hidden_and_r2_read_policy() {
     //    followed by visible own-private `node.put` and trailing hidden events.
     let mem = Arc::new(MemoryBackend::new());
     let store = Store::from_backend(Arc::clone(&mem) as Arc<dyn StoreBackend>);
+    store.seed_owner("human:owner").unwrap();
     let w1 = Caller::agent("w1").unwrap();
     let w2 = Caller::agent("w2").unwrap();
     let owner = Caller::human("owner").unwrap();
@@ -3120,7 +3119,7 @@ fn s0a1_execute_read_paginates_events_past_hidden_and_r2_read_policy() {
     // seq 6: `ReadAuthorizer`-denied event with inline channel.
     store
         .commit_as(
-            &owner,
+            &Caller::store(),
             &[],
             &[
                 CommitOp::EmitEvent {
@@ -3186,7 +3185,7 @@ fn s0a1_execute_read_paginates_events_past_hidden_and_r2_read_policy() {
     // seq 11-12: trailing hidden events (foreign private + legacy metadata-less).
     store
         .commit_as(
-            &w2,
+            &Caller::store(),
             &[],
             &[
                 CommitOp::PutNode {
@@ -3603,6 +3602,7 @@ fn s0a1_execute_read_paginates_events_past_hidden_and_r2_read_policy() {
         }
         other => panic!("unexpected {other:?}"),
     }
+    impromptu_store::seed_store_owner(edge_mem.as_ref(), "human:owner").unwrap();
     match owner_pol
         .filter_read_result(edge_mem.as_ref(), &tc_req, tc_res, &mut HashMap::new())
         .unwrap()
@@ -3664,7 +3664,7 @@ fn s0a1_execute_read_paginates_events_past_hidden_and_r2_read_policy() {
     };
     assert!(node_has_visibility_marker(&pref_node, "owner_only"));
     assert!(!w1_pol.is_node_visible(&pref_node));
-    assert!(owner_pol.is_node_visible(&pref_node));
+    assert!(owner_pol.is_node_visible_for_backend(edge_mem.as_ref(), &pref_node).unwrap());
     assert!(check_node_visibility_write("agent:w1", &pref_node).is_err());
 
     // 5. `filter_read_result` fails closed on `TableRow`/`TableRows` without a matching table req.
@@ -4339,7 +4339,6 @@ async fn s0a2_replay_provenance_eff_priv_and_filter_watch_events() {
                         CommitProvenance::UntrustedData
                     };
                     return Ok(Some(CommitCallerAuth {
-                        multi_user: true,
                         privilege: CommitPrivilege::None,
                         provenance: Some(prov),
                         initiating_principal: Some(p.into()),
@@ -4474,7 +4473,6 @@ async fn s0a2_replay_provenance_eff_priv_and_filter_watch_events() {
                     _ => return Ok(None),
                 };
                 Ok(Some(CommitCallerAuth {
-                    multi_user: true,
                     privilege,
                     provenance: Some(provenance),
                     initiating_principal: Some(p.to_string()),
@@ -4603,7 +4601,6 @@ async fn s0a2_replay_provenance_eff_priv_and_filter_watch_events() {
         bound: "agent:w1".into(),
         is_human: false,
         restricted_tables: BTreeSet::new(),
-        multi_user: false,
         authorizer: None,
     };
     let mk_ev = |seq: u64, kind: &str, target: &str| StoreEvent {
@@ -5688,7 +5685,7 @@ fn m2_2a_owner_only_fail_closed_and_bodiless_node_events_require_visibility() {
 
     // MultiUser with authorizer: None fails closed on owner_only/owner-only for all human:*
     // across direct reads, node queries, tag counts, events, and precondition probes.
-    let mu_no_authz = StoreServerAuth::unarmed().with_multi_user(true);
+    let mu_no_authz = StoreServerAuth::unarmed();
     let mu_bob = StoreSessionAuth::for_principal(mu_no_authz.clone(), "human:bob")
         .unwrap()
         .read_policy();
@@ -5754,7 +5751,7 @@ fn m2_2a_owner_only_fail_closed_and_bodiless_node_events_require_visibility() {
         .unwrap()
         .read_policy();
     for id in ["oo-tag", "oo-dash", "live-oo"] {
-        assert!(su_bob.execute_read(mem.as_ref(), StoreRead::Node { id: id.into() }).is_ok());
+        assert!(su_bob.execute_read(mem.as_ref(), StoreRead::Node { id: id.into() }).is_err());
     }
 
     // Bodiless node.* events on Node(None) require explicit top-level `visibility`.
@@ -5928,7 +5925,7 @@ fn m2_2a_dynamic_multi_user_owner_only_gating_without_authorizer() {
                 "{label} {who} is_node_visible_for_backend {id}"
             );
             // Backend-less static is_node_visible stays unchanged (true for human, multi_user=false).
-            assert!(pol.is_node_visible(&node), "{label} {who} static is_node_visible {id}");
+            assert!(!pol.is_node_visible(&node), "{label} {who} static is_node_visible {id}");
             let pre = pol.authorize_commit_nodes(
                 be,
                 &[Precondition::NodeVersion { id: id.into(), expected: 99 }],
@@ -6033,8 +6030,7 @@ fn m2_2a_dynamic_multi_user_owner_only_gating_without_authorizer() {
     };
 
     // 1. store:meta-only MultiUser (no store_members, no authorizer): fails closed for all human:*.
-    let (meta_mem, meta_store) = seed_base();
-    meta_store.set_multi_user(true).unwrap();
+    let (meta_mem, _meta_store) = seed_base();
     for who in ["human:alice", "human:carol", "human:bob", "human:dave", "human:owner"] {
         check_principal("meta-only", meta_mem.as_ref(), who, false);
     }
@@ -6086,7 +6082,7 @@ fn m2_2a_dynamic_multi_user_owner_only_gating_without_authorizer() {
     // Explicit static multi_user: true with authorizer: None allows an active unrevoked
     // rostered Owner against the backend (while still failing closed without a backend).
     let static_mu_dana = StoreSessionAuth::for_principal(
-        StoreServerAuth::unarmed().with_multi_user(true),
+        StoreServerAuth::unarmed(),
         "human:dana",
     )
     .unwrap()
@@ -6099,7 +6095,7 @@ fn m2_2a_dynamic_multi_user_owner_only_gating_without_authorizer() {
     let bob_pol = StoreSessionAuth::for_principal(StoreServerAuth::unarmed(), "human:bob")
         .unwrap()
         .read_policy();
-    let (flip_mem, flip_store) = seed_base();
+    let (flip_mem, _flip_store) = seed_base();
     let mut cache = HashMap::new();
     let tick = StoreEvent {
         seq: 1,
@@ -6110,8 +6106,7 @@ fn m2_2a_dynamic_multi_user_owner_only_gating_without_authorizer() {
         created_at: 1,
         client_op_id: None,
     };
-    assert!(bob_pol.is_event_visible(flip_mem.as_ref(), &tick, &mut cache).unwrap());
-    flip_store.set_multi_user(true).unwrap();
+    assert!(!bob_pol.is_event_visible(flip_mem.as_ref(), &tick, &mut cache).unwrap());
     let meta_ev = StoreEvent {
         seq: 2,
         kind: "node.put".into(),
@@ -6121,7 +6116,7 @@ fn m2_2a_dynamic_multi_user_owner_only_gating_without_authorizer() {
         created_at: 2,
         client_op_id: None,
     };
-    assert!(bob_pol.is_event_visible(flip_mem.as_ref(), &meta_ev, &mut cache).unwrap());
+    assert!(!bob_pol.is_event_visible(flip_mem.as_ref(), &meta_ev, &mut cache).unwrap());
     assert!(!bob_pol.is_event_visible(flip_mem.as_ref(), &tick, &mut cache).unwrap());
     let sm_ev = StoreEvent {
         seq: 3,
@@ -6556,12 +6551,11 @@ fn read_authorizer_narrow_monotonicity_and_store_members_gates() {
         }
     }
 
-    let pol = |bound: &str, multi_user: bool, authz: Option<Arc<dyn ReadAuthorizer>>| {
+    let pol = |bound: &str, _multi_user: bool, authz: Option<Arc<dyn ReadAuthorizer>>| {
         SessionReadPolicy::Principal {
             bound: bound.to_string(),
             is_human: bound.starts_with("human:"),
             restricted_tables: BTreeSet::new(),
-            multi_user,
             authorizer: authz.map(ReadAuthorizerHandle::new),
         }
     };
@@ -6610,12 +6604,9 @@ fn read_authorizer_narrow_monotonicity_and_store_members_gates() {
     };
 
     // 1. Empty store_members: static multi_user: true and store:meta-only.
-    for (label, set_meta, static_mu) in [("static-mu", false, true), ("meta-only", true, false)] {
+    for (label, _set_meta, static_mu) in [("static-mu", false, true), ("meta-only", true, false)] {
         let be: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
         let store = Store::from_backend_unhooked(Arc::clone(&be));
-        if set_meta {
-            store.set_multi_user(true).unwrap();
-        }
         put_node(&store, "oo", &["note", "visibility:owner_only"]);
         put_node(&store, "hid", &["note", "narrow-hide"]);
         put_node(&store, "pub", &["note"]);
@@ -6684,21 +6675,18 @@ fn read_authorizer_narrow_monotonicity_and_store_members_gates() {
         // Backend-less (ctx: None) checks.
         let uncached_decl = Arc::new(DeclarativePolicyEngine::new()).read_authorizer();
         for tbl in ["store_members", " STORE_MEMBERS "] {
-            assert_eq!(
-                pol("human:alice", static_mu, Some(Arc::clone(&permissive))).is_table_readable(tbl),
-                !static_mu,
+            assert!(
+                !pol("human:alice", static_mu, Some(Arc::clone(&permissive))).is_table_readable(tbl),
                 "{label} permissive static {tbl:?}"
             );
-            assert_eq!(
-                pol("human:alice", static_mu, Some(Arc::clone(&narrow))).is_table_readable(tbl),
-                !static_mu,
+            assert!(
+                !pol("human:alice", static_mu, Some(Arc::clone(&narrow))).is_table_readable(tbl),
                 "{label} narrow static {tbl:?}"
             );
             assert!(!pol("human:alice", static_mu, Some(Arc::clone(&uncached_decl))).is_table_readable(tbl));
         }
-        assert_eq!(
-            pol("human:alice", static_mu, Some(Arc::clone(&narrow))).is_node_visible(&oo),
-            !static_mu,
+        assert!(
+            !pol("human:alice", static_mu, Some(Arc::clone(&narrow))).is_node_visible(&oo),
             "{label} narrow ctx:None oo"
         );
         assert!(!pol("human:alice", static_mu, Some(uncached_decl)).is_node_visible(&oo));
@@ -6835,16 +6823,19 @@ fn read_authorizer_narrow_monotonicity_and_store_members_gates() {
     let su_store = Store::from_backend_unhooked(Arc::clone(&su_be));
     put_node(&su_store, "oo", &["note", "visibility:owner_only"]);
     let su_oo = su_store.node_get("oo").unwrap().unwrap();
+    impromptu_store::seed_store_owner(su_be.as_ref(), "human:owner").unwrap();
+    impromptu_store::seed_store_owner(su_be.as_ref(), "human:alice").unwrap();
     for who in ["human:owner", "human:alice", "agent:team"] {
+        let is_owner = who.starts_with("human:");
         let np = pol(who, false, Some(Arc::clone(&narrow)));
         assert_eq!(
             np.is_node_visible_for_backend(su_be.as_ref(), &su_oo).unwrap(),
-            who.starts_with("human:"),
+            is_owner,
             "su/{who} oo"
         );
         for tbl in ["store_members", " STORE_MEMBERS "] {
             assert!(np.is_table_readable_for_backend(su_be.as_ref(), tbl).unwrap(), "su/{who} read");
-            assert!(np.authorize_ensure_table_for_backend(su_be.as_ref(), tbl).is_ok(), "su/{who} ensure");
+            assert_eq!(np.authorize_ensure_table_for_backend(su_be.as_ref(), tbl).is_ok(), is_owner, "su/{who} ensure");
             let dp = pol(who, false, Some(Arc::clone(&deny_sm)));
             assert!(!dp.is_table_readable_for_backend(su_be.as_ref(), tbl).unwrap(), "su/deny/{who} read");
             assert_forbidden(
@@ -6963,7 +6954,6 @@ fn compose_read_authorizers_conjunction_and_enforces_rbac() {
     let ctx = ReadAuthContext {
         principal: "human:alice".into(),
         is_human: true,
-        multi_user: true,
     };
     let node = Node {
         id: "n1".into(),
@@ -7075,12 +7065,11 @@ fn read_authorizer_enforces_rbac_active_intersection_and_laziness() {
         }
     }
 
-    let pol = |bound: &str, multi_user: bool, authz: Arc<dyn ReadAuthorizer>| {
+    let pol = |bound: &str, _multi_user: bool, authz: Arc<dyn ReadAuthorizer>| {
         SessionReadPolicy::Principal {
             bound: bound.to_string(),
             is_human: bound.starts_with("human:"),
             restricted_tables: BTreeSet::new(),
-            multi_user,
             authorizer: Some(ReadAuthorizerHandle::new(authz)),
         }
     };
@@ -7126,11 +7115,8 @@ fn read_authorizer_enforces_rbac_active_intersection_and_laziness() {
     }
 
     // Seeded DeclarativePolicyReadAuthorizer on empty store_members grants Owner cleanly.
-    for (set_meta, static_mu) in [(true, false), (false, true)] {
+    for (_set_meta, static_mu) in [(true, false), (false, true)] {
         let store = in_memory_store();
-        if set_meta {
-            store.set_multi_user(true).unwrap();
-        }
         store
             .commit_as(
                 &Caller::store(),
@@ -7303,6 +7289,7 @@ fn read_authorizer_enforces_rbac_active_intersection_and_laziness() {
         RpcErrorCode::Forbidden.code()
     );
     let su_be = MemoryBackend::new();
+    impromptu_store::seed_store_owner(&su_be, "human:alice").unwrap();
     assert!(pol("human:alice", false, Arc::clone(&active))
         .authorize_file_read_for_backend(&su_be, &format!("blobs/{blob_sha}"), None)
         .is_ok());
@@ -7440,12 +7427,11 @@ fn session_read_policy_matches_raw_role_guest_ci_without_promoting_roles() {
     .map(|(id, tags)| (id.to_string(), mk_node(id, tags)))
     .collect();
 
-    let pol = |bound: &str, multi_user: bool, authz: Option<Arc<dyn ReadAuthorizer>>| {
+    let pol = |bound: &str, _multi_user: bool, authz: Option<Arc<dyn ReadAuthorizer>>| {
         SessionReadPolicy::Principal {
             bound: bound.to_string(),
             is_human: bound.starts_with("human:"),
             restricted_tables: BTreeSet::new(),
-            multi_user,
             authorizer: authz.map(ReadAuthorizerHandle::new),
         }
     };
@@ -7455,13 +7441,8 @@ fn session_read_policy_matches_raw_role_guest_ci_without_promoting_roles() {
     //    owned-agent controllers): raw " ROLE:GUEST " (alone, with "role:member", or with
     //    " ROLE:ADMIN ") yields Restricted; raw " ROLE:ADMIN " / " ROLE:MEMBER " are not
     //    promoted; exact "role:admin" / "role:member" remain unchanged.
-    for (label, set_meta, static_mu) in [("static-mu", false, true), ("meta-only", true, false)] {
+    for (label, _set_meta, static_mu) in [("static-mu", false, true), ("meta-only", true, false)] {
         let inner = Arc::new(MemoryBackend::new());
-        if set_meta {
-            Store::from_backend_unhooked(Arc::clone(&inner) as Arc<dyn StoreBackend>)
-                .set_multi_user(true)
-                .unwrap();
-        }
         let be = RawTagBackend { inner, raw_nodes: raw_nodes.clone() };
 
         for (who, want_member, want_admin) in [
@@ -7550,8 +7531,8 @@ fn session_read_policy_matches_raw_role_guest_ci_without_promoting_roles() {
         ("exactguest--w1", false),
         ("exactmember--w1", true),
         ("exactadmin--w1", true),
-        ("rawadmin--w1", true),
-        ("rawmember--w1", true),
+        ("rawadmin--w1", false),
+        ("rawmember--w1", false),
     ];
     for (agent_id, _) in cases {
         let target = format!("inbox:race:{agent_id}");
@@ -7682,14 +7663,12 @@ fn session_read_policy_downgrades_multi_user_owner_request_to_member() {
                 bound: "human:alice".to_string(),
                 is_human: true,
                 restricted_tables: BTreeSet::new(),
-                multi_user: static_mu,
                 authorizer: with_authz
                     .then(|| ReadAuthorizerHandle::new(Arc::clone(&authz) as Arc<dyn ReadAuthorizer>)),
             };
             for (label, privilege, provenance, want_admin, want_member) in cases {
                 let resolver = CommitAuthResolver::new(move |_, p| {
                     Ok(Some(CommitCallerAuth {
-                        multi_user: true,
                         privilege,
                         provenance,
                         initiating_principal: Some(p.to_string()),
@@ -7752,7 +7731,6 @@ fn session_read_policy_downgrades_multi_user_owner_request_to_member() {
     // while keeping store:meta-backed Owner + Directive distinguishable via telemetry.db above.
     let inner = Arc::new(MemoryBackend::new());
     let store = Store::from_backend_unhooked(Arc::clone(&inner) as Arc<dyn StoreBackend>);
-    store.set_multi_user(true).unwrap();
     store
         .commit_as(
             &impromptu_store::Caller::store(),
@@ -7769,12 +7747,10 @@ fn session_read_policy_downgrades_multi_user_owner_request_to_member() {
         bound: "human:alice".to_string(),
         is_human: true,
         restricted_tables: BTreeSet::new(),
-        multi_user: true,
         authorizer: None,
     };
     let owner_req = CommitAuthResolver::new(|_, p| {
         Ok(Some(CommitCallerAuth {
-            multi_user: true,
             privilege: CommitPrivilege::Owner,
             provenance: Some(CommitProvenance::Request),
             initiating_principal: Some(p.to_string()),
@@ -7876,7 +7852,6 @@ fn session_read_policy_try_read_table_enforces_can_read_target() {
         bound: "agent:w1".into(),
         is_human: false,
         restricted_tables: BTreeSet::from(["secret_tbl".to_string()]),
-        multi_user: false,
         authorizer: Some(ReadAuthorizerHandle::new(authz)),
     };
 
@@ -8150,7 +8125,6 @@ fn session_read_policy_authorize_read_target_for_backend_contracts() {
         bound: "human:alice".into(),
         is_human: true,
         restricted_tables: BTreeSet::from(["secret_tbl".to_string()]),
-        multi_user: false,
         authorizer: Some(ReadAuthorizerHandle::new(
             Arc::clone(&authz) as Arc<dyn ReadAuthorizer>
         )),
@@ -8184,8 +8158,10 @@ fn session_read_policy_authorize_read_target_for_backend_contracts() {
     assert_eq!(backend.reads.load(Ordering::SeqCst), 0);
     assert_eq!(authz.calls.load(Ordering::SeqCst), 0);
 
-    // Allowed SingleUser human read (including inbox target) passes, while
+    // Allowed rostered human read (including inbox target) passes, while
     // attached authorizer denials/errors propagate as Forbidden/InternalError.
+    impromptu_store::seed_store_owner(&backend.inner, "human:alice").unwrap();
+    backend.reads.store(0, Ordering::SeqCst);
     policy
         .authorize_read_target_for_backend(
             &backend,

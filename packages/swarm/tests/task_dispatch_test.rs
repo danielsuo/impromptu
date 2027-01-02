@@ -19,7 +19,7 @@ use impromptu_swarm::{
     ActorBridgeConfig, ChildSpec, DispatchLedger, LockIndex, LockLease, LockMode, RemoteHandle,
     RemoteTransport, Spawn, SpawnConfig, SpawnWorkspace, Swarm, TaskDispatchConfig,
     TaskDispatcher, EDGE_APPROVES, EDGE_KIND_DEPENDS_ON, EVENT_TASK_CIRCUIT_OPEN,
-    STATE_LOCKS_INDEX, STATE_TASK_DISPATCH_PAUSE, STATE_TASK_DISPATCH_STATE,
+    STATE_LOCKS_INDEX, STATE_TASK_DISPATCH_STATE,
 };
 use impromptu_workspace::{Workspace, WorkspaceConfig};
 use serde_json::{json, Value};
@@ -445,6 +445,7 @@ async fn sweep_clears_stale_parked_state_on_terminal_tasks_and_keeps_blocked_int
 
     let root = TempDir::new().unwrap();
     let store = open_memory_store_with_swarm();
+    store.seed_owner("human:owner").unwrap();
     let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
     let cfg = TaskDispatchConfig {
         enabled: true,
@@ -489,6 +490,18 @@ async fn sweep_clears_stale_parked_state_on_terminal_tasks_and_keeps_blocked_int
     auto_body["status"] = json!("done");
     auto_body["required_approvals"] = json!(0);
     auto_body["submitted_cl"] = json!(9001);
+    store.seed_owner("human:owner").unwrap();
+    store
+        .commit_as(
+            &Caller::new("human:owner"),
+            &[],
+            &[CommitOp::PatchNode {
+                id: "t-auto-land".into(),
+                patch: json!({ "required_approvals": 0 }),
+                actor: "human:owner".into(),
+            }],
+        )
+        .unwrap();
     store
         .node_put(
             &Caller::new("human:owner"),
@@ -496,7 +509,7 @@ async fn sweep_clears_stale_parked_state_on_terminal_tasks_and_keeps_blocked_int
                 id: Some("t-auto-land".into()),
                 tags: auto_tags,
                 body: auto_body,
-                expected_version: Some(auto_node.version),
+                expected_version: Some(auto_node.version + 1),
             },
         )
         .unwrap();
@@ -764,6 +777,7 @@ fn default_config_requires_isolated_dev_workspace_and_inproc_rejects_none() {
 async fn orphan_lock_and_direct_task_closure_do_not_deadlock_dispatches() {
     let root = TempDir::new().unwrap();
     let store = open_memory_store_with_swarm();
+    store.seed_owner("human:owner").unwrap();
     let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
 
     put_task(&store, "t1", "todo", 1, &["scope:ui"], json!({}));
@@ -790,6 +804,8 @@ async fn orphan_lock_and_direct_task_closure_do_not_deadlock_dispatches() {
     let mut body_done = n.body.clone();
     body_done["status"] = json!("done");
     body_done["required_approvals"] = json!(0);
+    body_done["resolution"] = json!("already_shipped");
+    store.seed_owner("human:owner").unwrap();
     store
         .node_put(
             &Caller::new("human:owner"),
@@ -858,8 +874,8 @@ async fn external_pause_override_node_opens_circuit_breaker_and_halts_dispatch()
     put_task(&store, "t-todo", "todo", 1, &["scope:ui"], json!({}));
     put_task(&store, "t-approved", "approved", 0, &["scope:host"], json!({}));
 
-    let pause_id =
-        format_state_node_id("human:owner", impromptu_swarm::STATE_TASK_DISPATCH_PAUSE).unwrap();
+    store.seed_owner("human:owner").unwrap();
+    let pause_id = "policy:swarm.task_dispatch.pause".to_string();
     store
         .node_put(
             &Caller::new("human:owner"),
@@ -898,8 +914,8 @@ async fn external_pause_override_node_opens_circuit_breaker_and_halts_dispatch()
     assert!(events.iter().any(|ev| ev.kind == EVENT_TASK_CIRCUIT_OPEN));
 
     // Clearing external pause (`paused: false`) resets external-pause circuit_open and resumes dispatch.
-    let pause_id =
-        format_state_node_id("human:owner", impromptu_swarm::STATE_TASK_DISPATCH_PAUSE).unwrap();
+    store.seed_owner("human:owner").unwrap();
+    let pause_id = "policy:swarm.task_dispatch.pause".to_string();
     store
         .node_put(
             &Caller::new("human:owner"),
@@ -968,8 +984,8 @@ async fn reset_circuit_is_one_shot_respects_active_pause_and_claim_clears_stale_
     let state_id =
         format_state_node_id(&self_caller.principal, impromptu_swarm::STATE_TASK_DISPATCH_STATE)
             .unwrap();
-    let owner_pause_id =
-        format_state_node_id("human:owner", impromptu_swarm::STATE_TASK_DISPATCH_PAUSE).unwrap();
+    store.seed_owner("human:owner").unwrap();
+    let owner_pause_id = "policy:swarm.task_dispatch.pause".to_string();
     let self_pause_id =
         format_state_node_id(&self_caller.principal, impromptu_swarm::STATE_TASK_DISPATCH_PAUSE)
             .unwrap();
@@ -2450,6 +2466,7 @@ async fn dispatch_composes_with_host_placement_affinity_and_capacity_deferral() 
     use std::collections::BTreeMap;
 
     let store = open_memory_store_with_swarm();
+    store.seed_owner("human:alice").unwrap();
     // Seed tasks using `channel:gpu` tag (no `body.channel`), typed `scope:cuda-*` affinity tags,
     // freeform `cuda` topic tag (still honored by explicit `model_by_tag` but never copied onto
     // the worker), and reserved tags (`standing`, `role:lead`) that must NOT leak.
@@ -2827,7 +2844,7 @@ async fn upgrade_auto_clear_resets_non_external_circuit_and_respects_external_pa
     ext_paused.circuit_open = true;
     ext_paused.circuit_opened_by_external_pause = true;
     ext_paused.circuit_reason = Some("manual pause".into());
-    let pause_sid = format_state_node_id("human:owner", STATE_TASK_DISPATCH_PAUSE).unwrap();
+    let pause_sid = "policy:swarm.task_dispatch.pause".to_string();
     store
         .node_put(
             &Caller::new("human:owner"),
@@ -2857,6 +2874,7 @@ async fn upgrade_auto_clear_resets_non_external_circuit_and_respects_external_pa
 async fn persisted_keep_alive_worker_revives_on_supervisor_restart_while_stopped_stays_offline() {
     let root = TempDir::new().unwrap();
     let store = open_memory_store_with_swarm();
+    store.seed_owner("human:owner").unwrap();
     let build_persistent = |st: Store| {
         let remote = RecordingRemote::new();
         let sc = SpawnConfig {
@@ -3000,6 +3018,7 @@ async fn persisted_keep_alive_worker_revives_on_supervisor_restart_while_stopped
 async fn isolated_dev_workspace_dispatches_overlapping_scopes_in_parallel_disjoint_first() {
     let root = TempDir::new().unwrap();
     let store = open_memory_store_with_path_locks();
+    store.seed_owner("human:owner").unwrap();
     let (spawn, _bridge, remote, _ctx) = build_supervisor(store.clone(), &root, true);
 
     // With explicit `ScopeHoldPolicy::Soft`, an in_review viewport card does NOT hard-block
@@ -3077,6 +3096,7 @@ async fn isolated_dev_workspace_dispatches_overlapping_scopes_in_parallel_disjoi
     let mut done_body = rev.body.clone();
     done_body["status"] = json!("done");
     done_body["required_approvals"] = json!(0);
+    store.seed_owner("human:owner").unwrap();
     store
         .commit_as(
             &Caller::new("human:owner"),
@@ -3085,7 +3105,7 @@ async fn isolated_dev_workspace_dispatches_overlapping_scopes_in_parallel_disjoi
                 id: Some("t-rev".into()),
                 tags: vec!["task".into(), "status:done".into(), "scope:viewport".into()],
                 owner: rev.owner,
-                body: done_body,
+                body: { done_body["resolution"] = json!("already_shipped"); done_body },
             }],
         )
         .unwrap();
@@ -4197,6 +4217,7 @@ async fn workspace_gc_quarantines_dirty_err_backs_off_transient_and_pauses_while
     // capped at 2 workspaces per sweep once `lead` goes idle.
     let root2 = TempDir::new().unwrap();
     let store2 = open_memory_store_with_swarm();
+    store2.seed_owner("human:admin").unwrap();
     let (spawn2, _bridge2, _remote2, mut ctx2) = build_supervisor(store2.clone(), &root2, false);
     let bg_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let bg_calls_c = Arc::clone(&bg_calls);
@@ -5730,7 +5751,7 @@ command = ["/usr/bin/env", "auditor"]
     assert!(!s_canary.pools["auditor"].paused);
 
     // Layer explicit external pause over the already-open canary breaker.
-    let pause_id = format_state_node_id("human:owner", STATE_TASK_DISPATCH_PAUSE).unwrap();
+    let pause_id = "policy:swarm.task_dispatch.pause".to_string();
     store
         .node_put(
             &Caller::new("human:owner"),
@@ -5852,7 +5873,7 @@ command = ["/usr/bin/env", "auditor"]
     assert!(s_closed.pools.values().all(|p| !p.paused));
 
     // Standalone external pause from a closed circuit also stops P0 dispatch, review, submit, promote.
-    let pause_id2 = format_state_node_id("human:owner", STATE_TASK_DISPATCH_PAUSE).unwrap();
+    let pause_id2 = "policy:swarm.task_dispatch.pause".to_string();
     store
         .node_put(
             &Caller::new("human:owner"),
@@ -6883,6 +6904,7 @@ async fn worker_resume_clears_circuit_open_handles_canary_without_resubmit_and_r
 
     let root = TempDir::new().unwrap();
     let store = open_memory_store_with_swarm();
+    store.seed_owner("human:owner").unwrap();
     let (spawn, bridge, remote, _ctx) = build_supervisor(store.clone(), &root, false);
 
     let cfg = TaskDispatchConfig {
@@ -9814,7 +9836,7 @@ async fn dag_reconcile_pause_circuit_pool_and_multi_user_recovery() {
     // MultiUser Store: pause via policy:swarm.task_dispatch.pause, resume, canary circuit trip +
     // reset, and full zero-`human:owner` audit.
     let root = TempDir::new().unwrap();
-    let store = in_memory_store().with_multi_user(true).unwrap();
+    let store = in_memory_store();
     store.install_hook_plugin(&Swarm::default()).unwrap();
     let alice = Caller::human("alice").unwrap();
     let lead = Caller::new("agent:lead");
@@ -10354,6 +10376,7 @@ async fn dag_reconcile_bottleneck_digest_dedupe_cooldown_saturation_and_wake_rou
 
     let root = TempDir::new().unwrap();
     let store = in_memory_store();
+    store.seed_owner("human:alice").unwrap();
     store
         .install_hook_plugin(&Swarm {
             attention_cap: AttentionCap {
@@ -10705,6 +10728,7 @@ async fn isolated_default_serializes_overlapping_file_scopes_and_unlocks_on_rele
         &[],
         json!({ "file_scopes": ["packages/workbench/ui/shell.ts"] }),
     );
+    store.seed_owner("human:owner").unwrap();
     put_task(
         &store,
         "t-b",
@@ -10805,6 +10829,8 @@ async fn isolated_default_serializes_overlapping_file_scopes_and_unlocks_on_rele
         let mut body = cur.body;
         body["status"] = json!(status);
         body["required_approvals"] = json!(0);
+        if status == "done" { body["resolution"] = json!("already_shipped"); }
+        store.seed_owner("human:owner").unwrap();
         store
             .commit_as(
                 &Caller::new("human:owner"),
@@ -11767,6 +11793,7 @@ async fn reap_preserves_open_scopes_locks_owned_work_and_reaps_terminal_deleted_
 
     let root = TempDir::new().unwrap();
     let store = open_memory_store_with_swarm();
+    store.seed_owner("human:owner").unwrap();
     let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
     let sh = spawn.handle();
     let state_dir = root.path().join("spawn_state");
@@ -12956,6 +12983,7 @@ fn paused_in_progress_resumes_outrank_fresh_todo_and_reserve_scopes_while_deferr
     // (both when retry_ready and when awaiting !retry_ready backoff).
     {
         let store = open_memory_store_with_swarm();
+        store.seed_owner("human:owner").unwrap();
         let now_ms = 20_000i64;
         // Cooldown mark for `model-cooled`.
         let hot_sid = format_state_node_id("agent:w0", "quota.mark.model-cooled").unwrap();
@@ -13320,6 +13348,7 @@ async fn task_created_ms_honors_created_at_aliases_and_resists_deferred_conflict
     let store = open_memory_store_with_swarm();
     let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, true);
 
+    store.seed_owner("human:owner").unwrap();
     // 1. Direct planner check across all supported creation-timestamp keys + null/non-int masking
     //    + fallback to node.updated_at, verified on both `todo_candidates` and `promo_candidates`.
     let make_raw_task = |id: &str, status: &str, body: Value, updated_at: i64| {
@@ -13530,6 +13559,8 @@ async fn task_created_ms_honors_created_at_aliases_and_resists_deferred_conflict
     let mut h_body = holder.body.clone();
     h_body["status"] = json!("done");
     h_body["required_approvals"] = json!(0);
+    h_body["resolution"] = json!("already_shipped");
+    store.seed_owner("human:owner").unwrap();
     store
         .commit_as(
             &Caller::human("owner").unwrap(),
@@ -13772,6 +13803,7 @@ async fn parent_arc_jit_unlock_releases_bounded_disjoint_children_and_preserves_
     let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, true);
     let lead = Caller::agent("lead").unwrap();
 
+    store.seed_owner("human:owner").unwrap();
     put_task(&store, "arc", "in_progress", 1, &["task:container"], json!({ "created_ms": 100 }));
     put_task(
         &store,
@@ -13884,6 +13916,7 @@ async fn parent_arc_jit_unlock_releases_bounded_disjoint_children_and_preserves_
     let mut c1_done = c1.body.clone();
     c1_done["status"] = json!("done");
     c1_done["required_approvals"] = json!(0);
+    store.seed_owner("human:owner").unwrap();
     store
         .commit_as(
             &Caller::human("owner").unwrap(),
@@ -13892,7 +13925,7 @@ async fn parent_arc_jit_unlock_releases_bounded_disjoint_children_and_preserves_
                 id: Some("c-1".into()),
                 tags: vec!["task".into(), "status:done".into()],
                 owner: c1.owner,
-                body: c1_done,
+                body: { c1_done["resolution"] = json!("already_shipped"); c1_done },
             }],
         )
         .unwrap();
@@ -13999,6 +14032,7 @@ async fn snapshot_graph_and_dispatch_ledger_avoid_state_scans_past_500_state_nod
     }))
     .ensure_hooks("td-state-spy")
     .unwrap();
+    store.seed_owner("human:owner").unwrap();
     support::register_swarm_schemas_on_store(&store).unwrap();
 
     let now_ms = impromptu_store::epoch_now_ms();
@@ -15112,6 +15146,7 @@ async fn dag_reconcile_skips_actively_snoozed_tasks_and_preserves_expiry_and_cri
 
     let root = TempDir::new().unwrap();
     let store = in_memory_store();
+    store.seed_owner("human:alice").unwrap();
     store
         .install_hook_plugin(&Swarm {
             attention_cap: AttentionCap {
@@ -15735,6 +15770,7 @@ async fn store_and_human_owned_tasks_dispatch_park_unblock_stop_resume_and_close
 
     let root = TempDir::new().unwrap();
     let base_store = in_memory_store();
+    base_store.seed_owner("human:alice").unwrap();
     let mut pw = ProtectedWrites::default().with_rules(swarm_protected_writes_rules());
     pw.mutable_tag_prefixes.push("status:".into());
     pw.mutable_tag_prefixes.push("parked".into());
@@ -15753,12 +15789,11 @@ async fn store_and_human_owned_tasks_dispatch_park_unblock_stop_resume_and_close
     let alice_token = mint_store_auth_token(&secret, Some("rpc-owner-preserve"), "human:alice")
         .expect("mint human:alice token");
 
-    let connect_rpc = |base: &Store, token: String, caller: &str, multi_user: bool| -> Store {
+    let connect_rpc = |base: &Store, token: String, caller: &str, _multi_user: bool| -> Store {
         let opener: Arc<dyn StoreServerOpener> = Arc::new(SharedStoreOpener(base.clone()));
         let mut srv_auth =
             StoreServerAuth::with_secret(secret, Some("rpc-owner-preserve".into()))
-                .with_primary_target(":inproc:")
-                .with_multi_user(multi_user);
+                .with_primary_target(":inproc:");
         if let Some(h) = base.hooks() {
             srv_auth = srv_auth.with_preinstalled_hooks(Arc::clone(h));
         }
@@ -16038,8 +16073,7 @@ async fn store_and_human_owned_tasks_dispatch_park_unblock_stop_resume_and_close
 
     // Edge case 4: MultiUser `StoreSessionAuth::authorize_commit_with_mode(..., true)` accepts the
     // `OMITTED_ACTOR` update for explicit `agent:lead` while still rejecting raw `owner: "store"`.
-    let mu_srv = StoreServerAuth::with_secret(secret, Some("mu-owner-preserve".into()))
-        .with_multi_user(true);
+    let mu_srv = StoreServerAuth::with_secret(secret, Some("mu-owner-preserve".into()));
     let mu_sess =
         StoreSessionAuth::for_principal(mu_srv, "agent:lead").expect("multi-user session");
     let ok_ops = [CommitOp::PutNode {
@@ -16049,7 +16083,7 @@ async fn store_and_human_owned_tasks_dispatch_park_unblock_stop_resume_and_close
         body: json!({ "status": "in_progress" }),
     }];
     let (auth_caller, _) = mu_sess
-        .authorize_commit_with_mode(Some("agent:lead"), &ok_ops, &[], true)
+        .authorize_commit(Some("agent:lead"), &ok_ops, &[])
         .expect("multi-user auth must accept OMITTED_ACTOR update for agent:lead");
     assert_eq!(auth_caller.principal, "agent:lead");
 
@@ -16060,7 +16094,7 @@ async fn store_and_human_owned_tasks_dispatch_park_unblock_stop_resume_and_close
         body: json!({ "status": "in_progress" }),
     }];
     let bad_err = mu_sess
-        .authorize_commit_with_mode(Some("agent:lead"), &bad_ops, &[], true)
+        .authorize_commit(Some("agent:lead"), &bad_ops, &[])
         .expect_err("multi-user auth must still reject raw owner='store'");
     assert!(
         matches!(bad_err, CommitError::PermissionDenied(ref m) if m.contains("reserved principal 'store'")),

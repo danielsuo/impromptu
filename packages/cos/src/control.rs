@@ -26,7 +26,7 @@ use crate::{
     PAUSE_REASON_MANUAL, TABLE_COS_BUDGET_LEDGER, TABLE_COS_TIMERS,
 };
 use impromptu_core::state::{
-    is_effective_multi_user_backend, is_human_principal, resolve_command_backend,
+    is_human_principal, resolve_command_backend,
     resolve_store_members_caller_auth, sha256_hex_json, validate_client_op_id,
     verify_one_way_approval_backend, AgentCommandError, AgentCommandNode, AgentCommandResult,
     AgentCommandSpec, CommandContext, CommandHandler, CommandHandlerRegistry, CommitMeta, CommitOp,
@@ -1851,8 +1851,7 @@ fn verify_active_human_directive(
     if let Some(auth) = resolve_store_members_caller_auth(store, clean)
         .map_err(|e| cmd_err_approval(format!("store_members lookup failed: {e}")))?
     {
-        if clean.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
-            || auth.privilege != CommitPrivilege::Owner
+        if auth.privilege != CommitPrivilege::Owner
             || auth.provenance != Some(CommitProvenance::Directive)
         {
             return Err(cmd_err_approval(format!(
@@ -1861,15 +1860,11 @@ fn verify_active_human_directive(
         }
         return Ok(clean.to_string());
     }
-    let multi_user = is_effective_multi_user_backend(store)
-        .map_err(|e| cmd_err_approval(format!("tenancy lookup failed: {e}")))?;
-    if multi_user {
-        let is_owner = exact.as_ref().is_some_and(|n| has_tag_ci(n, "role:owner"));
-        if clean.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) || !is_owner {
-            return Err(cmd_err_approval(format!(
-                "human actor '{clean}' is not an active Owner in multi-user store"
-            )));
-        }
+    let is_owner = exact.as_ref().is_some_and(|n| has_tag_ci(n, "role:owner"));
+    if clean.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) || !is_owner {
+        return Err(cmd_err_approval(format!(
+            "human actor '{clean}' is not an active Owner"
+        )));
     }
     Ok(clean.to_string())
 }

@@ -1316,6 +1316,7 @@ async fn standing_reconcile_preserves_custom_display_name_until_cleared() {
     let work = tmp.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
     let store = make_store();
+    store.seed_owner("human:owner").unwrap();
     let human = Caller::human("owner").unwrap();
 
     let toml_cfg = format!(
@@ -2953,6 +2954,7 @@ async fn standing_durable_permission_rules_rbac_and_turbo() {
         // Fresh bare store: human writes a rule, then agent patches it directly (omitted actor);
         // server-stamped NodePut provenance catches `agent:lead` and fails closed!
         let bare2 = make_store();
+        bare2.seed_owner("human:owner").unwrap();
         let bare2_coord = make_coord(bare2.clone(), &tmp.path().join("rt-bare2"));
         save_permission_rule(
             bare2.as_ref(),
@@ -3000,6 +3002,7 @@ async fn standing_durable_permission_rules_rbac_and_turbo() {
     //    every raw agent mutation op is rejected with PermissionDenied, and durable human rules
     //    govern standing agent turns end-to-end.
     let store = make_store();
+    store.seed_owner(&human.principal).unwrap();
     store
         .commit_as(
             &human,

@@ -6,12 +6,12 @@ pub use super::read_policy::{SessionReadPolicy, MAX_EVENT_PAGE_SCAN_EVENTS};
 use super::read_policy::RESTRICTED_AGENT_TABLES;
 use crate::backend::{
     advance_events_page_cursor, canonical_caller_principal, is_actor_principal, is_human_principal,
-    validate_multi_user_principal, validate_sibling_filename,
+    validate_caller_principal, validate_sibling_filename,
     validate_store_relative_path, Caller,
     CommitError, CommitOp, EventsPageQuery, EventsPageResult, Handle, IncomingTreeQuery,
     IncomingTreeResult, Node, StoreBackend,
     StoreFileAction, StoreFileResult, StoreRead, StoreReadResult, StoreSubscription, TableSchema,
-    TaggedPageQuery, TaggedPageResult, DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR, STORE_PRINCIPAL,
+    TaggedPageQuery, TaggedPageResult, OMITTED_ACTOR, STORE_PRINCIPAL,
 };
 use crate::hooks::StoreHooks;
 use crate::pipeline::{ReadAuthorizer, ReadAuthorizerHandle};
@@ -72,7 +72,6 @@ pub struct StoreServerAuth {
     restricted_tables: Option<BTreeSet<String>>,
     primary_target: Option<String>,
     primary_scope: Option<String>,
-    multi_user: bool,
     auth_resolver: Option<crate::backend::CommitAuthResolver>,
     read_authorizer: Option<Arc<dyn ReadAuthorizer>>,
 }
@@ -178,7 +177,6 @@ impl StoreServerAuth {
             restricted_tables,
             primary_target,
             primary_scope: None,
-            multi_user: false,
             auth_resolver: None,
             read_authorizer: None,
         }
@@ -338,16 +336,6 @@ impl StoreServerAuth {
         self.primary_scope.as_deref()
     }
 
-    /// Enables or disables strict multi-user caller checks on RPC sessions (`specs/multi-user.md` §5.4).
-    pub fn with_multi_user(mut self, multi_user: bool) -> Self {
-        self.multi_user = multi_user;
-        self
-    }
-
-    pub fn is_multi_user(&self) -> bool {
-        self.multi_user
-    }
-
     pub fn with_auth_resolver(mut self, resolver: crate::backend::CommitAuthResolver) -> Self {
         self.auth_resolver = Some(resolver);
         self
@@ -399,63 +387,6 @@ impl StoreServerAuth {
     }
 }
 
-fn verify_remote_multi_user_sync(store: &Store) -> Result<(), RpcError> {
-    let is_mu = store
-        .is_multi_user()
-        .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
-    if is_mu {
-        Ok(())
-    } else {
-        Err(RpcError::new(
-            RpcErrorCode::Forbidden,
-            "permission denied: remote RPC store is not configured for multi_user tenancy",
-        ))
-    }
-}
-
-pub(super) async fn verify_remote_store_multi_user(store: &Store) -> Result<(), RpcError> {
-    let st = store.clone();
-    super::run_blocking(move || verify_remote_multi_user_sync(&st)).await
-}
-
-pub(crate) fn ensure_store_multi_user_sync(store: &Store) -> Result<bool, RpcError> {
-    if store.backend().is_remote_rpc() {
-        verify_remote_multi_user_sync(store)?;
-        return Ok(false);
-    }
-    store.set_multi_user(true).map_err(commit_error_to_rpc)
-}
-
-pub(super) async fn ensure_store_multi_user(store: &Store) -> Result<bool, RpcError> {
-    let st = store.clone();
-    super::run_blocking(move || ensure_store_multi_user_sync(&st)).await
-}
-
-/// Propagates `MultiUser` tenancy (from `server_multi_user`, `primary`'s `store:meta`, or a
-/// populated `store_members` table) onto an opened `sibling` store, returning its updated `head_seq`.
-pub async fn propagate_sibling_multi_user(
-    primary: &Store,
-    sibling: &Store,
-    server_multi_user: bool,
-    head_seq: u64,
-) -> Result<u64, RpcError> {
-    let (ps, ss) = (primary.clone(), sibling.clone());
-    super::run_blocking(move || {
-        let is_mu = server_multi_user
-            || crate::policy::is_effective_multi_user_store(&ps)
-                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
-        if !is_mu {
-            return Ok(head_seq);
-        }
-        if ensure_store_multi_user_sync(&ss)? {
-            super::head_seq_sync(ss.backend().as_ref())
-        } else {
-            Ok(head_seq)
-        }
-    })
-    .await
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SessionIdentity {
     /// Armed server, client did not present a valid `HelloParams.auth_token`.
@@ -474,7 +405,6 @@ enum SessionIdentity {
 pub struct StoreSessionAuth {
     server: StoreServerAuth,
     identity: Arc<Mutex<SessionIdentity>>,
-    rostered_principal: bool,
 }
 
 impl StoreSessionAuth {
@@ -487,35 +417,16 @@ impl StoreSessionAuth {
         Self {
             server,
             identity: Arc::new(Mutex::new(initial)),
-            rostered_principal: false,
         }
     }
 
     /// Constructs a session strictly bound to one already-authenticated canonical
     /// principal (for example from an HTTP auth backend).
     ///
-    /// Rejects empty, omitted, and reserved `"store"` principals, enforces
-    /// [`validate_multi_user_principal`] when `server.is_multi_user()` is true,
-    /// and never returns an unarmed session even when `server.secret()` is `None`.
+    /// Rejects empty, omitted, bare `"human"`, and reserved `"store"` principals
+    /// via [`validate_caller_principal`], and never returns an unarmed session
+    /// even when `server.secret()` is `None`.
     pub fn for_principal(server: StoreServerAuth, principal: &str) -> Result<Self, CommitError> {
-        Self::for_principal_inner(server, principal, false)
-    }
-
-    /// Constructs a session bound to an already-authenticated principal whose
-    /// explicit active `store_members` row was verified by the caller (allowing
-    /// an explicitly rostered exact `human:owner` per ADR 0001 §4.1).
-    pub fn for_rostered_principal(
-        server: StoreServerAuth,
-        principal: &str,
-    ) -> Result<Self, CommitError> {
-        Self::for_principal_inner(server, principal, true)
-    }
-
-    fn for_principal_inner(
-        server: StoreServerAuth,
-        principal: &str,
-        rostered_principal: bool,
-    ) -> Result<Self, CommitError> {
         let trimmed = principal.trim();
         if trimmed.is_empty() || trimmed == OMITTED_ACTOR {
             return Err(CommitError::PermissionDenied(
@@ -528,15 +439,15 @@ impl StoreSessionAuth {
                     .into(),
             ));
         }
-        let canon = if server.is_multi_user() {
-            if rostered_principal && trimmed == DEFAULT_HUMAN_PRINCIPAL {
-                DEFAULT_HUMAN_PRINCIPAL.to_string()
-            } else {
-                validate_multi_user_principal("session principal", trimmed)?
-            }
-        } else {
-            canonical_caller_principal(trimmed).map_err(CommitError::Validation)?
-        };
+        let canon = validate_caller_principal("session principal", trimmed)?;
+        if canon.eq_ignore_ascii_case(crate::backend::DEFAULT_HUMAN_PRINCIPAL)
+            && canon != crate::backend::DEFAULT_HUMAN_PRINCIPAL
+        {
+            return Err(CommitError::PermissionDenied(
+                "permission denied: non-canonical default human session principal is forbidden"
+                    .into(),
+            ));
+        }
         if canon == STORE_PRINCIPAL {
             return Err(CommitError::PermissionDenied(
                 "permission denied: external caller cannot authenticate as reserved principal 'store'"
@@ -546,7 +457,6 @@ impl StoreSessionAuth {
         Ok(Self {
             server,
             identity: Arc::new(Mutex::new(SessionIdentity::Principal(canon))),
-            rostered_principal,
         })
     }
 
@@ -642,22 +552,6 @@ impl StoreSessionAuth {
         ops: &[CommitOp],
         delegated_tags: &[String],
     ) -> Result<(Caller, Vec<String>), CommitError> {
-        self.authorize_commit_with_mode(
-            requested_caller,
-            ops,
-            delegated_tags,
-            self.server.is_multi_user(),
-        )
-    }
-
-    pub fn authorize_commit_with_mode(
-        &self,
-        requested_caller: Option<&str>,
-        ops: &[CommitOp],
-        delegated_tags: &[String],
-        store_multi_user: bool,
-    ) -> Result<(Caller, Vec<String>), CommitError> {
-        let strict_multi_user = self.server.is_multi_user() || store_multi_user;
         let req_trimmed = requested_caller
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != OMITTED_ACTOR);
@@ -678,21 +572,9 @@ impl StoreSessionAuth {
                         "permission denied: principal '{bound}' cannot pass delegated_tags"
                     )));
                 }
-                if strict_multi_user
-                    && !(self.rostered_principal && bound == DEFAULT_HUMAN_PRINCIPAL)
-                {
-                    validate_multi_user_principal("session principal", &bound)?;
-                }
+                validate_caller_principal("session principal", &bound)?;
                 if let Some(req) = req_trimmed {
-                    let canon = if strict_multi_user {
-                        if self.rostered_principal && req == DEFAULT_HUMAN_PRINCIPAL {
-                            DEFAULT_HUMAN_PRINCIPAL.to_string()
-                        } else {
-                            validate_multi_user_principal("caller", req)?
-                        }
-                    } else {
-                        canonical_caller_principal(req).map_err(CommitError::Validation)?
-                    };
+                    let canon = validate_caller_principal("caller", req)?;
                     if canon != bound {
                         return Err(CommitError::PermissionDenied(format!(
                             "permission denied: session bound to '{bound}' cannot commit as '{canon}'"
@@ -703,26 +585,23 @@ impl StoreSessionAuth {
             }
             SessionIdentity::Admin | SessionIdentity::Unarmed => {
                 let principal = match req_trimmed {
-                    Some(req) if strict_multi_user => {
-                        validate_multi_user_principal("caller", req)?
-                    }
-                    Some(req) => {
-                        canonical_caller_principal(req).map_err(CommitError::Validation)?
-                    }
+                    Some(req) => validate_caller_principal("caller", req)?,
                     None => match infer_ops_actor(ops) {
-                        Some(p) if strict_multi_user => {
-                            validate_multi_user_principal("caller", &p)?
-                        }
-                        Some(p) => p,
-                        None if strict_multi_user => {
+                        Some(p) => validate_caller_principal("caller", &p)?,
+                        None => {
                             return Err(CommitError::PermissionDenied(
-                                "permission denied: explicit canonical caller is required on multi-user store"
-                                    .into(),
+                                "permission denied: explicit canonical caller is required".into(),
                             ));
                         }
-                        None => DEFAULT_HUMAN_PRINCIPAL.to_string(),
                     },
                 };
+                if principal.eq_ignore_ascii_case(crate::backend::DEFAULT_HUMAN_PRINCIPAL)
+                    && principal != crate::backend::DEFAULT_HUMAN_PRINCIPAL
+                {
+                    return Err(CommitError::PermissionDenied(
+                        "permission denied: non-canonical default human caller is forbidden".into(),
+                    ));
+                }
                 if principal == STORE_PRINCIPAL {
                     return Err(CommitError::PermissionDenied(
                         "permission denied: external caller cannot authenticate as reserved principal 'store'"
@@ -736,59 +615,22 @@ impl StoreSessionAuth {
 
     /// Authorizes the effective `Caller` for a write `tools/call`.
     pub fn authorize_tool_caller(&self, fallback: &Caller) -> Result<Caller, RpcError> {
-        self.authorize_tool_caller_with_mode(fallback, self.server.is_multi_user())
-    }
-
-    pub fn authorize_tool_caller_with_mode(
-        &self,
-        fallback: &Caller,
-        store_multi_user: bool,
-    ) -> Result<Caller, RpcError> {
         let (caller, _) = self
-            .authorize_commit_with_mode(Some(&fallback.principal), &[], &[], store_multi_user)
+            .authorize_commit(Some(&fallback.principal), &[], &[])
             .map_err(commit_error_to_rpc)?;
         Ok(caller)
     }
 
-    /// Authorizes a commit/op caller strictly first (zero `store:meta` reads on canonical
-    /// callers or when the server is already armed as `MultiUser`), consulting `store:meta`
-    /// once on a blocking thread (fail-closed) only when strict validation fails.
+    /// Authorizes a commit/op caller strictly with zero `store:meta` reads.
     pub async fn authorize_commit_for_store(
         &self,
-        store: Option<&Store>,
+        _store: Option<&Store>,
         requested_caller: Option<&str>,
         ops: &[CommitOp],
         delegated_tags: &[String],
     ) -> Result<(Caller, Vec<String>), RpcError> {
-        match self.authorize_commit_with_mode(requested_caller, ops, delegated_tags, true) {
-            Ok(ok) => Ok(ok),
-            Err(strict_err) => {
-                if self.server.is_multi_user() {
-                    return Err(commit_error_to_rpc(strict_err));
-                }
-                let relaxed =
-                    self.authorize_commit_with_mode(requested_caller, ops, delegated_tags, false);
-                if relaxed.as_ref().err() == Some(&strict_err) {
-                    return Err(commit_error_to_rpc(strict_err));
-                }
-                let store_mu = match store {
-                    Some(st) => {
-                        let st = st.clone();
-                        super::run_blocking(move || {
-                            crate::policy::is_effective_multi_user_store(&st)
-                                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))
-                        })
-                        .await?
-                    }
-                    None => false,
-                };
-                if store_mu {
-                    Err(commit_error_to_rpc(strict_err))
-                } else {
-                    relaxed.map_err(commit_error_to_rpc)
-                }
-            }
-        }
+        self.authorize_commit(requested_caller, ops, delegated_tags)
+            .map_err(commit_error_to_rpc)
     }
 
     /// Strips untrusted client-supplied provenance/privilege on principal-bound sessions and
@@ -812,7 +654,6 @@ impl StoreSessionAuth {
         let ctx = crate::rpc::CommitStampCtx {
             secret: self.server.secret(),
             scope: self.server.scope(),
-            server_multi_user: self.server.is_multi_user(),
             resolver: self.server.auth_resolver.as_ref(),
         };
         crate::rpc::stamp_rpc_commit_meta(&ctx, bound, caller, store, raw)
@@ -841,7 +682,6 @@ impl StoreSessionAuth {
                     bound,
                     is_human,
                     restricted_tables: self.server.restricted_tables(),
-                    multi_user: self.server.is_multi_user(),
                     authorizer: self
                         .server
                         .read_authorizer
@@ -1535,7 +1375,6 @@ mod session_scoped_backend_tests {
             bound: "agent:w1".into(),
             is_human: false,
             restricted_tables: BTreeSet::new(),
-            multi_user: false,
             authorizer: None,
         };
         let wrapped = SessionScopedBackend::wrap_store(store, policy, BTreeSet::new(), None, false);
@@ -1628,21 +1467,18 @@ mod session_scoped_backend_tests {
             bound: "agent:w1".into(),
             is_human: false,
             restricted_tables: BTreeSet::new(),
-            multi_user: false,
             authorizer: None,
         };
         let w2_pol = SessionReadPolicy::Principal {
             bound: "agent:w2".into(),
             is_human: false,
             restricted_tables: BTreeSet::new(),
-            multi_user: false,
             authorizer: None,
         };
         let owner_pol = SessionReadPolicy::Principal {
             bound: "human:owner".into(),
             is_human: true,
             restricted_tables: BTreeSet::new(),
-            multi_user: false,
             authorizer: None,
         };
 
@@ -1659,7 +1495,8 @@ mod session_scoped_backend_tests {
 
         assert_eq!(visible_puts(&w1_pol), vec![("del-priv".into(), 1), ("del-priv".into(), 2)]);
         assert!(visible_puts(&w2_pol).is_empty());
-        assert_eq!(visible_puts(&owner_pol), vec![("del-owner".into(), 1)]);
+        // ADR 0001: unrostered human:owner without authorizer cannot see owner_only.
+        assert!(visible_puts(&owner_pol).is_empty());
 
         // `EventsQuery { omit_payload_body: true }` (direct and inside `Snapshot`) must still
         // filter using inline `payload.body` visibility markers, then strip `body` on survivors.
@@ -1703,7 +1540,7 @@ mod session_scoped_backend_tests {
                 vec![("del-priv".into(), 1), ("del-priv".into(), 2)]
             );
             assert!(query_puts(&w2_pol, in_snap).is_empty());
-            assert_eq!(query_puts(&owner_pol, in_snap), vec![("del-owner".into(), 1)]);
+            assert!(query_puts(&owner_pol, in_snap).is_empty());
             assert_eq!(query_puts(&SessionReadPolicy::AllowAll, in_snap).len(), 3);
         }
     }
@@ -1791,7 +1628,6 @@ mod session_scoped_backend_tests {
                 bound: "agent:w1".into(),
                 is_human: false,
                 restricted_tables: BTreeSet::new(),
-                multi_user: false,
                 authorizer: None,
             },
             allowed_siblings: BTreeSet::new(),

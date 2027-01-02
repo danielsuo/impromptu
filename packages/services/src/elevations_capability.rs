@@ -463,7 +463,7 @@ mod tests {
         approve_elevation, eval_rbac_runtime_allow_at, RuntimeAllowDenialKind, RuntimeAllowEval,
     };
     use crate::policy::RuntimeGrantQuery;
-    use crate::rbac::TenancyMode;
+    use crate::rbac::StoreRoster;
     use crate::tool_access::{
         grant_tool_access, new_session_grant_cache, GrantToolAccessReq, ToolGrantEffect,
     };
@@ -512,8 +512,9 @@ mod tests {
     #[test]
     fn eval_rbac_runtime_allow_blocks_non_read_on_pending_taint_but_allows_read() {
         let store = in_memory_store();
+        store.seed_owner("human:owner").unwrap();
         seed_msg(&store, "msg-1");
-        let tenancy = TenancyMode::single_user("human:alice");
+        let tenancy = StoreRoster::solo("human:alice");
         let owner = TrustedContext::for_turn("human:alice", "human:alice", None, false, tenancy.clone());
         let lead = TrustedContext::for_turn("agent:lead", "human:alice", None, false, tenancy);
 
@@ -614,7 +615,7 @@ mod tests {
     async fn elevation_tools_reject_request_and_drop_on_pending_taint() {
         let store = in_memory_store();
         seed_msg(&store, "msg-2");
-        let tenancy = TenancyMode::single_user("human:alice");
+        let tenancy = StoreRoster::solo("human:alice");
         let lead = TrustedContext::for_turn("agent:lead", "human:alice", None, false, tenancy);
         let cfg = ElevationsConfig {
             self_serve_groups: BTreeSet::from(["kanban_writes".into()]),

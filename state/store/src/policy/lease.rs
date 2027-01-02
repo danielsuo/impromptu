@@ -679,7 +679,6 @@ impl LeaseValidator {
                     None => {
                         let v = resolve_lease_admin_human(
                             caller,
-                            ctx.auth.multi_user,
                             ctx.auth.privilege,
                             clamped_prov,
                             state,
@@ -699,7 +698,6 @@ impl LeaseValidator {
 
 async fn resolve_lease_admin_human(
     caller: &str,
-    ctx_multi_user: bool,
     auth_priv: CommitPrivilege,
     clamped_prov: Option<CommitProvenance>,
     state: &Option<StateFn>,
@@ -707,21 +705,13 @@ async fn resolve_lease_admin_human(
     if !is_human_principal(caller) || auth_priv < CommitPrivilege::Admin {
         return Ok(false);
     }
-    let owner_req =
-        auth_priv == CommitPrivilege::Owner && clamped_prov == Some(CommitProvenance::Request);
-    let default_human = super::engine::is_default_human(caller);
-    if !owner_req && !default_human {
-        return Ok(true);
+    if auth_priv == CommitPrivilege::Owner && clamped_prov == Some(CommitProvenance::Request) {
+        return Ok(false);
     }
-    if ctx_multi_user {
-        if owner_req {
-            return Ok(false);
-        }
-        return super::engine::allows_legacy_default_human_owner(caller, auth_priv, state).await;
+    if caller.eq_ignore_ascii_case(crate::backend::DEFAULT_HUMAN_PRINCIPAL) {
+        return super::engine::is_rostered_default_human_at_least(caller, auth_priv, state).await;
     }
-    Ok(!super::is_effective_multi_user_state(state)
-        .await
-        .map_err(CommitError::Backend)?)
+    Ok(true)
 }
 
 fn validate_lease_transition(

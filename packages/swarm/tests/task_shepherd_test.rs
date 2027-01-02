@@ -84,7 +84,7 @@ fn register_agent(store: &Store, bare: &str, roles: &[&str], extra_tags: &[&str]
     tags.extend(extra_tags.iter().map(|t| (*t).to_string()));
     actor_upsert(
         store,
-        &Caller::new("human:owner"),
+        &Caller::store(),
         ActorUpsertReq {
             id: Some(format!("agent:{bare}")),
             tags,
@@ -98,7 +98,7 @@ fn register_agent(store: &Store, bare: &str, roles: &[&str], extra_tags: &[&str]
 fn register_scoped_pm(store: &Store, bare: &str, scope_id: &str) {
     actor_upsert(
         store,
-        &Caller::new("human:owner"),
+        &Caller::store(),
         ActorUpsertReq {
             id: Some(format!("agent:{bare}")),
             tags: vec![TAG_ROLE_PM.into(), "ephemeral".into()],

@@ -26,7 +26,7 @@ use impromptu_core::state::{
     apply_json_merge_patch, can_act_in_owner_namespace, canonical_caller_principal,
     commit_error_to_rpc, event_matches_handles_isolated, has_create_if_absent_node_pre,
     has_registered_scratch_simulator, host_protected_writes_rules, is_actor_principal,
-    is_agent_principal, is_authorized_self_target_caller, is_effective_multi_user_backend,
+    is_agent_principal, is_authorized_self_target_caller,
     is_human_principal, is_policy_node_id, is_remote_store_target, is_store_principal,
     node_has_visibility_marker, node_tag_entries_backend, node_visibility_markers, normalize_tag,
     normalize_tags,
@@ -34,7 +34,7 @@ use impromptu_core::state::{
     redact_uri_passwords_in_text, resolve_store_members_caller_auth, rpc_error_to_commit,
     self_pk_op_matches_caller, simulate_scratch_with_registered, stamp_ops_for_caller,
     validate_commit_inputs, validate_droppable_table, validate_edge_kind,
-    validate_multi_user_commit, validate_multi_user_principal, validate_put_edge_kind,
+    validate_caller_principal, validate_commit_actors, validate_put_edge_kind,
     validate_sibling_filename, validate_store_relative_path, Caller, CommitError, CommitMeta,
     CommitOp, CommitPrivilege, CommitProvenance, CommitResult, EventsPageQuery,
     EventsPageResult, Handle, IncomingTreeQuery, IncomingTreeResult, Node, OpCompletion,
@@ -1064,7 +1064,11 @@ fn reject_non_human_privileged_tag_removal(
     Ok(())
 }
 
-fn check_state_namespace(id: &str, caller: &str) -> Result<(), CommitError> {
+fn check_state_namespace(
+    id: &str,
+    caller: &str,
+    allow_owner_store_state: bool,
+) -> Result<(), CommitError> {
     let clean = id.trim();
     if clean.starts_with(STORE_NODE_ID_PREFIX) && clean != STORE_META_NODE_ID {
         return Err(deny(format!(
@@ -1077,6 +1081,11 @@ fn check_state_namespace(id: &str, caller: &str) -> Result<(), CommitError> {
         )));
     }
     if clean.starts_with("state:") {
+        if allow_owner_store_state
+            && impromptu_core::state::is_owner_writable_store_state_id(clean)
+        {
+            return Ok(());
+        }
         match parse_actor_state_node_id(clean) {
             Some((owner_actor, _)) if owner_actor == caller => return Ok(()),
             Some((owner_actor, _)) => {
@@ -1162,7 +1171,6 @@ fn check_table_write_access(
     silent: bool,
     caller: &str,
     is_privileged: bool,
-    multi_user: bool,
 ) -> Result<String, CommitError> {
     let t = table.trim().to_ascii_lowercase();
     if silent && t == STORE_MEMBERS_TABLE {
@@ -1178,9 +1186,8 @@ fn check_table_write_access(
             .any(|ht| ht.eq_ignore_ascii_case(&t)))
         && !is_privileged
     {
-        let req = if multi_user { "owner" } else { "human" };
         return Err(deny(format!(
-            "table '{table}' requires {req} or store caller, got '{caller}'"
+            "table '{table}' requires owner or store caller, got '{caller}'"
         )));
     }
     Ok(t)
@@ -1373,24 +1380,7 @@ fn check_node_vis_opaque(
         .map_err(|_| CommitError::PermissionDenied(OPAQUE_PERMISSION_DENIED.to_string()))
 }
 
-fn validate_mu_or_rostered_default(
-    backend: &dyn StoreBackend,
-    raw: &str,
-) -> Result<String, CommitError> {
-    if raw.trim() == DEFAULT_HUMAN_PRINCIPAL
-        && resolve_store_members_caller_auth(backend, DEFAULT_HUMAN_PRINCIPAL)
-            .map_err(CommitError::Backend)?
-            .is_some_and(|a| {
-                a.provenance
-                    .is_some_and(|p| p != CommitProvenance::UntrustedData)
-            })
-    {
-        return Ok(DEFAULT_HUMAN_PRINCIPAL.to_string());
-    }
-    validate_multi_user_principal("caller", raw)
-}
-
-fn canonicalize_op_caller(backend: &dyn StoreBackend, raw: &str) -> Result<String, RpcError> {
+fn canonicalize_op_caller(_backend: &dyn StoreBackend, raw: &str) -> Result<String, RpcError> {
     let trimmed = raw.trim();
     if trimmed == STORE_PRINCIPAL {
         return Err(RpcError::new(
@@ -1398,13 +1388,7 @@ fn canonicalize_op_caller(backend: &dyn StoreBackend, raw: &str) -> Result<Strin
             "permission denied: external caller cannot use reserved principal 'store'",
         ));
     }
-    let multi_user = is_effective_multi_user_backend(backend).map_err(internal_err)?;
-    let canon = if multi_user {
-        validate_mu_or_rostered_default(backend, trimmed).map_err(commit_err_rpc)?
-    } else {
-        canonical_caller_principal(trimmed)
-            .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?
-    };
+    let canon = validate_caller_principal("caller", trimmed).map_err(commit_err_rpc)?;
     if is_store_principal(&canon) || !is_actor_principal(&canon) {
         return Err(RpcError::new(
             RpcErrorCode::Forbidden,
@@ -1458,7 +1442,6 @@ fn authorize_and_validate_commit(
     let raw_delegated_tags = params.delegated_tags.as_slice();
     let raw_privilege = params.caller_privilege;
     let raw_provenance = params.provenance;
-    let multi_user = is_effective_multi_user_backend(backend).map_err(CommitError::Backend)?;
     let explicit = requested_caller
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != OMITTED_ACTOR);
@@ -1468,17 +1451,12 @@ fn authorize_and_validate_commit(
         ));
     }
     let caller = match explicit {
-        Some(raw) if multi_user => validate_mu_or_rostered_default(backend, raw)?,
-        Some(raw) => canonical_caller_principal(raw).map_err(CommitError::Validation)?,
+        Some(raw) => validate_caller_principal("caller", raw)?,
         None => match infer_ops_actor(ops) {
-            Some(p) if multi_user => validate_mu_or_rostered_default(backend, &p)?,
-            Some(p) => p,
-            None if multi_user => {
-                return Err(deny(
-                    "explicit canonical caller is required on multi-user store".into(),
-                ));
+            Some(p) => validate_caller_principal("caller", &p)?,
+            None => {
+                return Err(deny("explicit canonical caller is required".into()));
             }
-            None => DEFAULT_HUMAN_PRINCIPAL.to_string(),
         },
     };
     if is_store_principal(&caller) || !is_actor_principal(&caller) {
@@ -1512,48 +1490,25 @@ fn authorize_and_validate_commit(
     }
 
     let is_human = is_human_principal(&caller);
-    let resolved_priv = if multi_user {
-        let member = resolve_store_members_caller_auth(backend, &caller)
-            .map_err(CommitError::Backend)?;
-        match member {
-            Some(auth) => auth.privilege,
-            None => CommitPrivilege::None,
-        }
-    } else if is_human {
-        raw_privilege.unwrap_or(CommitPrivilege::Owner)
-    } else {
-        CommitPrivilege::None
-    };
+    let resolved_priv = resolve_store_members_caller_auth(backend, &caller)
+        .map_err(CommitError::Backend)?
+        .map_or(CommitPrivilege::None, |auth| auth.privilege);
     let effective_priv = match raw_privilege {
         Some(req_p) if req_p < resolved_priv => req_p,
         _ => resolved_priv,
     };
-    // Match `policy/engine.rs` privilege resolution: `UntrustedData` and multi-user
-    // `Owner + Request` both revoke privilege, and multi-user `is_privileged` requires strictly
+    // Match `policy/engine.rs` privilege resolution: `UntrustedData` and
+    // `Owner + Request` both revoke privilege, and `is_privileged` requires strictly
     // `CommitPrivilege::Owner` (never elevating `Admin` to owner-only `store:meta`, `policy:*`,
     // `store_members`, or `human_only_tables`).
-    let is_privileged = if !is_human
-        || raw_provenance == Some(CommitProvenance::UntrustedData)
-        || (multi_user
-            && effective_priv == CommitPrivilege::Owner
-            && raw_provenance == Some(CommitProvenance::Request))
-    {
-        false
-    } else if multi_user {
-        effective_priv == CommitPrivilege::Owner
-    } else {
-        true
-    };
+    let is_privileged = is_human
+        && effective_priv == CommitPrivilege::Owner
+        && raw_provenance != Some(CommitProvenance::UntrustedData)
+        && raw_provenance != Some(CommitProvenance::Request);
 
     if !protected_writes {
-        if multi_user {
-            validate_multi_user_commit(Some(&caller), &pre_stamped)?;
-        }
-        return Ok((
-            Caller::raw(caller),
-            Vec::new(),
-            multi_user.then_some(effective_priv),
-        ));
+        validate_commit_actors(Some(&caller), &pre_stamped)?;
+        return Ok((Caller::raw(caller), Vec::new(), Some(effective_priv)));
     }
 
     let rules = load_effective_rules(backend)?;
@@ -1575,14 +1530,7 @@ fn authorize_and_validate_commit(
         | CommitOp::TableDelete { table, silent, .. } = op
         {
             if table.trim().eq_ignore_ascii_case(STORE_MEMBERS_TABLE) {
-                check_table_write_access(
-                    &rules,
-                    table,
-                    *silent,
-                    &caller,
-                    is_privileged,
-                    multi_user,
-                )?;
+                check_table_write_access(&rules, table, *silent, &caller, is_privileged)?;
             }
         }
     }
@@ -1590,9 +1538,7 @@ fn authorize_and_validate_commit(
     // Validate structural precondition/op syntax (and multi-user principal rules) before probing
     // `backend` so invalid IDs (e.g. `NodeVersion { id: "a b" }`) return `Validation`, not `Backend`.
     validate_commit_inputs(preconditions, &pre_stamped)?;
-    if multi_user {
-        validate_multi_user_commit(Some(&caller), &pre_stamped)?;
-    }
+    validate_commit_actors(Some(&caller), &pre_stamped)?;
     check_host_seal_key_callers(&caller, is_privileged, ops)?;
 
     // Reject visibility probes in preconditions with opaque denial.
@@ -1634,7 +1580,7 @@ fn authorize_and_validate_commit(
                 let norm_tags = normalize_tags(tags).map_err(CommitError::Validation)?;
                 let clean_id = id.as_deref().map(str::trim).filter(|s| !s.is_empty());
                 if let Some(nid) = clean_id {
-                    check_state_namespace(nid, &caller)?;
+                    check_state_namespace(nid, &caller, is_privileged)?;
                     if nid == HOST_SEAL_KEY_NODE_ID && !has_canonical_owner_only_tag(&norm_tags) {
                         return Err(deny(format!("'{nid}' must carry visibility:owner_only")));
                     }
@@ -1786,7 +1732,7 @@ fn authorize_and_validate_commit(
             }
             CommitOp::PatchNode { id, patch, .. } => {
                 let nid = id.trim();
-                check_state_namespace(nid, &caller)?;
+                check_state_namespace(nid, &caller, is_privileged)?;
                 if (nid.starts_with("human:") || nid.starts_with("agent:"))
                     && !is_privileged
                     && !is_self_or_owned_actor_node(&caller, nid)
@@ -1853,7 +1799,7 @@ fn authorize_and_validate_commit(
             }
             CommitOp::DeleteNode { id, .. } => {
                 let nid = id.trim();
-                check_state_namespace(nid, &caller)?;
+                check_state_namespace(nid, &caller, is_privileged)?;
                 if is_protected_node_id(&rules, nid) && !is_privileged {
                     return Err(deny(format!(
                         "caller '{caller}' cannot delete protected node '{nid}'"
@@ -1899,7 +1845,7 @@ fn authorize_and_validate_commit(
             }
             CommitOp::AddTags { id, tags, .. } => {
                 let nid = id.trim();
-                check_state_namespace(nid, &caller)?;
+                check_state_namespace(nid, &caller, is_privileged)?;
                 let norm = normalize_tags(tags).map_err(CommitError::Validation)?;
                 if (nid.starts_with("human:") || nid.starts_with("agent:"))
                     && !is_privileged
@@ -1946,7 +1892,7 @@ fn authorize_and_validate_commit(
             }
             CommitOp::RemoveTags { id, tags, .. } => {
                 let nid = id.trim();
-                check_state_namespace(nid, &caller)?;
+                check_state_namespace(nid, &caller, is_privileged)?;
                 let norm = normalize_tags(tags).map_err(CommitError::Validation)?;
                 if nid == HOST_SEAL_KEY_NODE_ID
                     && (tags_have_owner_only(&norm) || tags_have_owner_only(tags))
@@ -2066,20 +2012,11 @@ fn authorize_and_validate_commit(
             | CommitOp::TableDelete {
                 table, pk, silent, ..
             } => {
-                let t = check_table_write_access(
-                    &rules,
-                    table,
-                    *silent,
-                    &caller,
-                    is_privileged,
-                    multi_user,
-                )?;
-                let enforce_self_pk = multi_user || !is_privileged;
-                if enforce_self_pk
-                    && rules
-                        .self_pk_tables
-                        .iter()
-                        .any(|st| st.eq_ignore_ascii_case(&t))
+                let t = check_table_write_access(&rules, table, *silent, &caller, is_privileged)?;
+                if rules
+                    .self_pk_tables
+                    .iter()
+                    .any(|st| st.eq_ignore_ascii_case(&t))
                 {
                     let pk_str = pk.display_key();
                     if !self_pk_op_matches_caller(&t, &pk_str, &caller, op) {
@@ -2108,7 +2045,7 @@ fn authorize_and_validate_commit(
     Ok((
         Caller::raw(caller),
         delegated.into_iter().collect(),
-        multi_user.then_some(effective_priv),
+        Some(effective_priv),
     ))
 }
 

@@ -2212,7 +2212,8 @@ fn t_pkg_10_scoped_frame_commit_rejects_escapes_and_forged_approvals_before_stor
     };
     use std::collections::BTreeMap;
 
-    let (_dir, _path, store) = common::open_store("frame_commit_t_pkg_10.db");
+    let (_dir, path, store) = common::open_store("frame_commit_t_pkg_10.db");
+    impromptu_store::seed_store_owner_path(&path, "human:alice").unwrap();
     let fstore = common::TestFrameStore(&store);
     let alice = Caller::from_external("human:alice").unwrap();
     let bob = Caller::from_external("human:bob").unwrap();

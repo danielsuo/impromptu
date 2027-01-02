@@ -641,6 +641,8 @@ pub fn publish_plugin_descriptors(
     if !ops.is_empty() {
         let caller = if is_human_principal(actor) || is_store_principal(actor) {
             Caller::raw(actor.to_string())
+        } else if !store.is_remote_rpc() {
+            Caller::store()
         } else {
             Caller::human_owner()
         };
@@ -1185,6 +1187,7 @@ mod tests {
     #[test]
     fn plugins_table_seed_toggle_remove_is_idempotent() {
         let store = impromptu_store::in_memory_store();
+        store.seed_owner("human:owner").unwrap();
         let caller = Caller::new("human:owner");
         let cfg_spec = sample_spec("alpha", "/tmp/alpha", Some("1.0"));
         let ui_spec = sample_spec("beta", "/tmp/beta", None);
@@ -1213,6 +1216,7 @@ mod tests {
     #[test]
     fn seed_plugins_propagates_config_disable_for_builtin_and_user_plugins() {
         let store = impromptu_store::in_memory_store();
+        store.seed_owner("human:owner").unwrap();
         let caller = Caller::new("human:owner");
         let builtin_spec = sample_spec("tags", "/tmp/tags", Some("0.1.0"));
         let user_spec = sample_spec("custom", "/tmp/custom", Some("0.1.0"));
@@ -1293,6 +1297,7 @@ mod tests {
         let ui_plug = sample_spec("ui_plugin", &ui_dir.to_string_lossy(), Some("0.1.0"));
 
         let store = impromptu_store::in_memory_store();
+        store.seed_owner("human:owner").unwrap();
         let caller = Caller::new("human:owner");
         seed_plugins_into_store(
             &store,
@@ -1372,6 +1377,7 @@ mod tests {
     #[tokio::test]
     async fn plugin_host_helpers_lock_path_emit_and_watcher() {
         let store = impromptu_store::in_memory_store();
+        store.seed_owner("human:owner").unwrap();
         assert_eq!(plugin_host_lock_path(&store), None);
 
         let wake = Arc::new(Notify::new());
@@ -1399,6 +1405,7 @@ mod tests {
     #[test]
     fn rpc_plugin_store_bridge_filtered_query_flat_delete_and_publish_descriptors() {
         let store = impromptu_store::in_memory_store();
+        store.seed_owner("human:owner").unwrap();
         let decl = TableDecl {
             name: "items".into(),
             primary_key: "id".into(),
@@ -1706,6 +1713,7 @@ mod tests {
 
         // Case 1: Concurrent identical update (v1 -> v2) becomes a 0-write no-op on retry.
         let base_upd = impromptu_store::in_memory_store();
+        base_upd.seed_owner("human:owner").unwrap();
         let spec_v1 = sample_spec("aux-oop", "/tmp/aux-oop", Some("1.0"));
         seed_plugins_into_store(&base_upd, &caller, &[(spec_v1, true, "config".into())]).unwrap();
 
@@ -1741,6 +1749,7 @@ mod tests {
 
         // Case 2: Concurrent identical insert (v0 -> v1) becomes a 0-write no-op on retry.
         let base_ins = impromptu_store::in_memory_store();
+        base_ins.seed_owner("human:owner").unwrap();
         ensure_plugin_registry_tables(&base_ins).unwrap();
         let spec_ins = sample_spec("aux-plain", "/tmp/aux-plain", Some("1.0"));
         let concurrent_ins = PluginRecord::from_spec(&spec_ins, true, false, "config");
@@ -1778,6 +1787,7 @@ mod tests {
         // Case 1: Concurrent non-builtin `enabled = false` + `source` update preserved on retry,
         // while builtin keeps `*cfg_enabled`.
         let base_toggle = impromptu_store::in_memory_store();
+        base_toggle.seed_owner("human:owner").unwrap();
         let user_v1 = sample_spec("user-plug", "/tmp/user", Some("1.0"));
         let builtin_v1 = sample_spec("builtin-plug", "/tmp/builtin", Some("1.0"));
         seed_plugins_into_store(
@@ -1846,6 +1856,7 @@ mod tests {
 
         // Case 2: Concurrent `removed = true` tombstone skips without resurrecting.
         let base_rm = impromptu_store::in_memory_store();
+        base_rm.seed_owner("human:owner").unwrap();
         let rm_v1 = sample_spec("tomb-plug", "/tmp/tomb", Some("1.0"));
         seed_plugins_into_store(&base_rm, &caller, &[(rm_v1.clone(), true, "config".into())])
             .unwrap();
@@ -1873,6 +1884,7 @@ mod tests {
 
         // Case 3: Concurrent delete (v1 -> None) re-inserts with expected version 0.
         let base_del = impromptu_store::in_memory_store();
+        base_del.seed_owner("human:owner").unwrap();
         let del_v1 = sample_spec("del-plug", "/tmp/del", Some("1.0"));
         seed_plugins_into_store(&base_del, &caller, &[(del_v1, true, "config".into())]).unwrap();
         let del_v2 = sample_spec("del-plug", "/tmp/del", Some("2.0"));
@@ -1915,6 +1927,7 @@ mod tests {
 
         // Case 1: PermissionDenied fails immediately on attempt 1 with 0 retries & 0 extra gets.
         let base_perm = impromptu_store::in_memory_store();
+        base_perm.seed_owner("human:owner").unwrap();
         ensure_plugin_registry_tables(&base_perm).unwrap();
         let probe_perm = SeedCasProbeBackend::new(
             &base_perm,
@@ -1936,6 +1949,7 @@ mod tests {
 
         // Case 2: Persistent PreconditionFailed stops after bounded MAX_SEED_CAS_ATTEMPTS.
         let base_exh = impromptu_store::in_memory_store();
+        base_exh.seed_owner("human:owner").unwrap();
         ensure_plugin_registry_tables(&base_exh).unwrap();
         let probe_exh = SeedCasProbeBackend::new(
             &base_exh,
@@ -1966,6 +1980,7 @@ mod tests {
     #[test]
     fn seed_plugins_preserves_caller_parity_and_duplicate_discovered_names() {
         let base = impromptu_store::in_memory_store();
+        base.seed_owner("human:owner").unwrap();
         ensure_plugin_registry_tables(&base).unwrap();
         let probe = SeedCasProbeBackend::new(&base, Box::new(|_, _, _, _| None));
         let store = Store::from_backend(
@@ -2580,7 +2595,6 @@ mod tests {
         // `publish_descriptors` failure on a multi-user store (rejecting default `human:owner`)
         // still leaves omitted staged entries drained.
         let mu_store = impromptu_store::in_memory_store();
-        mu_store.set_multi_user(true).unwrap();
         let mu_host = Arc::new(RecordingBridgeRpcHost::new(&mu_store));
         let mu_bridge = StorePluginBridge::with_rpc_host(mu_host.clone());
         mu_bridge.ensure_tables("p1", std::slice::from_ref(&evil_decl)).unwrap();
@@ -2590,7 +2604,7 @@ mod tests {
             name: "home".into(),
             path: "layouts/home.json".into(),
         }];
-        let pub_err = mu_bridge.attach(&mu_store, "lead", &[], &[], &layouts).unwrap_err();
+        let pub_err = mu_bridge.attach(&mu_store, "human:owner", &[], &[], &layouts).unwrap_err();
         assert!(pub_err.contains("human:owner"), "unexpected error: {pub_err}");
         assert!(mu_bridge.schemas.lock().unwrap().is_empty());
         assert_omitted_staged_absent(&mu_bridge, Some(mu_host.as_ref()), &evil_decl);

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use impromptu_core::state::{resolve_store_members_caller_auth, store_members_is_populated};
 use impromptu_core::state::{
-    controller_of_backend, is_multi_user_backend, owned_agent_namespace_owner, OWNER_HANDLE_DELIM,
+    controller_of_backend, owned_agent_namespace_owner, OWNER_HANDLE_DELIM,
 };
 use impromptu_core::state::{
     is_agent_principal, is_human_principal, normalize_tags, opt_trimmed_str, validate_id,
@@ -1284,33 +1284,13 @@ fn is_ephemeral_agent_node(node: &Node) -> bool {
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("ephemeral"))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct GrantorTenancy {
-    multi_user: bool,
-    has_members: bool,
-}
-
-impl GrantorTenancy {
-    fn probe(store: &dyn StoreBackend) -> Result<Self, String> {
-        let has_members = store_members_is_populated(store)?;
-        let multi_user = has_members || is_multi_user_backend(store)?;
-        Ok(Self {
-            multi_user,
-            has_members,
-        })
-    }
-}
-
 fn is_valid_human_grantor(
     store: &dyn StoreBackend,
     principal: &str,
-    tenancy: GrantorTenancy,
+    has_members: bool,
     allow_admin: bool,
 ) -> bool {
     if !is_canonical_human(principal) {
-        return false;
-    }
-    if tenancy.multi_user && principal.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
         return false;
     }
     let actor_node = match store.node_get(principal) {
@@ -1318,41 +1298,33 @@ fn is_valid_human_grantor(
         Ok(Some(node)) if !node.deleted && !node_is_revoked(&node) => Some(node),
         Ok(Some(_)) | Err(_) => return false,
     };
-    if !tenancy.multi_user {
-        return true;
-    }
     match resolve_store_members_caller_auth(store, principal) {
-        Ok(Some(auth)) => {
-            auth.multi_user
-                && match (auth.privilege, auth.provenance) {
-                    (CommitPrivilege::Owner, Some(CommitProvenance::Directive)) => true,
-                    (
-                        CommitPrivilege::Admin,
-                        Some(CommitProvenance::Directive | CommitProvenance::Request),
-                    ) => allow_admin,
-                    _ => false,
-                }
-        }
+        Ok(Some(auth)) => match (auth.privilege, auth.provenance) {
+            (CommitPrivilege::Owner, Some(CommitProvenance::Directive)) => true,
+            (
+                CommitPrivilege::Admin,
+                Some(CommitProvenance::Directive | CommitProvenance::Request),
+            ) => allow_admin,
+            _ => false,
+        },
         Ok(None) => {
             // Admin authority comes strictly from store_members, never a role:admin node tag.
-            !tenancy.has_members
+            !has_members
+                && !principal.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
                 && actor_node.is_some_and(|node| node_has_any_tag(&node, &["role:owner"]))
         }
         Err(_) => false,
     }
 }
 
-fn is_valid_imp_grantor(store: &dyn StoreBackend, principal: &str, tenancy: GrantorTenancy) -> bool {
+fn is_valid_imp_grantor(store: &dyn StoreBackend, principal: &str, has_members: bool) -> bool {
     if is_canonical_human(principal) {
-        return is_valid_human_grantor(store, principal, tenancy, true);
+        return is_valid_human_grantor(store, principal, has_members, true);
     }
     if !is_canonical_agent(principal) {
         return false;
     }
-    if tenancy.multi_user
-        && (owned_agent_namespace_owner(principal).is_some()
-            || principal.contains(OWNER_HANDLE_DELIM))
-    {
+    if owned_agent_namespace_owner(principal).is_some() || principal.contains(OWNER_HANDLE_DELIM) {
         return false;
     }
     let standing_lead = match store.node_get(principal) {
@@ -1368,7 +1340,7 @@ fn is_valid_imp_grantor(store: &dyn StoreBackend, principal: &str, tenancy: Gran
     if !standing_lead {
         return false;
     }
-    !tenancy.multi_user || matches!(controller_of_backend(store, principal), Ok(None))
+    matches!(controller_of_backend(store, principal), Ok(None))
 }
 
 fn parse_approvals_node(node: &Node) -> Result<BTreeMap<String, ApprovalGrant>, String> {
@@ -1451,7 +1423,7 @@ fn verified_grant_roots(
     store: &dyn StoreBackend,
     task: &Node,
     grants: &BTreeMap<String, ApprovalGrant>,
-    tenancy: GrantorTenancy,
+    has_members: bool,
 ) -> (bool, bool) {
     let Some(grant) = grants.get(&task.id) else {
         return (false, false);
@@ -1459,9 +1431,9 @@ fn verified_grant_roots(
     let has_core = grant.roots.contains(&ProtectedRoot::Core);
     let has_imp = grant.roots.contains(&ProtectedRoot::Imp);
     let grantor_ok = if has_core {
-        is_valid_human_grantor(store, &grant.granted_by, tenancy, false)
+        is_valid_human_grantor(store, &grant.granted_by, has_members, false)
     } else {
-        is_valid_imp_grantor(store, &grant.granted_by, tenancy)
+        is_valid_imp_grantor(store, &grant.granted_by, has_members)
     };
     if !grantor_ok || !task_origin_matches(task, &grant.origin_message_id) {
         return (false, false);
@@ -1479,7 +1451,7 @@ fn verified_grant_roots(
             if !msg.deleted
                 && node_has_any_tag(msg, &["message"])
                 && !node_has_any_tag(msg, &[TAG_ORIGIN_EXTERNAL_STORE])
-                && is_valid_human_grantor(store, msg.owner.trim(), tenancy, !has_core)
+                && is_valid_human_grantor(store, msg.owner.trim(), has_members, !has_core)
     );
     if !origin_ok {
         return (false, false);
@@ -1545,7 +1517,7 @@ pub fn resolve_protected_root_overrides(
             return ProtectedRootOverrides::NONE;
         }
     };
-    let tenancy = match GrantorTenancy::probe(store) {
+    let has_members = match store_members_is_populated(store) {
         Ok(t) => t,
         Err(err) => {
             eprintln!(
@@ -1554,7 +1526,7 @@ pub fn resolve_protected_root_overrides(
             return ProtectedRootOverrides::NONE;
         }
     };
-    if !is_valid_imp_grantor(store, policy_node.owner.trim(), tenancy) {
+    if !is_valid_imp_grantor(store, policy_node.owner.trim(), has_members) {
         eprintln!(
             "[flywheel] ignoring {PROTECTED_ROOT_APPROVALS_NODE_ID}: unauthorized owner '{}'",
             policy_node.owner
@@ -1615,7 +1587,7 @@ pub fn resolve_protected_root_overrides(
         if !needs_imp_for_imp && !needs_core && !needs_imp_for_core {
             continue;
         }
-        let (has_imp, has_core) = verified_grant_roots(store, task, &grants, tenancy);
+        let (has_imp, has_core) = verified_grant_roots(store, task, &grants, has_members);
         if needs_imp_for_imp && !has_imp {
             allow_imp = false;
         }

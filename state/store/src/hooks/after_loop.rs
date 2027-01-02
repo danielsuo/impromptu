@@ -989,7 +989,7 @@ pub(super) fn resolve_after_event_provenance(
         return (*cached_prov, payload_init.or_else(|| cached_init.clone()));
     }
     let resolved = match resolve_caller_auth_with_fallback(backend, ctx, actor) {
-        Ok(Some(a)) if a.multi_user => (
+        Ok(Some(a)) => (
             Some(a.provenance.unwrap_or(CommitProvenance::UntrustedData)),
             a.initiating_principal,
         ),
@@ -2342,9 +2342,9 @@ mod tests {
             be.reset_counts();
             assert_eq!(
                 resolve_human_auth_from_state("human:alice", &sf).await.unwrap(),
-                (false, CommitPrivilege::Owner)
+                CommitPrivilege::None
             );
-            assert_eq!(be.take_node_reads(), vec![STORE_META_NODE_ID.to_string()]);
+            assert_eq!(be.take_node_reads(), vec!["human:alice".to_string()]);
             let snap = rec.finish();
             assert!(
                 !snap.preconditions.iter().any(|p| matches!(p, Precondition::TableVersion { .. })),
@@ -2380,12 +2380,12 @@ mod tests {
                 mu.reset_counts();
                 assert_eq!(
                     resolve_human_auth_from_state(bad, &sf).await.unwrap(),
-                    (true, CommitPrivilege::None),
+                    CommitPrivilege::None,
                     "bad={bad:?}"
                 );
                 assert_eq!(
                     mu.take_node_reads(),
-                    vec![STORE_META_NODE_ID.to_string()],
+                    Vec::<String>::new(),
                     "must skip actor node read for {bad:?}"
                 );
             }
@@ -2442,7 +2442,7 @@ mod tests {
             be.reset_counts();
             assert_eq!(
                 resolve_human_auth_from_state("human:alice+1", &sf).await.unwrap(),
-                (true, CommitPrivilege::Owner)
+                CommitPrivilege::Owner
             );
             assert_eq!(be.take_node_reads(), vec!["human:alice+1".to_string()]);
             let snap = rec.finish();
@@ -2463,7 +2463,7 @@ mod tests {
             be.reset_counts();
             assert_eq!(
                 resolve_human_auth_from_state("human:bob", &sf_mem).await.unwrap(),
-                (true, CommitPrivilege::None)
+                CommitPrivilege::None
             );
             assert!(be.take_node_reads().is_empty(), "member skips node read");
             assert!(rec_mem.finish().preconditions.contains(&Precondition::TableVersion {
@@ -2479,7 +2479,7 @@ mod tests {
             be.reset_counts();
             assert_eq!(
                 resolve_human_auth_from_state("HUMAN:Owner", &sf_def).await.unwrap(),
-                (true, CommitPrivilege::None)
+                CommitPrivilege::None
             );
             assert!(be.take_node_reads().is_empty(), "HUMAN:Owner skips node read");
             assert!(rec_def.finish().preconditions.is_empty(), "HUMAN:Owner skips ?pk=");

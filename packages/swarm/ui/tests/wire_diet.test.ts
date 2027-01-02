@@ -617,13 +617,13 @@ describe('task-6989 wire diet', () => {
     });
     ctrl.bind({ actorsQuery, paramsSig, readActiveView: () => 'agents' });
     await flush();
-    assert.deepEqual(watchedNodes, [], 'must not watch state:human:owner:swarm.pool.stopped while pools are disabled');
+    assert.deepEqual(watchedNodes, [], 'must not watch policy:swarm.pool.stopped while pools are disabled');
     assert.deepEqual(listCalls, [], 'must not call listAgents when live actorsQuery is complete');
 
-    // Enabling role pools lazily subscribes to state:human:owner:swarm.pool.stopped and refreshes on version bump.
+    // Enabling role pools lazily subscribes to policy:swarm.pool.stopped and refreshes on version bump.
     ctrl.recordRolePools({ enabled: true, pools: [] } as never);
     await flush();
-    assert.deepEqual(watchedNodes, ['state:human:owner:swarm.pool.stopped']);
+    assert.deepEqual(watchedNodes, ['policy:swarm.pool.stopped']);
     const poolsBefore = poolCalls;
     poolStopSig.value = { version: 2 };
     await flush();

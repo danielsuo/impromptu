@@ -7,13 +7,13 @@ use super::events::{AgentCommandError, AgentCommandNode, E_APPROVAL_REQUIRED};
 use super::helpers::PRIVILEGED_ROLE_TAGS;
 use super::orm::{ColSpec, ColType, Filter, OrderBy, RowData, SqlVal, TableQuery, TableSpec};
 use super::policy::{
-    PartyThresholds, PolicyRbacDoc, PolicyRole, ProtectedWritesRules, ScopeAclRule, POLICY_RBAC,
+    normalize_policy_rbac_body, PartyThresholds, PolicyRbacDoc, PolicyRole, ProtectedWritesRules,
+    ScopeAclRule, POLICY_RBAC,
 };
 use super::seam::{
-    is_multi_user_meta_body, is_multi_user_meta_node, member_tier_from_role_status,
-    owned_agent_namespace_owner, resolve_store_members_caller_auth, store_members_is_populated,
-    OneWayApprovalVerifier, StoreBackendExt, LEGACY_MULTI_USER_META_TAG, OWNER_HANDLE_DELIM,
-    STORE_MEMBERS_TABLE, STORE_META_NODE_ID,
+    inspect_sovereign_roster, member_tier_from_role_status, owned_agent_namespace_owner,
+    resolve_store_members_caller_auth, OneWayApprovalVerifier, SovereignRosterSummary,
+    StoreBackendExt, OWNER_HANDLE_DELIM, STORE_MEMBERS_TABLE,
 };
 use super::wire::{
     is_agent_principal, is_human_principal, is_store_principal, node_visibility_markers,
@@ -302,45 +302,6 @@ async fn state_get_typed<T: DeserializeOwned>(
         return Ok(None);
     };
     serde_json::from_value(val).map(Some).map_err(|e| format!("decode state '{key}': {e}"))
-}
-
-async fn fetch_live_node_json(
-    state: &Option<StateFn>,
-    id: &str,
-) -> Result<Option<Value>, String> {
-    let Some(sf) = state.as_ref() else {
-        return Ok(None);
-    };
-    let val = sf(format!("node:{id}")).await?;
-    Ok(val.filter(|n| n.get("deleted").and_then(Value::as_bool) != Some(true)))
-}
-
-/// Returns `true` when `backend` declares `MultiUser` via `store:meta` or holds at least one
-/// `store_members` row (DDL-free, `limit(1)`).
-// Phase 1b deletion.
-pub fn is_effective_multi_user_backend(backend: &dyn StoreBackend) -> Result<bool, String> {
-    let meta_mu = backend
-        .node_get(STORE_META_NODE_ID)?
-        .is_some_and(|n| is_multi_user_meta_node(&n));
-    Ok(meta_mu || store_members_is_populated(backend)?)
-}
-
-/// `O(1)` `StateFn` lookup checking whether `store:meta` declares a shared / `MultiUser` Store.
-// Phase 1b deletion.
-pub async fn is_multi_user_state(state: &Option<StateFn>) -> Result<bool, String> {
-    let Some(node) = fetch_live_node_json(state, STORE_META_NODE_ID).await? else {
-        return Ok(false);
-    };
-    let tag_mu = node
-        .get("tags")
-        .and_then(Value::as_array)
-        .is_some_and(|tags| {
-            tags.iter().any(|t| {
-                t.as_str()
-                    .is_some_and(|s| s.trim().eq_ignore_ascii_case(LEGACY_MULTI_USER_META_TAG))
-            })
-        });
-    Ok(node.get("body").is_some_and(is_multi_user_meta_body) || tag_mu)
 }
 
 fn direct_owned_by_from_edges(edges: &[Edge]) -> Option<String> {
@@ -1171,14 +1132,14 @@ pub fn approval_vote_node_id(approval_id: &str, voter: &str) -> String {
     format!("vote:{}:{}", approval_id.trim(), voter.trim().to_ascii_lowercase())
 }
 
-/// Strips `proposed_controller` (when present in `MultiUser` mode) from `candidates` and returns
+/// Strips `proposed_controller` (when `is_shared` is `true`) from `candidates` and returns
 /// deduplicated canonical lowercase `human:*` eligible approvers.
 pub fn compute_effective_eligible(
     candidates: &[String],
     proposed_controller: Option<&str>,
-    is_multi_user: bool,
+    is_shared: bool,
 ) -> Vec<String> {
-    let veto = is_multi_user
+    let veto = is_shared
         .then_some(proposed_controller)
         .flatten()
         .map(|s| s.trim().to_ascii_lowercase())
@@ -1474,20 +1435,20 @@ fn load_enabled_policy_rbac(
     else {
         return Ok(None);
     };
-    let mut rbac: PolicyRbacDoc = serde_json::from_value(rbac_node.body)
+    let mut body = rbac_node.body;
+    normalize_policy_rbac_body(&mut body).map_err(err_req)?;
+    let rbac: PolicyRbacDoc = serde_json::from_value(body)
         .map_err(|e| err_req(format!("invalid {POLICY_RBAC}: {e}")))?;
-    rbac.normalize_roster().map_err(err_req)?;
     Ok(rbac.enabled.then_some(rbac))
 }
 
 fn resolve_voter_role_and_active(
     backend: &dyn StoreBackend,
     voter: &str,
-    is_mu: bool,
 ) -> Result<(PolicyRole, bool), AgentCommandError> {
     let clean = voter.trim();
-    if !is_human_principal(clean) || (is_mu && clean.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL))
-    {
+    let is_def = clean.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL);
+    if !is_human_principal(clean) || (is_def && clean != DEFAULT_HUMAN_PRINCIPAL) {
         return Ok((PolicyRole::Guest, false));
     }
     let (voter_node, lower_node) = load_voter_nodes(backend, clean)?;
@@ -1505,13 +1466,17 @@ fn resolve_voter_role_and_active(
         {
             return Ok((PolicyRole::Guest, false));
         }
-        if let Some(roster) = rbac.effective_roster() {
-            return Ok(if roster.owners.iter().any(|o| o.trim().eq_ignore_ascii_case(clean)) {
+        if let Some(roster) = rbac.roster.as_ref() {
+            let matches_p = |raw: &str| {
+                let t = raw.trim();
+                if is_def { t == DEFAULT_HUMAN_PRINCIPAL } else { t.eq_ignore_ascii_case(clean) }
+            };
+            return Ok(if roster.owners.iter().any(|o| matches_p(o)) {
                 (PolicyRole::Owner, true)
             } else if let Some(role) = roster
                 .members
                 .iter()
-                .filter(|(k, _)| k.trim().eq_ignore_ascii_case(clean))
+                .filter(|(k, _)| matches_p(k))
                 .map(|(_, r)| *r)
                 .min()
             {
@@ -1525,7 +1490,7 @@ fn resolve_voter_role_and_active(
             });
         }
     }
-    if is_mu {
+    if !is_def {
         if let Some(n) = voter_node.as_ref() {
             if n.has_tag("role:owner") {
                 return Ok((PolicyRole::Owner, true));
@@ -1540,9 +1505,8 @@ fn resolve_voter_role_and_active(
                 return Ok((PolicyRole::Member, true));
             }
         }
-        return Ok((PolicyRole::Guest, false));
     }
-    Ok((PolicyRole::Owner, true))
+    Ok((PolicyRole::Guest, false))
 }
 
 fn push_active_candidate(
@@ -1554,7 +1518,7 @@ fn push_active_candidate(
 ) -> Result<(), AgentCommandError> {
     let lc = clean.to_ascii_lowercase();
     if !is_human_principal(&lc)
-        || lc.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+        || (lc == DEFAULT_HUMAN_PRINCIPAL && clean != DEFAULT_HUMAN_PRINCIPAL)
         || !seen.insert(lc.clone())
     {
         return Ok(());
@@ -1641,24 +1605,25 @@ fn collect_store_member_candidates(
 fn collect_default_candidates(
     backend: &dyn StoreBackend,
     min_role: PolicyRole,
-    is_mu: bool,
 ) -> Result<Vec<String>, AgentCommandError> {
-    if !is_mu {
-        return Ok(Vec::new());
-    }
     if let Some(members_out) = collect_store_member_candidates(backend, min_role)? {
         return Ok(members_out);
     }
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     if let Some(rbac) = load_enabled_policy_rbac(backend)? {
-        if let Some(roster) = rbac.effective_roster() {
+        if let Some(roster) = rbac.roster.as_ref() {
             for o in &roster.owners {
                 push_active_candidate(backend, o.trim(), &rbac.revoked_tags, &mut seen, &mut out)?;
             }
             let mut member_roles: BTreeMap<String, (PolicyRole, &str)> = BTreeMap::new();
             for (m, &r) in &roster.members {
                 let clean = m.trim();
+                if clean.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+                    && clean != DEFAULT_HUMAN_PRINCIPAL
+                {
+                    continue;
+                }
                 member_roles
                     .entry(clean.to_ascii_lowercase())
                     .and_modify(|(cur, _)| *cur = (*cur).min(r))
@@ -1845,8 +1810,15 @@ pub fn verify_one_way_approval_backend(
     let ref_node = backend
         .node_get(lookup_id)
         .map_err(|e| AgentCommandError::new(E_APPROVAL_REQUIRED, format!("approval lookup failed: {e}")))?;
-    let is_mu = is_effective_multi_user_backend(backend)
-        .map_err(|e| err_req(format!("tenancy lookup failed: {e}")))?;
+    let roster_summary = inspect_sovereign_roster(backend)
+        .map_err(|e| err_req(format!("roster lookup failed: {e}")))?;
+    let is_shared = match roster_summary {
+        SovereignRosterSummary::Multiple => true,
+        SovereignRosterSummary::Solo { .. } => false,
+        SovereignRosterSummary::Empty => load_enabled_policy_rbac(backend)?
+            .and_then(|r| r.roster)
+            .is_some_and(|r| r.is_shared()),
+    };
 
     let Some(anode) = ref_node else {
         if ref_is_store_node {
@@ -1876,8 +1848,7 @@ pub fn verify_one_way_approval_backend(
                 ),
             ));
         }
-        let (voter_role, voter_active) =
-            resolve_voter_role_and_active(backend, approved_by, is_mu)?;
+        let (voter_role, voter_active) = resolve_voter_role_and_active(backend, approved_by)?;
         if !voter_active || voter_role < PolicyRole::Owner {
             return Err(err_req(format!(
                 "approver '{approved_by}' is revoked or lacks role {}",
@@ -2067,11 +2038,11 @@ pub fn verify_one_way_approval_backend(
         let candidates = if !policy.candidate_approvers.is_empty() {
             policy.candidate_approvers.clone()
         } else {
-            collect_default_candidates(backend, policy.min_approver_role, is_mu)?
+            collect_default_candidates(backend, policy.min_approver_role)?
         };
         let effective_eligible =
-            compute_effective_eligible(&candidates, proposed_ctrl.as_deref(), is_mu);
-        let req_non_empty = is_mu
+            compute_effective_eligible(&candidates, proposed_ctrl.as_deref(), is_shared);
+        let req_non_empty = is_shared
             || !candidates.is_empty()
             || proposed_ctrl.is_some()
             || policy.rule != ApprovalRule::First
@@ -2090,19 +2061,19 @@ pub fn verify_one_way_approval_backend(
             policy: &policy,
             effective_eligible: &effective_eligible,
             proposed_ctrl: proposed_ctrl.as_deref(),
-            is_mu,
+            is_shared,
             req_non_empty,
         })?;
         return verify_command_pre_claim_provenance(backend, cmd, None);
     }
 
     let req_quorum = policy.quorum_count.unwrap_or(1).max(1);
-    if is_mu && proposed_ctrl.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(approved_by)) {
+    if is_shared && proposed_ctrl.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(approved_by)) {
         return Err(err_req(format!(
             "no independent eligible approver after controller self-approval veto ('{approved_by}')"
         )));
     }
-    let (voter_role, voter_active) = resolve_voter_role_and_active(backend, approved_by, is_mu)?;
+    let (voter_role, voter_active) = resolve_voter_role_and_active(backend, approved_by)?;
     if !voter_active || voter_role < policy.min_approver_role {
         return Err(err_req(format!(
             "approver '{approved_by}' is revoked or lacks role {}",
@@ -2144,12 +2115,12 @@ pub fn verify_one_way_approval_backend(
                     ev.actor
                 )));
             }
-            if is_mu && proposed_ctrl.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&actor)) {
+            if is_shared && proposed_ctrl.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&actor)) {
                 return Err(err_req(format!(
                     "controller self-approval veto for '{actor}' on '{lookup_id}'"
                 )));
             }
-            let (r, act) = resolve_voter_role_and_active(backend, raw_actor, is_mu)?;
+            let (r, act) = resolve_voter_role_and_active(backend, raw_actor)?;
             if !act || r < policy.min_approver_role {
                 return Err(err_req(format!(
                     "approver '{actor}' is revoked or lacks role {}",
@@ -2203,7 +2174,7 @@ struct QuorumVoteCheckCtx<'a> {
     policy: &'a ApprovalPolicy,
     effective_eligible: &'a [String],
     proposed_ctrl: Option<&'a str>,
-    is_mu: bool,
+    is_shared: bool,
     req_non_empty: bool,
 }
 
@@ -2217,7 +2188,7 @@ fn verify_quorum_vote_nodes(q: QuorumVoteCheckCtx<'_>) -> Result<(), AgentComman
         policy,
         effective_eligible,
         proposed_ctrl,
-        is_mu,
+        is_shared,
         req_non_empty,
     } = q;
     if !is_human_principal(&anode.owner) && !anode.has_tag("inbox") {
@@ -2247,7 +2218,7 @@ fn verify_quorum_vote_nodes(q: QuorumVoteCheckCtx<'_>) -> Result<(), AgentComman
     let mut rejects = Vec::new();
 
     for voter in voters {
-        if is_mu && proposed_ctrl.is_some_and(|c| c.eq_ignore_ascii_case(&voter)) {
+        if is_shared && proposed_ctrl.is_some_and(|c| c.eq_ignore_ascii_case(&voter)) {
             continue;
         }
         if !effective_eligible.is_empty()
@@ -2292,7 +2263,7 @@ fn verify_quorum_vote_nodes(q: QuorumVoteCheckCtx<'_>) -> Result<(), AgentComman
         if body.op.trim() != cmd.op || !body.params_sha256.trim().eq_ignore_ascii_case(actual_sha) {
             return Err(err_req(format!("vote node '{vote_id}' op/params_sha256 mismatch")));
         }
-        let (role, active) = resolve_voter_role_and_active(backend, vn.owner.trim(), is_mu)?;
+        let (role, active) = resolve_voter_role_and_active(backend, vn.owner.trim())?;
         if !active || role < policy.min_approver_role {
             return Err(err_req(format!(
                 "voter '{voter}' on '{vote_id}' is inactive or lacks role {}",

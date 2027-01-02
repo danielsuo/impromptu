@@ -11,7 +11,7 @@ use crate::rbac::commit_checks::{encode_query_component, human_review_actor_allo
 use crate::rbac::inbox_guard::{
     read_state_node, resolve_decision_quorum_vote, validate_inbox_commit_ops, DecisionQuorumVoteReq,
 };
-use crate::rbac::{resolve_store_tenancy, TenancyMode};
+use crate::rbac::{resolve_store_tenancy, StoreRoster};
 use impromptu_core::state::{
     canonical_caller_principal, epoch_now_ms, is_human_principal, normalize_tag, normalize_tags,
     validate_non_empty, ActorHandleKind, Caller, CommitError, CommitMeta, CommitOp, CommitPrivilege,
@@ -19,7 +19,7 @@ use impromptu_core::state::{
     EdgeSchema, GraphSchemaProvider, GraphSchemaRegistry, GraphSchemaSink, Handle, Node, NodeKind,
     NodeQuery, NodeSchema, PipelineFut, Precondition, StoreAfterCommit, StoreBackend,
     StoreBackendExt, StoreEvent, TypedEdge, TypedNode, DEFAULT_HUMAN_PRINCIPAL,
-    EVENT_STORE_COMMIT_AFTER, PERMISSION_DENIED_PREFIX, STORE_PRINCIPAL, is_multi_user_backend,
+    EVENT_STORE_COMMIT_AFTER, PERMISSION_DENIED_PREFIX, STORE_PRINCIPAL,
     next_numbered_id, register_typed_edge_into, register_typed_node_into,
 };
 use impromptu_core::{Context, Func, Input, Output, Plugin, StateFn};
@@ -1008,7 +1008,7 @@ pub struct InboxResponderScope<'a> {
     /// Canonical human/role wait targets projected by the caller (e.g. from Swarm wait tags).
     pub wait_targets: &'a [String],
     /// Active Store tenancy used to authorize explicit Store `Owner` overrides.
-    pub tenancy: Option<&'a TenancyMode>,
+    pub tenancy: Option<&'a StoreRoster>,
     /// Explicit Store `Owner` override flag; when authorized, records `overridden_target`.
     pub override_target: bool,
 }
@@ -1057,13 +1057,12 @@ impl CollectedHumanTargets {
 struct InboxCallerAuth {
     is_owner: bool,
     is_admin: bool,
-    multi_user: bool,
 }
 
 fn caller_owner_admin_flags(
     store: &dyn StoreBackend,
     caller: &str,
-    tenancy: Option<&TenancyMode>,
+    tenancy: Option<&StoreRoster>,
 ) -> Result<InboxCallerAuth, String> {
     let p = caller.trim();
     let actor_node = store.node_get(p)?.filter(|n| !n.deleted);
@@ -1073,8 +1072,8 @@ fn caller_owner_admin_flags(
         ));
     }
     let resolved = resolve_store_tenancy(store, tenancy)?;
-    if let Some(t @ TenancyMode::MultiUser { .. }) = resolved.as_ref() {
-        if p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+    if let Some(t) = resolved.as_ref() {
+        if (p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) && p != DEFAULT_HUMAN_PRINCIPAL)
             || !tenancy_has_human_member_or_above(t, p)
         {
             return Err(format!(
@@ -1084,45 +1083,22 @@ fn caller_owner_admin_flags(
         return Ok(InboxCallerAuth {
             is_owner: tenancy_has_human_owner(t, p),
             is_admin: tenancy_has_human_admin(t, p),
-            multi_user: true,
         });
     }
     let node_owner = actor_node.as_ref().is_some_and(|n| n.has_tag("role:owner"));
     let node_admin = actor_node.as_ref().is_some_and(|n| n.has_tag("role:admin"));
-    if is_multi_user_backend(store)? {
-        if p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
-            || (!node_owner
-                && !node_admin
-                && actor_node.as_ref().is_some_and(|n| n.has_tag("role:guest")))
-        {
-            return Err(format!(
-                "{PERMISSION_DENIED_PREFIX}caller '{p}' is not an active non-guest store member"
-            ));
-        }
-        return Ok(InboxCallerAuth {
-            is_owner: node_owner,
-            is_admin: node_admin,
-            multi_user: true,
-        });
-    }
-    if let Some(t) = resolved.as_ref() {
-        return Ok(InboxCallerAuth {
-            is_owner: tenancy_has_human_owner(t, p),
-            is_admin: tenancy_has_human_admin(t, p),
-            multi_user: false,
-        });
-    }
-    if node_owner || node_admin {
-        return Ok(InboxCallerAuth {
-            is_owner: node_owner,
-            is_admin: node_admin,
-            multi_user: false,
-        });
+    if p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+        || (!node_owner
+            && !node_admin
+            && actor_node.as_ref().is_some_and(|n| n.has_tag("role:guest")))
+    {
+        return Err(format!(
+            "{PERMISSION_DENIED_PREFIX}caller '{p}' is not an active non-guest store member"
+        ));
     }
     Ok(InboxCallerAuth {
-        is_owner: p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL),
-        is_admin: false,
-        multi_user: false,
+        is_owner: node_owner,
+        is_admin: node_admin,
     })
 }
 
@@ -1173,7 +1149,7 @@ fn check_inbox_target_responder_with_auth(
     };
     // Keep the Owner-only check after target matching and free of trigger details so
     // untargeted or non-Owner callers never learn whether a card is a computer approval.
-    if auth.multi_user && !auth.is_owner && is_computer_approval_inbox_body(&node.body) {
+    if !auth.is_owner && is_computer_approval_inbox_body(&node.body) {
         return Err(format!(
             "{PERMISSION_DENIED_PREFIX}caller '{caller_trim}' cannot resolve inbox item '{}' (requires active Store Owner)",
             node.id
@@ -1384,8 +1360,7 @@ pub fn resolve_decision_inbox_node_scoped(
     // approvals (including empty-roster store:meta Stores without a CommitAuthResolver);
     // Store::commit_with_meta clamps downward against any tighter default CommitMeta and
     // preserves any pre-set initiating_principal.
-    let meta = if auth.multi_user
-        && auth.is_owner
+    let meta = if auth.is_owner
         && is_computer_approval_inbox_body(&node.body)
         && crate::rbac::members::is_store_owner_caller(store, &caller.principal)?
     {
@@ -2338,11 +2313,11 @@ fn pending_review_request_inbox(node: &Node) -> Option<InboxNode> {
 /// `store.commit.before` hooks.
 #[derive(Clone, Debug, Default)]
 pub struct InboxResponseValidator {
-    tenancy: Option<TenancyMode>,
+    tenancy: Option<StoreRoster>,
 }
 
 impl InboxResponseValidator {
-    pub fn new(tenancy: Option<TenancyMode>) -> Self {
+    pub fn new(tenancy: Option<StoreRoster>) -> Self {
         Self { tenancy }
     }
 }

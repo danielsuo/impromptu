@@ -9,9 +9,9 @@ use crate::backend::{
     next_node_id, node_put_event_payload, node_tags_delta_payload as node_tags_event_payload,
     normalize_edge_kinds, normalize_filter_tags as normalize_tag_filter, normalize_tag,
     normalize_tags, op_lease_expires_at, opt_trimmed, resolve_op_status, table_event_payload,
-    table_event_target, validate_boot_id, validate_caller_principal, validate_client_op_id,
+    table_event_target, validate_boot_id, validate_client_op_id,
     validate_commit_inputs,
-    validate_edge_kind, validate_id, validate_lease_fence_args, validate_multi_user_commit,
+    validate_commit_actors, validate_edge_kind, validate_id, validate_lease_fence_args,
     validate_noncore_table, validate_page_cursor, validate_request_hash,
     validate_sibling_filename, validate_snapshot_reads, validate_table_revs_request,
     verify_lease_fence, ClockFn,
@@ -1498,7 +1498,89 @@ fn migrate_v4_sync_and_dedupe(
         )?;
     }
     migrate_tenancy_v1_tx(&tx, had_existing_uid, now_ms)?;
+    migrate_store_wide_state_v1_tx(&tx, had_existing_uid, now_ms)?;
     tx.commit()
+}
+
+/// Strips legacy tenancy fields/tags from `store:meta` (returning whether it
+/// carried any legacy shared marker) and normalizes `policy:rbac` in place
+/// (returning the solo seed-owner candidate computed before normalization).
+fn strip_legacy_tenancy_nodes_tx(
+    tx: &Transaction<'_>,
+    now_ms: i64,
+) -> rusqlite::Result<(bool, Option<String>)> {
+    use crate::backend::{
+        has_legacy_shared_store_meta, strip_legacy_store_meta_tenancy, LEGACY_MULTI_USER_META_TAG,
+    };
+    use impromptu_core::state::{
+        normalize_policy_rbac_body, resolve_solo_seed_owner_from_rbac, POLICY_RBAC,
+    };
+    let meta_id = crate::policy::STORE_META_NODE_ID;
+    let meta_row: Option<(String, String)> = tx
+        .query_row(
+            "SELECT tags, body FROM nodes WHERE id = ?1 AND deleted = 0",
+            params![meta_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let mut was_shared = false;
+    if let Some((tags_raw, body_raw)) = meta_row {
+        let mut tags: Vec<String> = sq_row(
+            serde_json::from_str(&tags_raw)
+                .map_err(|e| format!("invalid {meta_id} tags JSON: {e}")),
+        )?;
+        let mut body: Value = sq_row(
+            serde_json::from_str(&body_raw).map_err(|e| format!("invalid {meta_id} JSON: {e}")),
+        )?;
+        was_shared = has_legacy_shared_store_meta(&body, &tags);
+        if strip_legacy_store_meta_tenancy(&mut body, &mut tags) {
+            let tags_json = sq_row(
+                serde_json::to_string(&tags)
+                    .map_err(|e| format!("encode {meta_id} tags JSON: {e}")),
+            )?;
+            let body_json = sq_row(
+                serde_json::to_string(&body).map_err(|e| format!("encode {meta_id} JSON: {e}")),
+            )?;
+            tx.execute(
+                "UPDATE nodes SET tags = ?1, body = ?2, version = version + 1, updated_at = ?3 \
+                 WHERE id = ?4",
+                params![tags_json, body_json, now_ms, meta_id],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM node_tag_index WHERE node_id = ?1 AND lower(trim(tag)) = ?2",
+            params![meta_id, LEGACY_MULTI_USER_META_TAG],
+        )?;
+    }
+
+    let rbac_raw: Option<String> = tx
+        .query_row(
+            "SELECT body FROM nodes WHERE id = ?1 AND deleted = 0",
+            params![POLICY_RBAC],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let seed_owner = if let Some(raw) = rbac_raw {
+        let mut rbac_body: Value = sq_row(
+            serde_json::from_str(&raw).map_err(|e| format!("invalid {POLICY_RBAC} JSON: {e}")),
+        )?;
+        let owner = resolve_solo_seed_owner_from_rbac(Some(&rbac_body));
+        if sq_row(normalize_policy_rbac_body(&mut rbac_body))? {
+            let body_json = sq_row(
+                serde_json::to_string(&rbac_body)
+                    .map_err(|e| format!("encode {POLICY_RBAC} JSON: {e}")),
+            )?;
+            tx.execute(
+                "UPDATE nodes SET body = ?1, version = version + 1, updated_at = ?2 \
+                 WHERE id = ?3",
+                params![body_json, now_ms, POLICY_RBAC],
+            )?;
+        }
+        owner
+    } else {
+        resolve_solo_seed_owner_from_rbac(None)
+    };
+    Ok((was_shared, seed_owner))
 }
 
 /// One-shot, idempotent ADR 0001 Phase 1 tenancy migration executed atomically
@@ -1507,7 +1589,7 @@ fn migrate_v4_sync_and_dedupe(
 /// - Fresh stores record the marker and stay `S = 0` (`schema_version` unchanged).
 /// - Existing stores strip all 5 legacy `store:meta` tenancy encodings (body keys
 ///   `profile`, `tenancy`, `multi_user` and tag `mode:multi-user`), normalize
-///   `policy:rbac` (`enforce_owner_only_in_multi_user` stripped, `tenancy` ->
+///   `policy:rbac` (legacy owner-only flag stripped, `tenancy` ->
 ///   `roster`), and seed an explicit `active` `owner` row in `store_members`
 ///   strictly when `store_members` is absent/empty and the store carried no
 ///   legacy shared marker (never auto-seeding populated or previously-shared
@@ -1518,12 +1600,8 @@ fn migrate_tenancy_v1_tx(
     now_ms: i64,
 ) -> rusqlite::Result<()> {
     use crate::backend::{
-        canonical_store_members_table_spec, has_legacy_multi_user_meta_tag,
-        strip_legacy_store_meta_tenancy, LEGACY_MULTI_USER_META_TAG, STORE_MEMBERS_TABLE,
-        TENANCY_MIGRATION_VERSION_KEY, TENANCY_MIGRATION_VERSION_V1,
-    };
-    use impromptu_core::state::{
-        normalize_policy_rbac_body, resolve_solo_seed_owner_from_rbac, POLICY_RBAC,
+        canonical_store_members_table_spec, STORE_MEMBERS_TABLE, TENANCY_MIGRATION_VERSION_KEY,
+        TENANCY_MIGRATION_VERSION_V1,
     };
 
     let marker: Option<String> = tx
@@ -1553,75 +1631,7 @@ fn migrate_tenancy_v1_tx(
         || table_non_empty("SELECT EXISTS(SELECT 1 FROM edges)")?;
 
     if is_existing {
-        let meta_id = crate::policy::STORE_META_NODE_ID;
-        let meta_row: Option<(String, String)> = tx
-            .query_row(
-                "SELECT tags, body FROM nodes WHERE id = ?1 AND deleted = 0",
-                params![meta_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let mut was_shared = false;
-        if let Some((tags_raw, body_raw)) = meta_row {
-            let mut tags: Vec<String> = sq_row(
-                serde_json::from_str(&tags_raw)
-                    .map_err(|e| format!("invalid {meta_id} tags JSON: {e}")),
-            )?;
-            let mut body: Value = sq_row(
-                serde_json::from_str(&body_raw)
-                    .map_err(|e| format!("invalid {meta_id} JSON: {e}")),
-            )?;
-            was_shared = crate::policy::is_multi_user_meta_body(&body)
-                || has_legacy_multi_user_meta_tag(&tags);
-            if strip_legacy_store_meta_tenancy(&mut body, &mut tags) {
-                let tags_json = sq_row(
-                    serde_json::to_string(&tags)
-                        .map_err(|e| format!("encode {meta_id} tags JSON: {e}")),
-                )?;
-                let body_json = sq_row(
-                    serde_json::to_string(&body)
-                        .map_err(|e| format!("encode {meta_id} JSON: {e}")),
-                )?;
-                tx.execute(
-                    "UPDATE nodes SET tags = ?1, body = ?2, version = version + 1, updated_at = ?3 \
-                     WHERE id = ?4",
-                    params![tags_json, body_json, now_ms, meta_id],
-                )?;
-            }
-            tx.execute(
-                "DELETE FROM node_tag_index WHERE node_id = ?1 AND lower(trim(tag)) = ?2",
-                params![meta_id, LEGACY_MULTI_USER_META_TAG],
-            )?;
-        }
-
-        let rbac_raw: Option<String> = tx
-            .query_row(
-                "SELECT body FROM nodes WHERE id = ?1 AND deleted = 0",
-                params![POLICY_RBAC],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let seed_owner = if let Some(raw) = rbac_raw {
-            let mut rbac_body: Value = sq_row(
-                serde_json::from_str(&raw)
-                    .map_err(|e| format!("invalid {POLICY_RBAC} JSON: {e}")),
-            )?;
-            let owner = resolve_solo_seed_owner_from_rbac(Some(&rbac_body));
-            if sq_row(normalize_policy_rbac_body(&mut rbac_body))? {
-                let body_json = sq_row(
-                    serde_json::to_string(&rbac_body)
-                        .map_err(|e| format!("encode {POLICY_RBAC} JSON: {e}")),
-                )?;
-                tx.execute(
-                    "UPDATE nodes SET body = ?1, version = version + 1, updated_at = ?2 \
-                     WHERE id = ?3",
-                    params![body_json, now_ms, POLICY_RBAC],
-                )?;
-            }
-            owner
-        } else {
-            resolve_solo_seed_owner_from_rbac(None)
-        };
+        let (was_shared, seed_owner) = strip_legacy_tenancy_nodes_tx(tx, now_ms)?;
 
         let members_populated =
             has_store_members && table_non_empty("SELECT EXISTS(SELECT 1 FROM store_members)")?;
@@ -1650,6 +1660,151 @@ fn migrate_tenancy_v1_tx(
         "INSERT INTO store_meta (key, value) VALUES (?1, ?2) \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![TENANCY_MIGRATION_VERSION_KEY, TENANCY_MIGRATION_VERSION_V1],
+    )?;
+    Ok(())
+}
+
+/// One-shot, idempotent ADR 0001 §5.4 migration of the six store-wide
+/// `state:human:owner:*` operational keys (plus a final `store:meta`/`policy:rbac`
+/// strip for stores that already ran Phase 1a, without ever auto-seeding `store_members`).
+fn migrate_store_wide_state_v1_tx(
+    tx: &Transaction<'_>,
+    had_existing_uid: bool,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    use crate::backend::{
+        merge_legacy_store_wide_state, LegacyStateKeyMerge, LEGACY_STORE_WIDE_STATE_KEYS,
+        STORE_WIDE_STATE_MIGRATION_VERSION_KEY, STORE_WIDE_STATE_MIGRATION_VERSION_V1,
+    };
+
+    let marker: Option<String> = tx
+        .query_row(
+            "SELECT value FROM store_meta WHERE key = ?1",
+            params![STORE_WIDE_STATE_MIGRATION_VERSION_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(ver) = marker {
+        if ver.trim() == STORE_WIDE_STATE_MIGRATION_VERSION_V1 {
+            return Ok(());
+        }
+        return sq_row(Err(format!(
+            "unsupported store_meta.{STORE_WIDE_STATE_MIGRATION_VERSION_KEY} '{ver}'"
+        )));
+    }
+
+    let has_nodes = had_existing_uid
+        || tx.query_row("SELECT EXISTS(SELECT 1 FROM nodes)", [], |r| r.get::<_, i64>(0))? != 0;
+    if has_nodes {
+        let _ = strip_legacy_tenancy_nodes_tx(tx, now_ms)?;
+        for entry in LEGACY_STORE_WIDE_STATE_KEYS {
+            let legacy_row: Option<(String, String, i64)> = tx
+                .query_row(
+                    "SELECT tags, body, updated_at FROM nodes WHERE id = ?1 AND deleted = 0",
+                    params![entry.legacy_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((legacy_tags_raw, legacy_body_raw, legacy_updated_at)) = legacy_row else {
+                continue;
+            };
+            let legacy_body: Value = sq_row(
+                serde_json::from_str(&legacy_body_raw)
+                    .map_err(|e| format!("invalid {} JSON: {e}", entry.legacy_id)),
+            )?;
+            let target_row: Option<(String, i64, i64)> = tx
+                .query_row(
+                    "SELECT body, updated_at, deleted FROM nodes WHERE id = ?1",
+                    params![entry.target_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let target_live = match &target_row {
+                Some((raw, ts, 0)) => {
+                    let parsed: Value = sq_row(
+                        serde_json::from_str(raw)
+                            .map_err(|e| format!("invalid {} JSON: {e}", entry.target_id)),
+                    )?;
+                    Some((parsed, *ts))
+                }
+                _ => None,
+            };
+            if let Some(new_body) = sq_row(merge_legacy_store_wide_state(
+                entry.merge,
+                &legacy_body,
+                legacy_updated_at,
+                target_live.as_ref().map(|(b, ts)| (b, *ts)),
+            ))? {
+                let body_json = sq_row(
+                    serde_json::to_string(&new_body)
+                        .map_err(|e| format!("encode {} JSON: {e}", entry.target_id)),
+                )?;
+                let target_ts = now_ms.max(legacy_updated_at);
+                if target_live.is_some() {
+                    tx.execute(
+                        "UPDATE nodes SET body = ?1, version = version + 1, updated_at = ?2 \
+                         WHERE id = ?3",
+                        params![body_json, target_ts, entry.target_id],
+                    )?;
+                } else {
+                    let tags: Vec<String> = if entry.merge == LegacyStateKeyMerge::NewerNonEmpty {
+                        let parsed: Vec<String> = sq_row(
+                            serde_json::from_str(&legacy_tags_raw)
+                                .map_err(|e| format!("invalid {} tags JSON: {e}", entry.legacy_id)),
+                        )?;
+                        if parsed.is_empty() {
+                            vec![entry.target_tag.to_string()]
+                        } else {
+                            parsed
+                        }
+                    } else {
+                        vec![entry.target_tag.to_string()]
+                    };
+                    let tags_json = sq_row(
+                        serde_json::to_string(&tags)
+                            .map_err(|e| format!("encode {} tags JSON: {e}", entry.target_id)),
+                    )?;
+                    if target_row.is_some() {
+                        tx.execute(
+                            "UPDATE nodes SET tags = ?1, owner = ?2, body = ?3, \
+                             version = version + 1, updated_at = ?4, deleted = 0 WHERE id = ?5",
+                            params![tags_json, STORE_PRINCIPAL, body_json, target_ts, entry.target_id],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "INSERT INTO nodes (id, tags, owner, body, version, updated_at, deleted) \
+                             VALUES (?1, ?2, ?3, ?4, 1, ?5, 0)",
+                            params![entry.target_id, tags_json, STORE_PRINCIPAL, body_json, target_ts],
+                        )?;
+                    }
+                    tx.execute(
+                        "DELETE FROM node_tag_index WHERE node_id = ?1",
+                        params![entry.target_id],
+                    )?;
+                    for tag in &tags {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO node_tag_index (tag, node_id, source, created_at) \
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![tag, entry.target_id, STORE_PRINCIPAL, target_ts],
+                        )?;
+                    }
+                }
+            }
+            tx.execute(
+                "UPDATE nodes SET deleted = 1, version = version + 1, updated_at = ?1 WHERE id = ?2",
+                params![now_ms, entry.legacy_id],
+            )?;
+            tx.execute(
+                "DELETE FROM node_tag_index WHERE node_id = ?1",
+                params![entry.legacy_id],
+            )?;
+        }
+    }
+
+    tx.execute(
+        "INSERT INTO store_meta (key, value) VALUES (?1, ?2) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![STORE_WIDE_STATE_MIGRATION_VERSION_KEY, STORE_WIDE_STATE_MIGRATION_VERSION_V1],
     )?;
     Ok(())
 }
@@ -2146,36 +2301,6 @@ impl SqliteBackend {
     pub fn with_dedupe_limits(self, limits: OpDedupeLimits) -> Self {
         self.set_dedupe_limits(limits);
         self
-    }
-    fn is_store_meta_multi_user_conn(conn: &Connection) -> Result<bool, String> {
-        let raw: Option<(String, String)> = conn
-            .query_row(
-                "SELECT body, tags FROM nodes WHERE id = ?1 AND deleted = 0",
-                params![crate::policy::STORE_META_NODE_ID],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(sq("read store:meta"))?;
-        match raw {
-            Some((body_s, tags_s)) => {
-                let v: Value = serde_json::from_str(&body_s).map_err(|e| {
-                    format!("invalid {} JSON: {e}", crate::policy::STORE_META_NODE_ID)
-                })?;
-                let tags: Vec<String> = serde_json::from_str(&tags_s).map_err(|e| {
-                    format!("invalid {} tags JSON: {e}", crate::policy::STORE_META_NODE_ID)
-                })?;
-                Ok(crate::policy::is_multi_user_meta_body(&v)
-                    || crate::backend::has_legacy_multi_user_meta_tag(&tags))
-            }
-            None => Ok(false),
-        }
-    }
-    fn is_store_meta_multi_user(&self) -> Result<bool, CommitError> {
-        retry_sqlite_busy(|| {
-            let conn = lock_or_recover(&self.conn);
-            Self::is_store_meta_multi_user_conn(&conn)
-        })
-        .map_err(CommitError::Backend)
     }
     pub fn set_dedupe_limits(&self, limits: OpDedupeLimits) {
         *rw_write(&self.dedupe_limits) = limits;
@@ -3257,15 +3382,8 @@ impl StoreBackend for SqliteBackend {
         Ok(())
     }
     fn commit(&self, pre: &[Precondition], ops: &[CommitOp]) -> Result<CommitResult, CommitError> {
-        match validate_multi_user_commit(None, ops) {
-            Ok(()) => self.commit_with_meta(STORE_PRINCIPAL, pre, ops, &CommitMeta::default()),
-            Err(err) => self
-                .commit_with_meta(DEFAULT_HUMAN_PRINCIPAL, pre, ops, &CommitMeta::default())
-                .map_err(|e| match e {
-                    CommitError::PermissionDenied(_) => err,
-                    other => other,
-                }),
-        }
+        validate_commit_actors(None, ops)?;
+        self.commit_with_meta(STORE_PRINCIPAL, pre, ops, &CommitMeta::default())
     }
     fn commit_with_meta(
         &self,
@@ -3275,45 +3393,21 @@ impl StoreBackend for SqliteBackend {
         meta: &CommitMeta,
     ) -> Result<CommitResult, CommitError> {
         self.check_writable("commit").map_err(CommitError::Backend)?;
-        let strict_err = validate_multi_user_commit(Some(caller), ops).err();
-        if let Err(err @ CommitError::PermissionDenied(_)) =
-            validate_caller_principal("caller", caller)
-        {
-            if let Some(mu_err) = strict_err {
-                if self.is_store_meta_multi_user()? {
-                    return Err(mu_err);
-                }
+        validate_commit_actors(Some(caller), ops)?;
+        let dedupe_key = match meta.client_op_id.as_deref() {
+            Some(raw_id) => {
+                let caller_clean =
+                    validate_id("caller", caller).map_err(CommitError::Validation)?;
+                let op_id = validate_client_op_id(raw_id).map_err(CommitError::Validation)?;
+                let req_hash = match meta.request_hash.as_deref() {
+                    Some(h) => validate_request_hash(h).map_err(CommitError::Validation)?,
+                    None => compute_commit_request_hash(pre, ops, None),
+                };
+                Some((caller_clean.to_owned(), op_id, req_hash))
             }
-            return Err(err);
-        }
-        let dedupe_key = (|| {
-            let dk = match meta.client_op_id.as_deref() {
-                Some(raw_id) => {
-                    let caller_clean =
-                        validate_id("caller", caller).map_err(CommitError::Validation)?;
-                    let op_id = validate_client_op_id(raw_id).map_err(CommitError::Validation)?;
-                    let req_hash = match meta.request_hash.as_deref() {
-                        Some(h) => validate_request_hash(h).map_err(CommitError::Validation)?,
-                        None => compute_commit_request_hash(pre, ops, None),
-                    };
-                    Some((caller_clean.to_owned(), op_id, req_hash))
-                }
-                None => None,
-            };
-            validate_commit_inputs(pre, ops)?;
-            Ok(dk)
-        })();
-        let dedupe_key = match dedupe_key {
-            Ok(dk) => dk,
-            Err(val_err) => {
-                if let Some(err) = strict_err {
-                    if self.is_store_meta_multi_user()? {
-                        return Err(err);
-                    }
-                }
-                return Err(val_err);
-            }
+            None => None,
         };
+        validate_commit_inputs(pre, ops)?;
         let tables = self.tables_snapshot();
         let limits = *rw_read(&self.dedupe_limits);
         let now = (self.clock)();
@@ -3323,11 +3417,6 @@ impl StoreBackend for SqliteBackend {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(csq("tx"))?;
-                if let Some(ref err) = strict_err {
-                    if Self::is_store_meta_multi_user_conn(&tx).map_err(CommitError::Backend)? {
-                        return Err(err.clone());
-                    }
-                }
                 if let Some((ref c_id, ref op_id, ref req_hash)) = dedupe_key {
                     if let Some(existing) =
                         load_op_dedupe_row(&tx, c_id, op_id).map_err(CommitError::Backend)?
@@ -3343,7 +3432,7 @@ impl StoreBackend for SqliteBackend {
                     now,
                     tables: &tables,
                     client_op_id: dedupe_key.as_ref().map(|(_, op_id, _)| op_id.as_str()),
-                    fallback_caller: crate::backend::effective_fallback_caller(caller),
+                    fallback_caller: caller,
                 };
                 let mut r = CommitResult::default();
                 for op in ops {
@@ -5515,7 +5604,7 @@ mod tests {
             assert!(body.get("tenancy").is_none(), "{body}");
             assert_eq!(body["roster"]["owners"], json!(["human:alice"]));
             let parsed: PolicyRbacDoc = serde_json::from_value(body).unwrap();
-            assert!(parsed.effective_roster().unwrap().is_owner("human:alice"));
+            assert!(parsed.roster.as_ref().unwrap().is_owner("human:alice"));
         }
 
         // 6. Unsupported future migration marker fails closed.
@@ -5531,5 +5620,236 @@ mod tests {
             .err()
             .expect("unsupported tenancy_migration_version must fail closed");
         assert!(err.contains(TENANCY_MIGRATION_VERSION_KEY), "{err}");
+    }
+
+    #[test]
+    fn migrate_store_wide_state_v1_merges_latches_fail_safe_and_is_idempotent() {
+        use crate::backend::{
+            LEGACY_STORE_WIDE_STATE_KEYS, STORE_WIDE_STATE_MIGRATION_VERSION_KEY,
+            STORE_WIDE_STATE_MIGRATION_VERSION_V1,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("latches.db");
+        {
+            let _be = SqliteBackend::open(&path).unwrap();
+        }
+        let insert_node = |c: &Connection, id: &str, tags: &[&str], body: Value, ts: i64| {
+            c.execute(
+                "INSERT INTO nodes (id, tags, owner, body, version, updated_at, deleted)                  VALUES (?1, ?2, ?3, ?4, 1, ?5, 0)",
+                params![
+                    id,
+                    serde_json::to_string(tags).unwrap(),
+                    STORE_PRINCIPAL,
+                    serde_json::to_string(&body).unwrap(),
+                    ts,
+                ],
+            )
+            .unwrap();
+            for tag in tags {
+                c.execute(
+                    "INSERT INTO node_tag_index (tag, node_id, source, created_at)                      VALUES (?1, ?2, ?3, ?4)",
+                    params![tag, id, STORE_PRINCIPAL, ts],
+                )
+                .unwrap();
+            }
+        };
+
+        {
+            let c = Connection::open(&path).unwrap();
+            // 1. PauseOr: older paused legacy MUST override newer unpaused target (and strip reset_circuit).
+            insert_node(
+                &c,
+                "state:human:owner:swarm.task_dispatch.pause",
+                &["state"],
+                json!({ "paused": true, "reason": "incident", "reset_circuit": true }),
+                100,
+            );
+            insert_node(
+                &c,
+                "policy:swarm.task_dispatch.pause",
+                &["kind:policy"],
+                json!({ "paused": false, "reason": "stale-resume" }),
+                500,
+            );
+            // 2. PoolStoppedUnion: unions stopped roles (picking newer stopped_at_ms on overlap) + deleted_legacy.
+            insert_node(
+                &c,
+                "state:human:owner:swarm.pool.stopped",
+                &["state"],
+                json!({
+                    "stopped": {
+                        "worker": { "stopped_at_ms": 100, "by": "legacy" },
+                        "reviewer": { "stopped_at_ms": 900, "by": "legacy-newer" }
+                    },
+                    "deleted_legacy": ["old-a"]
+                }),
+                100,
+            );
+            insert_node(
+                &c,
+                "policy:swarm.pool.stopped",
+                &["kind:policy"],
+                json!({
+                    "stopped": {
+                        "reviewer": { "stopped_at_ms": 200, "by": "target-older" },
+                        "shepherd": { "stopped_at_ms": 300, "by": "target" }
+                    },
+                    "deleted_legacy": ["old-b", "old-a"]
+                }),
+                500,
+            );
+            // 3-6. NewerNonEmpty across remaining 4 operational keys.
+            insert_node(
+                &c,
+                "state:human:owner:swarm.task_dispatch.state",
+                &["state"],
+                json!({ "cursor": 42 }),
+                300,
+            );
+            insert_node(
+                &c,
+                "state:store:swarm.task_dispatch.state",
+                &["state"],
+                json!({}),
+                900,
+            );
+            insert_node(
+                &c,
+                "state:human:owner:flywheel.merge_train.state",
+                &["state", "flywheel"],
+                json!({ "next_batch_seq": 7 }),
+                200,
+            );
+            insert_node(
+                &c,
+                "state:human:owner:flywheel.promote_train.state",
+                &["state"],
+                json!({ "last_promoted_rev": 10 }),
+                100,
+            );
+            insert_node(
+                &c,
+                "state:store:flywheel.promote_train.state",
+                &["state"],
+                json!({ "last_promoted_rev": 25 }),
+                400,
+            );
+            insert_node(
+                &c,
+                "state:human:owner:flywheel.ui_lane.state",
+                &["state"],
+                json!({ "lane": "green" }),
+                150,
+            );
+            c.execute(
+                "DELETE FROM store_meta WHERE key = ?1",
+                params![STORE_WIDE_STATE_MIGRATION_VERSION_KEY],
+            )
+            .unwrap();
+        }
+
+        // Open runs migration once; does NOT auto-seed store_members on an S = 0 Store.
+        {
+            let be = SqliteBackend::open(&path).unwrap();
+            assert!(!crate::backend::store_members_is_populated(&be).unwrap());
+        }
+
+        let read_node = |c: &Connection, id: &str| -> (Value, i64, i64) {
+            let (raw, ver, del): (String, i64, i64) = c
+                .query_row(
+                    "SELECT body, version, deleted FROM nodes WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            (serde_json::from_str(&raw).unwrap(), ver, del)
+        };
+        let versions_after_first: Vec<i64> = {
+            let c = Connection::open(&path).unwrap();
+            let (pause, _, del) = read_node(&c, "policy:swarm.task_dispatch.pause");
+            assert_eq!(del, 0);
+            assert_eq!(pause["paused"], true);
+            assert_eq!(pause["reason"], "incident");
+            assert!(pause.get("reset_circuit").is_none(), "{pause}");
+
+            let (pool, _, del) = read_node(&c, "policy:swarm.pool.stopped");
+            assert_eq!(del, 0);
+            assert_eq!(pool["stopped"]["worker"]["by"], "legacy");
+            assert_eq!(pool["stopped"]["reviewer"]["by"], "legacy-newer");
+            assert_eq!(pool["stopped"]["shepherd"]["by"], "target");
+            assert_eq!(pool["deleted_legacy"], json!(["old-a", "old-b"]));
+
+            assert_eq!(read_node(&c, "state:store:swarm.task_dispatch.state").0, json!({ "cursor": 42 }));
+            assert_eq!(read_node(&c, "state:store:flywheel.merge_train.state").0, json!({ "next_batch_seq": 7 }));
+            assert_eq!(read_node(&c, "state:store:flywheel.promote_train.state").0, json!({ "last_promoted_rev": 25 }));
+            assert_eq!(read_node(&c, "state:store:flywheel.ui_lane.state").0, json!({ "lane": "green" }));
+
+            for entry in LEGACY_STORE_WIDE_STATE_KEYS {
+                assert_eq!(read_node(&c, entry.legacy_id).2, 1, "{} tombstoned", entry.legacy_id);
+                let idx_cnt: i64 = c
+                    .query_row(
+                        "SELECT COUNT(*) FROM node_tag_index WHERE node_id = ?1",
+                        params![entry.legacy_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(idx_cnt, 0, "{} tag index cleared", entry.legacy_id);
+            }
+            let marker: String = c
+                .query_row(
+                    "SELECT value FROM store_meta WHERE key = ?1",
+                    params![STORE_WIDE_STATE_MIGRATION_VERSION_KEY],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(marker, STORE_WIDE_STATE_MIGRATION_VERSION_V1);
+            LEGACY_STORE_WIDE_STATE_KEYS
+                .iter()
+                .map(|e| read_node(&c, e.target_id).1)
+                .collect()
+        };
+
+        // Re-opening is strictly idempotent (zero version bumps).
+        {
+            let _be = SqliteBackend::open(&path).unwrap();
+        }
+        {
+            let c = Connection::open(&path).unwrap();
+            let versions_after_second: Vec<i64> = LEGACY_STORE_WIDE_STATE_KEYS
+                .iter()
+                .map(|e| read_node(&c, e.target_id).1)
+                .collect();
+            assert_eq!(versions_after_first, versions_after_second);
+
+            // Reverse PauseOr: newer unpaused legacy MUST NOT clear paused target.
+            c.execute(
+                "UPDATE nodes SET body = ?1, updated_at = 9999999999999, deleted = 0 WHERE id = ?2",
+                params![
+                    json!({ "paused": false, "reason": "legacy-unpaused" }).to_string(),
+                    "state:human:owner:swarm.task_dispatch.pause",
+                ],
+            )
+            .unwrap();
+            c.execute(
+                "DELETE FROM store_meta WHERE key = ?1",
+                params![STORE_WIDE_STATE_MIGRATION_VERSION_KEY],
+            )
+            .unwrap();
+        }
+        {
+            let _be = SqliteBackend::open(&path).unwrap();
+            let c = Connection::open(&path).unwrap();
+            assert_eq!(read_node(&c, "policy:swarm.task_dispatch.pause").0["paused"], true);
+            c.execute(
+                "UPDATE store_meta SET value = '99' WHERE key = ?1",
+                params![STORE_WIDE_STATE_MIGRATION_VERSION_KEY],
+            )
+            .unwrap();
+        }
+        let err = SqliteBackend::open(&path)
+            .err()
+            .expect("unsupported store_wide_state_migration_version must fail closed");
+        assert!(err.contains(STORE_WIDE_STATE_MIGRATION_VERSION_KEY), "{err}");
     }
 }

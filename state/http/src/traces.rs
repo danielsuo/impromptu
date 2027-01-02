@@ -1023,7 +1023,6 @@ fn sse_json_frame(event_name: &str, id: Option<u64>, payload: &Value) -> Result<
 pub(crate) struct TraceDrainCtx<'a> {
     pub(crate) hub: &'a TraceHub,
     pub(crate) backend: &'a Arc<dyn StoreBackend>,
-    pub(crate) server_mu: bool,
     pub(crate) auth: &'a AuthContext,
     pub(crate) revoke_token: Option<&'a CancellationToken>,
     pub(crate) query: TraceSliceQuery<'a>,
@@ -1033,7 +1032,6 @@ impl<'a> TraceDrainCtx<'a> {
     fn fence(&self) -> WatchFenceCtx<'a> {
         WatchFenceCtx {
             backend: self.backend,
-            server_mu: self.server_mu,
             identity: &self.auth.identity,
             revoke_token: self.revoke_token,
         }
@@ -1210,7 +1208,6 @@ pub(crate) async fn handle_traces_stream(
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(TRACE_SSE_CHANNEL_CAPACITY);
     let hub = Arc::clone(&state.trace_hub);
     let backend = Arc::clone(state.store.backend());
-    let server_mu = state.server_auth.is_multi_user();
     let auth_backend = Arc::clone(&state.auth_backend);
     let shutdown = state.shutdown.clone();
     let stream_shutdown = shutdown.clone();
@@ -1222,7 +1219,7 @@ pub(crate) async fn handle_traces_stream(
     let producer = async move {
         let mut notify_rx = hub.notify_tx.subscribe();
         if is_identity_expired(&auth.identity, backend.as_ref())
-            || !is_store_member_active_async(&backend, server_mu, &auth.identity, false).await
+            || !is_store_member_active_async(&backend, &auth.identity, false).await
         {
             return;
         }
@@ -1248,7 +1245,6 @@ pub(crate) async fn handle_traces_stream(
             let drain_ctx = TraceDrainCtx {
                 hub: &hub,
                 backend: &backend,
-                server_mu,
                 auth: &auth,
                 revoke_token: rev_token.as_ref(),
                 query: TraceSliceQuery {
@@ -1300,7 +1296,7 @@ pub(crate) async fn handle_traces_stream(
                     ) {
                         return;
                     }
-                    if !is_store_member_active_async(&backend, server_mu, &auth.identity, false)
+                    if !is_store_member_active_async(&backend, &auth.identity, false)
                         .await
                     {
                         return;
@@ -1592,7 +1588,6 @@ pub(crate) mod tests {
             AppState {
                 store,
                 server_auth: StoreServerAuth::default()
-                    .with_multi_user(true)
                     .with_read_authorizer(authz),
                 auth_backend: Arc::new(DenyAllAuthBackend::new("inst_fence")),
                 device_auth: None,
@@ -1698,7 +1693,6 @@ pub(crate) mod tests {
         let hub = Arc::new(TraceHub::new(&TraceConfig::default()));
         append_trace_entries(&hub, &be.inner, scope_ids);
         let server_auth = StoreServerAuth::default()
-            .with_multi_user(true)
             .with_read_authorizer(acl.clone());
         let session = StoreSessionAuth::for_principal(server_auth, "human:alice").unwrap();
         let auth = AuthContext {
@@ -1732,7 +1726,6 @@ pub(crate) mod tests {
             let ctx = TraceDrainCtx {
                 hub: &hub,
                 backend: &backend,
-                server_mu: true,
                 auth: &auth,
                 revoke_token: None,
                 query: all_query(limit),
@@ -1962,7 +1955,6 @@ pub(crate) mod tests {
             let id_acl = Arc::new(RecordingAcl::new("id"));
             auth.identity.read_authorizer = Some(id_acl.clone());
             let sa = StoreServerAuth::default()
-                .with_multi_user(true)
                 .with_read_authorizer(id_acl.clone());
             auth.session = StoreSessionAuth::for_principal(sa, "human:alice").unwrap();
             (be, id_acl, hub, auth)
@@ -2032,7 +2024,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         let server = StoreHttpServer::builder(Arc::clone(&be) as Arc<dyn StoreBackend>)
-            .server_auth(StoreServerAuth::default().with_multi_user(true))
+            .server_auth(StoreServerAuth::default())
             .auth_backend(auth_be)
             .sse_heartbeat_interval(Duration::from_secs(30))
             .sse_revocation_poll_interval(Duration::from_secs(60))

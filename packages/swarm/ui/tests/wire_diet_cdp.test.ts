@@ -487,7 +487,7 @@ describe('task-6989 wire diet CDP', { skip: SKIP_CDP }, () => {
         const raw = await readBody(req);
         const parsed = JSON.parse(raw) as Record<string, unknown>;
         const hitsPoolStop = flattenReads(parsed).some(
-          (r) => (r['Node'] as { id?: string } | undefined)?.id === 'state:human:owner:swarm.pool.stopped',
+          (r) => (r['Node'] as { id?: string } | undefined)?.id === 'policy:swarm.pool.stopped',
         );
         if (hitsPoolStop) {
           poolStopReads++;
@@ -943,7 +943,7 @@ describe('task-6989 wire diet CDP', { skip: SKIP_CDP }, () => {
       assert.match(coldText, /@lead/);
       assert.doesNotMatch(coldText, /after_loop|expired|done/);
       assert.equal(agentListCalls, prevListCalls, 'live SSE lease-only boot must not hit GET /api/agents fallback');
-      assert.equal(poolStopReads, 0, 'disabled role pools must not read state:human:owner:swarm.pool.stopped');
+      assert.equal(poolStopReads, 0, 'disabled role pools must not read policy:swarm.pool.stopped');
 
       // Switching Chat -> Agents on a fresh lease-only session also populates without manual refresh.
       await cdp.send('Page.navigate', { url: `${origin}/?inst=wd-lease-2&view=chat` });
@@ -979,7 +979,7 @@ describe('task-6989 wire diet CDP', { skip: SKIP_CDP }, () => {
         })()`),
         'real agent:lead replaces lease-only row with 0 duplicates on SSE resync',
       );
-      assert.equal(poolStopReads, 0, 'resync must not read state:human:owner:swarm.pool.stopped when pools are disabled');
+      assert.equal(poolStopReads, 0, 'resync must not read policy:swarm.pool.stopped when pools are disabled');
 
       // Remove real actor and release lease -> genuine empty state (no stuck spinner).
       headSeq += 10;

@@ -9,7 +9,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use impromptu_store::{
     epoch_now_ms, CommitOp, MemoryBackend, ReadAuthContext, ReadAuthorizer, StoreBackend,
-    StoreEvent, StoreRead, StoreReadFn, StoreReadResult, OMITTED_ACTOR,
+    StoreEvent, StoreRead, StoreReadFn, StoreReadResult,
 };
 use impromptu_store_http::{
     mint_capability_token, validate_relay_url, validate_vapid_subject, validate_webpush_endpoint,
@@ -136,6 +136,7 @@ async fn auth_exchange_mints_verifies_and_enforces_store_acl() {
     let dir = TempDir::new().unwrap();
     let (op, dev) = setup_auth(&dir);
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let authz = Arc::new(TagDenyAuthorizer::new());
     authz.deny_target("service:secret");
     let secret = [0x42u8; 32];
@@ -159,7 +160,7 @@ async fn auth_exchange_mints_verifies_and_enforces_store_acl() {
                 CommitOp::PutNode {
                     id: Some("service:relay".into()),
                     tags: vec!["service".into()],
-                    owner: OMITTED_ACTOR.into(),
+                    owner: "store".into(),
                     body: json!({
                         "allowed_scopes": ["push.write", "push.read"],
                         "allowed_roles": ["owner", "peer"],
@@ -168,13 +169,13 @@ async fn auth_exchange_mints_verifies_and_enforces_store_acl() {
                 CommitOp::PutNode {
                     id: Some("service:disabled".into()),
                     tags: vec!["service".into()],
-                    owner: OMITTED_ACTOR.into(),
+                    owner: "store".into(),
                     body: json!({ "disabled": true }),
                 },
                 CommitOp::PutNode {
                     id: Some("human:peer".into()),
                     tags: vec!["principal".into(), "role:revoked".into()],
-                    owner: OMITTED_ACTOR.into(),
+                    owner: "store".into(),
                     body: json!({}),
                 },
             ],
@@ -309,6 +310,7 @@ async fn traces_ring_acl_isolation_eviction_and_sse_stream() {
     let dir = TempDir::new().unwrap();
     let (op, dev) = setup_auth(&dir);
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let authz = Arc::new(TagDenyAuthorizer::new());
     authz.deny_target("secret-scope");
 
@@ -334,13 +336,13 @@ async fn traces_ring_acl_isolation_eviction_and_sse_stream() {
                 CommitOp::PutNode {
                     id: Some("public-scope".into()),
                     tags: vec!["channel".into()],
-                    owner: OMITTED_ACTOR.into(),
+                    owner: "store".into(),
                     body: json!({}),
                 },
                 CommitOp::PutNode {
                     id: Some("secret-scope".into()),
                     tags: vec!["channel".into()],
-                    owner: OMITTED_ACTOR.into(),
+                    owner: "store".into(),
                     body: json!({}),
                 },
             ],
@@ -462,6 +464,7 @@ async fn relay_end_to_end_and_tainted_turn_token_clamping() {
     let dir = TempDir::new().unwrap();
     let (op, dev) = setup_auth(&dir);
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let server = StoreHttpServer::builder(Arc::clone(&backend))
         .auth_backend(op)
         .device_auth(dev)
@@ -670,6 +673,7 @@ async fn push_ssrf_vapid_subscriptions_device_revocation_and_bounded_delta() {
     let dir = TempDir::new().unwrap();
     let (op, dev) = setup_auth(&dir);
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
     let authz = Arc::new(TagDenyAuthorizer::new());
     authz.deny_target("secret-node");
 
@@ -983,6 +987,8 @@ async fn blob_thumbnails_resize_bounds_and_read_authorizer() {
     let dir = TempDir::new().unwrap();
     let (op, dev) = setup_auth(&dir);
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:peer").unwrap();
     let authz = Arc::new(TagDenyAuthorizer::new());
 
     let server = StoreHttpServer::builder(Arc::clone(&backend))
@@ -1301,7 +1307,7 @@ async fn auth_exchange_rejects_all_revocation_and_guest_tags_and_unexpected_read
             &[CommitOp::PutNode {
                 id: Some("service:relay".into()),
                 tags: vec!["service".into()],
-                owner: OMITTED_ACTOR.into(),
+                owner: "store".into(),
                 body: json!({
                     "allowed_scopes": ["push.read"],
                     "allowed_roles": ["owner", "peer", "agent"],
@@ -1333,7 +1339,7 @@ async fn auth_exchange_rejects_all_revocation_and_guest_tags_and_unexpected_read
                     &[CommitOp::PutNode {
                         id: Some(caller.into()),
                         tags: vec!["principal".into(), tag.into()],
-                        owner: OMITTED_ACTOR.into(),
+                        owner: "store".into(),
                         body: json!({}),
                     }],
                 )
@@ -1541,7 +1547,7 @@ async fn relay_and_traces_sse_enforce_live_member_revocation_and_downgrade() {
         .unwrap();
     }
     let server = StoreHttpServer::builder(Arc::clone(&fb) as Arc<dyn StoreBackend>)
-        .server_auth(StoreServerAuth::with_secret([0x66u8; 32], None).with_multi_user(true))
+        .server_auth(StoreServerAuth::with_secret([0x66u8; 32], None))
         .auth_backend(auth)
         .sse_revocation_poll_interval(Duration::from_millis(50))
         .sse_heartbeat_interval(Duration::from_millis(100))
@@ -1712,6 +1718,8 @@ async fn relay_and_traces_sse_enforce_live_member_revocation_and_downgrade() {
             TokenGrant::bearer(Principal::parse("human:peer").unwrap(), AuthScope::Peer),
         )
         .unwrap();
+    impromptu_store::seed_store_owner(&su_fb.inner, "human:owner").unwrap();
+    impromptu_store::seed_store_owner(&su_fb.inner, "human:peer").unwrap();
     let su_server = StoreHttpServer::builder(Arc::clone(&su_fb) as Arc<dyn StoreBackend>)
         .auth_backend(su_auth)
         .sse_revocation_poll_interval(Duration::from_millis(50))

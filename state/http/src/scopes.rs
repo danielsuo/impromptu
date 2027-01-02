@@ -3,7 +3,7 @@
 //! endpoints.
 
 use crate::auth::{
-    ct_eq, is_multi_user_store_meta, validate_principal_or_rostered_default_bad_request,
+    ct_eq, validate_principal_or_rostered_default_bad_request,
     AuthContext, AuthScope, AuthenticatedIdentity, Principal,
 };
 use crate::config::ApiError;
@@ -22,7 +22,6 @@ use impromptu_core::state::{
     IncomingTreeQuery, IncomingTreeResult, Node, StoreBackend, StoreEvent, StoreRead,
     StoreReadResult, TableSpec, TaggedPageQuery, TaggedPageResult, METHOD_STORE_EVENTS_PAGE,
 };
-use impromptu_store::backend::store_members_is_populated;
 use impromptu_store::policy::owned_agent_namespace_owner;
 use impromptu_store::{
     is_strict_child_scope, parse_scope_policy_node_id, validate_scope_id, verify_scope_token_live,
@@ -940,12 +939,10 @@ fn require_unscoped_owner_header(auth: &AuthContext) -> Result<String, ApiError>
 
 fn require_active_store_owner(
     backend: &dyn StoreBackend,
-    server_multi_user: bool,
     identity: &AuthenticatedIdentity,
 ) -> Result<(), ApiError> {
     let (role, _) = require_active_owner_or_admin(
         backend,
-        server_multi_user,
         identity,
         "owner role required",
         Some("owner scope required"),
@@ -1039,12 +1036,9 @@ fn validate_mint_inputs(
     write_scopes: &BTreeSet<String>,
     expires_at_ms: i64,
     now_ms: i64,
-    multi_user: bool,
 ) -> Result<Principal, ApiError> {
     let actor = Principal::parse(actor_raw).map_err(ApiError::bad_request)?;
-    if multi_user {
-        validate_principal_or_rostered_default_bad_request(backend, "actor", actor.as_str())?;
-    }
+    validate_principal_or_rostered_default_bad_request(backend, "actor", actor.as_str())?;
     if read_scopes.len().saturating_add(write_scopes.len()) > MAX_SCOPE_TOKEN_SCOPES {
         return Err(ApiError::bad_request(format!(
             "combined read_scopes and write_scopes exceed maximum {MAX_SCOPE_TOKEN_SCOPES}"
@@ -1062,17 +1056,6 @@ fn validate_mint_inputs(
         )));
     }
     Ok(actor)
-}
-
-fn is_effective_multi_user(
-    backend: &dyn StoreBackend,
-    server_multi_user: bool,
-) -> Result<bool, ApiError> {
-    if server_multi_user {
-        return Ok(true);
-    }
-    let has_members = store_members_is_populated(backend).map_err(|_| ApiError::internal())?;
-    Ok(has_members || is_multi_user_store_meta(backend)?)
 }
 
 fn check_owner_agent_namespace(owner_id: &str, actor: &Principal) -> Result<(), ApiError> {
@@ -1114,13 +1097,10 @@ pub(crate) async fn handle_create_scope(
     };
     let store = state.store.clone();
     let caller_identity = auth.identity.clone();
-    let server_mu = state.server_auth.is_multi_user();
     let desc = run_blocking(move || {
         let backend = store.backend().as_ref();
-        require_active_store_owner(backend, server_mu, &caller_identity)?;
-        if is_effective_multi_user(backend, server_mu)? {
-            validate_principal_or_rostered_default_bad_request(backend, "owner", &owner)?;
-        }
+        require_active_store_owner(backend, &caller_identity)?;
+        validate_principal_or_rostered_default_bad_request(backend, "owner", &owner)?;
         if store
             .get_scope(&scope_id)
             .map_err(ApiError::from_scope_error)?
@@ -1164,9 +1144,8 @@ pub(crate) async fn handle_get_scope(
         .to_string();
     let store = state.store.clone();
     let caller_identity = auth.identity.clone();
-    let server_mu = state.server_auth.is_multi_user();
     let (desc, meta) = run_blocking(move || {
-        require_active_store_owner(store.backend().as_ref(), server_mu, &caller_identity)?;
+        require_active_store_owner(store.backend().as_ref(), &caller_identity)?;
         let Some(desc) = store
             .get_scope(&scope_id)
             .map_err(ApiError::from_scope_error)?
@@ -1206,9 +1185,8 @@ pub(crate) async fn handle_bump_scope_epoch(
         .to_string();
     let store = state.store.clone();
     let caller_identity = auth.identity.clone();
-    let server_mu = state.server_auth.is_multi_user();
     let desc = run_blocking(move || {
-        require_active_store_owner(store.backend().as_ref(), server_mu, &caller_identity)?;
+        require_active_store_owner(store.backend().as_ref(), &caller_identity)?;
         let Some(cur) = store
             .get_scope(&scope_id)
             .map_err(ApiError::from_scope_error)?
@@ -1253,11 +1231,9 @@ pub(crate) async fn handle_mint_scope_token(
     let store = state.store.clone();
     let secret = Arc::clone(&state.scope_token_secret);
     let caller_identity = auth.identity.clone();
-    let server_mu = state.server_auth.is_multi_user();
     let token = run_blocking(move || {
         let backend = store.backend().as_ref();
-        require_active_store_owner(backend, server_mu, &caller_identity)?;
-        let mu = is_effective_multi_user(backend, server_mu)?;
+        require_active_store_owner(backend, &caller_identity)?;
         let actor = validate_mint_inputs(
             backend,
             &req.actor,
@@ -1265,16 +1241,13 @@ pub(crate) async fn handle_mint_scope_token(
             &req.write_scopes,
             req.expires_at_ms,
             backend.now_ms(),
-            mu,
         )?;
         if actor.is_human() && actor.as_str() != caller_id {
             return Err(ApiError::forbidden_reason(
                 "cannot mint scope token for another human principal",
             ));
         }
-        if mu {
-            check_owner_agent_namespace(&caller_id, &actor)?;
-        }
+        check_owner_agent_namespace(&caller_id, &actor)?;
         for scope in req.read_scopes.iter().chain(req.write_scopes.iter()) {
             require_scope_owner_for_id(&store, &caller_id, scope)?;
         }
@@ -1330,11 +1303,9 @@ pub(crate) async fn handle_attenuate_scope_token(
         && auth.identity.token_mode != Some(TokenAccessMode::Ro)
         && auth.identity.device_scope != Some(DeviceScope::ReadOnly);
     let caller_expires_at_ms = auth.identity.expires_at_ms;
-    let server_mu = state.server_auth.is_multi_user();
 
     let child = run_blocking(move || {
         let backend = store.backend().as_ref();
-        let mu = is_effective_multi_user(backend, server_mu)?;
         let (parent_store, via_owner) = match bound_store {
             Some(scoped) => {
                 let Some(bound_tok) = scoped.scope_token() else {
@@ -1349,7 +1320,7 @@ pub(crate) async fn handle_attenuate_scope_token(
                 (scoped, false)
             }
             None => {
-                require_active_store_owner(backend, server_mu, &caller_identity)?;
+                require_active_store_owner(backend, &caller_identity)?;
                 let Some(raw) = parent_raw else {
                     return Err(ApiError::bad_request(
                         "parent_token is required for unscoped attenuation",
@@ -1378,7 +1349,6 @@ pub(crate) async fn handle_attenuate_scope_token(
             &req.write_scopes,
             req.expires_at_ms,
             backend.now_ms(),
-            mu,
         )?;
         if via_owner {
             if actor.is_human() && actor.as_str() != caller_id {
@@ -1386,9 +1356,7 @@ pub(crate) async fn handle_attenuate_scope_token(
                     "cannot mint scope token for another human principal",
                 ));
             }
-            if mu {
-                check_owner_agent_namespace(&caller_id, &actor)?;
-            }
+            check_owner_agent_namespace(&caller_id, &actor)?;
             for scope in req.read_scopes.iter().chain(req.write_scopes.iter()) {
                 require_scope_owner_for_id(&store, &caller_id, scope)?;
             }

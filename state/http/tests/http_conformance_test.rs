@@ -420,6 +420,21 @@ fn verify_http_conformance(label: &str, base_url: &str, clock: Option<&AtomicI64
         "alice must not see alpha's private conf-del-priv events"
     );
 
+    // HTTP Peer-scoped commits unconditionally stamp provenance & initiating_principal on
+    // custom EmitEvent payloads (whereas the raw in-memory conformance backend does not).
+    for ev in expected_mem
+        .events_before_prune
+        .iter_mut()
+        .chain(expected_mem.events_after_prune.iter_mut())
+        .chain(expected_mem.export.iter_mut().flat_map(|e| e.events.iter_mut()))
+    {
+        if ev.kind == "conf.ping" {
+            if let Some(obj) = ev.payload.as_object_mut() {
+                obj.insert("provenance".into(), serde_json::json!("request"));
+                obj.insert("initiating_principal".into(), serde_json::json!("human:alice"));
+            }
+        }
+    }
     assert_snapshot_parity(
         "memory(alice-visible)",
         &expected_mem,
@@ -565,6 +580,7 @@ impl StoreBackend for NoTableRevsBackend {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_store_backend_leases_blobs_ops_renew_and_no_table_revs_cap() {
     let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:alice").unwrap();
     let handle = spawn_server(backend, "/api-root", 64).await;
     let base_url = handle.base_url();
 

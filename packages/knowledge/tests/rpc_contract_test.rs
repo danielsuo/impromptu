@@ -1216,7 +1216,7 @@ async fn m1_3b_oop_knowledge_hydration_and_dream_consolidate_isolate_stores() {
     use impromptu_core::rpc::RpcError;
     use impromptu_knowledge::{
         DreamConsolidateReq, DreamObservation, DreamObservationKind, Knowledge, KnowledgeEngine,
-        ProvenanceMode, EVENT_COMPACTION_DONE, METHOD_KNOWLEDGE_DREAM_CONSOLIDATE,
+        EVENT_COMPACTION_DONE, METHOD_KNOWLEDGE_DREAM_CONSOLIDATE,
     };
     use impromptu_store::adapter::TRUSTED_TURN_STORE;
     use impromptu_store::tools::TurnStoreScope;
@@ -1242,6 +1242,29 @@ async fn m1_3b_oop_knowledge_hydration_and_dream_consolidate_isolate_stores() {
     let personal = in_memory_store();
     let t_be: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
     let team_a = Store::from_backend(Arc::clone(&t_be));
+    team_a.seed_owner("human:bob").unwrap();
+    team_a
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[impromptu_store::CommitOp::TablePut {
+                table: "store_members".into(),
+                pk: impromptu_store::SqlVal::Text("human:alice".into()),
+                values: BTreeMap::from([
+                    ("principal".into(), impromptu_store::SqlVal::Text("human:alice".into())),
+                    ("external_iss".into(), impromptu_store::SqlVal::Null),
+                    ("external_sub".into(), impromptu_store::SqlVal::Null),
+                    ("role".into(), impromptu_store::SqlVal::Text("member".into())),
+                    ("status".into(), impromptu_store::SqlVal::Text("active".into())),
+                    ("invited_by".into(), impromptu_store::SqlVal::Text("store".into())),
+                    ("joined_at_ms".into(), impromptu_store::SqlVal::Int(1)),
+                    ("updated_at_ms".into(), impromptu_store::SqlVal::Int(1)),
+                ]),
+                actor: "store".into(),
+                silent: false,
+            }],
+        )
+        .unwrap();
     let seed = |store: &Store, title: &str, kind: &str, tags: Vec<&str>| {
         KnowledgeEngine::with_caller(store.as_hooked_backend(), KnowledgeConfig::default(), Caller::new("human:bob"))
             .create(CreateKnowledgeReq {
@@ -1287,7 +1310,6 @@ async fn m1_3b_oop_knowledge_hydration_and_dream_consolidate_isolate_stores() {
     let plugin = Knowledge::with_caller(
         personal.as_hooked_backend(),
         KnowledgeConfig {
-            provenance_mode: Some(ProvenanceMode::SingleUser),
             owners: vec!["human:alice".into()],
             ..Default::default()
         },

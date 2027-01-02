@@ -1497,12 +1497,7 @@ impl StoreHooks {
             ev_meta_map.insert("wake_verified".into(), json!(true));
         }
         if let Some(ref a) = auth.caller_auth {
-            ev_meta_map.insert("multi_user".into(), json!(a.multi_user));
-            let ev_priv = if a.multi_user {
-                a.privilege
-            } else {
-                auth.eff_priv.map_or(a.privilege, |cp| a.privilege.min(cp))
-            };
+            let ev_priv = auth.eff_priv.map_or(a.privilege, |cp| a.privilege.min(cp));
             ev_meta_map.insert("caller_privilege".into(), json!(ev_priv.as_str()));
         } else if let Some(cp) = auth.eff_priv {
             ev_meta_map.insert("caller_privilege".into(), json!(cp.as_str()));
@@ -1672,37 +1667,35 @@ fn resolve_before_auth(
     };
     let mut eff_prov = meta.provenance;
     if let Some(ref mut a) = caller_auth {
-        if a.multi_user {
-            if meta.wake_verified {
-                if let Some(ref init) = meta.initiating_principal {
-                    if let Some(ia) = resolve_auth(init)? {
-                        eff_prov = clamp(
-                            eff_prov,
-                            Some(ia.provenance.unwrap_or(CommitProvenance::UntrustedData)),
-                        );
-                    }
+        if meta.wake_verified {
+            if let Some(ref init) = meta.initiating_principal {
+                if let Some(ia) = resolve_auth(init)? {
+                    eff_prov = clamp(
+                        eff_prov,
+                        Some(ia.provenance.unwrap_or(CommitProvenance::UntrustedData)),
+                    );
                 }
-                if a.provenance == Some(CommitProvenance::UntrustedData) {
-                    eff_prov = Some(CommitProvenance::UntrustedData);
-                }
-            } else {
-                eff_prov = clamp(eff_prov, a.provenance);
             }
-            if eff_prov == Some(CommitProvenance::UntrustedData)
-                || (a.privilege == CommitPrivilege::Owner
-                    && eff_prov == Some(CommitProvenance::Request))
-            {
-                a.privilege = CommitPrivilege::None;
+            if a.provenance == Some(CommitProvenance::UntrustedData) {
+                eff_prov = Some(CommitProvenance::UntrustedData);
             }
-            if let Some(cp) = meta.caller_privilege {
-                a.privilege = a.privilege.min(cp);
-            }
+        } else {
+            eff_prov = clamp(eff_prov, a.provenance);
+        }
+        if eff_prov == Some(CommitProvenance::UntrustedData)
+            || (a.privilege == CommitPrivilege::Owner
+                && eff_prov == Some(CommitProvenance::Request))
+        {
+            a.privilege = CommitPrivilege::None;
+        }
+        if let Some(cp) = meta.caller_privilege {
+            a.privilege = a.privilege.min(cp);
         }
     }
     let eff_priv = match (meta.caller_privilege, eff_prov) {
         (_, Some(CommitProvenance::UntrustedData)) => Some(CommitPrivilege::None),
         (cp, Some(CommitProvenance::Request)) => {
-            if let Some(a) = caller_auth.as_ref().filter(|a| a.multi_user) {
+            if let Some(a) = caller_auth.as_ref() {
                 Some(a.privilege)
             } else {
                 match cp {
@@ -1720,13 +1713,13 @@ fn resolve_before_auth(
         .initiating_principal
         .clone()
         .or_else(|| caller_auth.as_ref().and_then(|a| a.initiating_principal.clone()));
-    let stamp_event_prov = eff_prov.is_some()
-        && (meta.provenance.is_some() || caller_auth.as_ref().is_some_and(|a| a.multi_user));
+    let stamp_event_prov =
+        eff_prov.is_some() && (meta.provenance.is_some() || caller_auth.is_some());
     Ok(ResolvedBeforeAuth { caller_auth, eff_prov, eff_priv, eff_init, stamp_event_prov })
 }
 
 async fn run_commit_normalizers(
-    backend: &dyn StoreBackend,
+    _backend: &dyn StoreBackend,
     normalizers: &[Arc<dyn CommitNormalizer>],
     caller_canon: &str,
     preconditions: &[Precondition],
@@ -1758,14 +1751,7 @@ async fn run_commit_normalizers(
     }
     if attempt_ops != original_ops {
         validate_commit_inputs(preconditions, attempt_ops)?;
-        // Strict-first so canonical normalized commits perform zero `store:meta` reads.
-        if let Err(err) =
-            crate::backend::validate_multi_user_commit(Some(caller_canon), attempt_ops)
-        {
-            if crate::backend::is_multi_user_backend(backend)? {
-                return Err(err);
-            }
-        }
+        crate::backend::validate_commit_actors(Some(caller_canon), attempt_ops)?;
     }
     Ok(())
 }
@@ -2538,7 +2524,6 @@ mod tests {
                 if let Some(privilege) = fixed_auth {
                     ctx.extensions.insert(CommitAuthResolver::new(move |_, _| {
                         Ok(Some(CommitCallerAuth {
-                            multi_user: false,
                             privilege,
                             provenance: None,
                             initiating_principal: None,
@@ -2615,7 +2600,7 @@ mod tests {
                 (None, Some(CommitPrivilege::None), "none", true),
                 (req, Some(CommitPrivilege::None), "none", true),
                 (untrusted, None, "none", true),
-                (req, None, base_priv.as_str(), true),
+                (req, None, if base_priv == CommitPrivilege::Admin { "admin" } else { "none" }, true),
                 (None, Some(CommitPrivilege::Admin), "admin", true),
                 (None, None, base_priv.as_str(), false),
             ]
@@ -2632,7 +2617,7 @@ mod tests {
                 .unwrap();
                 let seen = events.lock().unwrap();
                 let (ref ev_meta, ref payload_meta) = seen[0];
-                assert_eq!(ev_meta.get("multi_user"), Some(&json!(false)));
+                assert_eq!(ev_meta.get("multi_user"), None);
                 assert_eq!(
                     ev_meta.get("caller_privilege").and_then(Value::as_str),
                     Some(want_ev),

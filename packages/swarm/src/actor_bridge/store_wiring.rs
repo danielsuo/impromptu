@@ -6889,6 +6889,7 @@ mod tests {
         .unwrap();
 
         let store = in_memory_store();
+        store.seed_owner("human:owner").unwrap();
         configure_swarm_store(&store);
         for id in ["t0", "t1", "t_idle", "t_wf", "t_urg", "t_curg", "t_miss", "t_fail"] {
             store
@@ -7339,6 +7340,7 @@ mod tests {
 
         // `ack_seq` advances `consumed_wake_seq` only up to the contiguous unacked floor.
         let store = impromptu_store::in_memory_store();
+        store.seed_owner("human:admin").unwrap();
         crate::configure_swarm_store(&store);
         crate::actors::actor_upsert(
             &store,
@@ -7649,6 +7651,7 @@ mod tests {
         use impromptu_store::MemoryBackend;
 
         let store = in_memory_store();
+        store.seed_owner("human:alice").unwrap();
         configure_swarm_store(&store);
         let human = Caller::new("human:alice");
         actor_upsert(
@@ -7942,6 +7945,7 @@ mod tests {
         use impromptu_core::state::NodePutReq;
 
         let store = in_memory_store();
+        store.seed_owner("human:alice").unwrap();
         configure_swarm_store(&store);
         let admin = Caller::new("human:alice");
         actor_upsert(
@@ -8221,6 +8225,7 @@ mod tests {
         use impromptu_core::state::{CommitOp, Handle, NodePutReq};
 
         let store = in_memory_store();
+        store.seed_owner("human:alice").unwrap();
         configure_swarm_store(&store);
         let human = Caller::new("human:alice");
         let lead = Caller::new("lead");
@@ -8618,7 +8623,9 @@ mod tests {
 
         // 1. Multi-store isolation: `personal` consuming numeric `seq` must NEVER suppress `team-a`.
         let st_personal = in_memory_store();
+        st_personal.seed_owner("human:alice").unwrap();
         let st_team_a = in_memory_store();
+        st_team_a.seed_owner("human:alice").unwrap();
         configure_swarm_store(&st_personal);
         configure_swarm_store(&st_team_a);
         let human = Caller::new("human:alice");
@@ -8735,6 +8742,7 @@ mod tests {
         //    must keep `watcher_cursors` and `consumed_wake_seq` < `m1_live.seq` until `m1_live`
         //    commits, then advance contiguously past `m2_fc.seq`.
         let st = in_memory_store();
+        st.seed_owner("human:alice").unwrap();
         configure_swarm_store(&st);
         actor_upsert(
             &st,
@@ -8871,6 +8879,7 @@ mod tests {
         use impromptu_core::state::NodePutReq;
 
         let st = in_memory_store();
+        st.seed_owner("human:alice").unwrap();
         configure_swarm_store(&st);
         let human = Caller::new("human:alice");
         actor_upsert(
@@ -9101,6 +9110,7 @@ mod tests {
         // Multi-store isolation: consuming `w_prom_floor.seq` on `personal` must never suppress
         // an unconsumed `event:task.promoted` at the same numeric `seq` on `team-a`.
         let st_team = in_memory_store();
+        st_team.seed_owner("human:alice").unwrap();
         configure_swarm_store(&st_team);
         actor_upsert(
             &st_team,
@@ -9166,6 +9176,7 @@ mod tests {
 
         for (mode_label, is_mid_turn) in [("idle", false), ("mid_turn", true)] {
             let st = in_memory_store();
+            st.seed_owner("human:alice").unwrap();
             configure_swarm_store(&st);
             let worker = Caller::new("worker-1");
             actor_upsert(
@@ -9414,6 +9425,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let st = in_memory_store();
+        st.seed_owner("human:alice").unwrap();
         configure_swarm_store(&st);
         let worker = Caller::new("worker-1");
         let human = Caller::new("human:alice");
@@ -9749,6 +9761,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let st = in_memory_store();
+        st.seed_owner("human:alice").unwrap();
         configure_swarm_store(&st);
         let worker = Caller::new("worker-1");
         let human = Caller::new("human:alice");
@@ -10209,6 +10222,9 @@ mod tests {
             fn ensure_table(&self, spec: &TableSchema) -> Result<(), String> {
                 self.inner.ensure_table(spec)
             }
+            fn ensure_table_spec(&self, spec: &impromptu_store::TableSpec) -> Result<(), String> {
+                self.inner.ensure_table_spec(spec)
+            }
         }
         let spy = Arc::new(IoCountingBackend {
             inner: MemoryBackend::new(),
@@ -10216,6 +10232,7 @@ mod tests {
             commits: Arc::new(AtomicUsize::new(0)),
         });
         let spy_store = Store::from_backend(Arc::clone(&spy) as Arc<dyn StoreBackend>);
+        spy_store.seed_owner("human:alice").unwrap();
         configure_swarm_store(&spy_store);
         let worker = Caller::new("worker-1");
         let human = Caller::new("human:alice");
@@ -10379,7 +10396,7 @@ mod tests {
         configure_swarm_store(&store);
         actor_upsert(
             &store,
-            &human,
+            &Caller::store(),
             ActorUpsertReq {
                 id: Some("lead".into()),
                 handles: vec!["agent:lead".into(), "role:lead".into()],
@@ -10532,6 +10549,7 @@ mod tests {
         use impromptu_core::state::{Handle, NodePutReq};
 
         let store = in_memory_store();
+        store.seed_owner("human:admin").unwrap();
         configure_swarm_store(&store);
         store.install_hook_plugin(&WakeRouter::default()).unwrap();
         store
@@ -10830,6 +10848,7 @@ mod tests {
         use impromptu_core::state::{NodePutReq, STORE_PRINCIPAL};
 
         let store = in_memory_store();
+        store.seed_owner("human:admin").unwrap();
         configure_swarm_store(&store);
         let admin = Caller::raw("human:admin");
         let lead = Caller::new("lead");
@@ -11236,6 +11255,7 @@ mod tests {
         use impromptu_core::state::{CommitOp, Handle, STORE_PRINCIPAL};
 
         let store = in_memory_store();
+        store.seed_owner("human:admin").unwrap();
         configure_swarm_store(&store);
         let admin = Caller::raw("human:admin");
         let worker = Caller::new("worker-1");
@@ -11879,7 +11899,9 @@ mod tests {
         //    DeferredWatcherCursor commit/discard are strictly scoped to origin_alias — even when
         //    team-a's cursor has a delivered seq or turn_store is absent (unscoped -> primary only).
         let personal = in_memory_store();
+        personal.seed_owner("human:alice").unwrap();
         let team_a = in_memory_store();
+        team_a.seed_owner("human:alice").unwrap();
         configure_swarm_store(&personal);
         configure_swarm_store(&team_a);
         actor_upsert(
@@ -12187,17 +12209,8 @@ mod tests {
             ),
             StoreProfile::Shared
         );
-        rec_store
-            .node_put(
-                &Caller::raw(STORE_PRINCIPAL),
-                NodePutReq {
-                    id: Some(STORE_META_NODE_ID.into()),
-                    tags: vec!["meta".into()],
-                    body: json!({"multi_user": true}),
-                    expected_version: None,
-                },
-            )
-            .unwrap();
+        rec_store.seed_owner("human:alice").unwrap();
+        rec_store.seed_owner("human:bob").unwrap();
         let flipped = resolve_reconciler_batch_profile(
             &rec_store, true, true, "postgres://127.0.0.1:5432/db", None, false,
         );
@@ -12425,7 +12438,9 @@ mod tests {
         let self_pid = u64::from(std::process::id());
         let other_pid = self_pid.saturating_add(100_000);
         let personal = in_memory_store();
+        personal.seed_owner("human:alice").unwrap();
         let team_a = in_memory_store();
+        team_a.seed_owner("human:alice").unwrap();
         configure_swarm_store(&personal);
         configure_swarm_store(&team_a);
 
@@ -13063,6 +13078,7 @@ mod tests {
         use impromptu_core::state::STORE_PRINCIPAL;
 
         let store = in_memory_store();
+        store.seed_owner("human:owner").unwrap();
         configure_swarm_store(&store);
         let admin = Caller::raw("human:owner");
         let worker = Caller::new("worker-1");
@@ -13317,6 +13333,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let store = in_memory_store();
+        store.seed_owner("human:owner").unwrap();
         configure_swarm_store(&store);
         let lead = Caller::new("lead");
         let admin = Caller::raw("human:owner");
@@ -13628,6 +13645,7 @@ mod tests {
         //    companions are acked), and advances cleanly past all 4 + trailing broadcast wake once
         //    `w1` commits.
         let st2 = in_memory_store();
+        st2.seed_owner("human:owner").unwrap();
         configure_swarm_store(&st2);
         actor_upsert(
             &st2,
@@ -13844,6 +13862,9 @@ mod tests {
             fn ensure_table(&self, spec: &TableSchema) -> Result<(), String> {
                 self.inner.ensure_table(spec)
             }
+            fn ensure_table_spec(&self, spec: &impromptu_store::TableSpec) -> Result<(), String> {
+                self.inner.ensure_table_spec(spec)
+            }
         }
 
         let commits = Arc::new(AtomicUsize::new(0));
@@ -13853,6 +13874,7 @@ mod tests {
             commits: Arc::clone(&commits),
         });
         let store = Store::from_backend(Arc::clone(&backend) as Arc<dyn StoreBackend>);
+        store.seed_owner("human:owner").unwrap();
         configure_swarm_store(&store);
         let admin = Caller::raw("human:owner");
         let lead = Caller::new("lead");
@@ -14101,7 +14123,7 @@ mod tests {
         let wake_human = emit_review_wake(np_rot.seq, "task-rot", "human:owner", false);
         let wake_urgent = emit_review_wake(np_rot.seq, "task-rot", "agent:worker-1", true);
         let bad_np = store
-            .emit_event(&worker, "node.put", "agent:not-a-node", Some(json!({})))
+            .emit_event(&Caller::store(), "node.put", "agent:not-a-node", Some(json!({})))
             .unwrap();
         let wake_missing_tid = emit_review_wake(bad_np.seq, "", "agent:worker-1", false);
         let coalesced_mixed = store
@@ -14293,6 +14315,9 @@ mod tests {
             fn ensure_table(&self, spec: &TableSchema) -> Result<(), String> {
                 self.inner.ensure_table(spec)
             }
+            fn ensure_table_spec(&self, spec: &impromptu_store::TableSpec) -> Result<(), String> {
+                self.inner.ensure_table_spec(spec)
+            }
         }
 
         let commits = Arc::new(AtomicUsize::new(0));
@@ -14302,6 +14327,7 @@ mod tests {
             commits: Arc::clone(&commits),
         });
         let store = Store::from_backend(Arc::clone(&backend) as Arc<dyn StoreBackend>);
+        store.seed_owner("human:owner").unwrap();
         configure_swarm_store(&store);
         let admin = Caller::raw("human:owner");
         let worker = Caller::new("worker-783");
@@ -14646,6 +14672,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let st = in_memory_store();
+        st.seed_owner("human:alice").unwrap();
         configure_swarm_store(&st);
         let admin = Caller::raw("human:alice");
         actor_upsert(
@@ -15169,6 +15196,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let st = in_memory_store();
+        st.seed_owner("human:owner").unwrap();
         configure_swarm_store(&st);
         let owner = Caller::raw("human:owner");
         actor_upsert(
@@ -15534,6 +15562,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let st = in_memory_store();
+        st.seed_owner("human:owner").unwrap();
         configure_swarm_store(&st);
         let owner = Caller::raw("human:owner");
         let self_caller = Caller::new("lead");
@@ -15914,6 +15943,9 @@ mod tests {
             }
             fn ensure_table(&self, spec: &TableSchema) -> Result<(), String> {
                 self.inner.ensure_table(spec)
+            }
+            fn ensure_table_spec(&self, spec: &impromptu_store::TableSpec) -> Result<(), String> {
+                self.inner.ensure_table_spec(spec)
             }
         }
 

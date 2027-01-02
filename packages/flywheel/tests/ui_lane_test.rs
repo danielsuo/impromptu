@@ -2025,7 +2025,7 @@ async fn ui_lane_respects_pause_train_and_revives_deleted_state() {
 
     // 3. Soft-delete flywheel.ui_lane.state, then resume_train(promote): state loads at version 0,
     //    reconciles to r2, applies task-ov-b, and revives the state node without CAS failure.
-    let state_id = format_state_node_id(&caller.principal, STATE_UI_LANE_KEY).unwrap();
+    let state_id = format_state_node_id(impromptu_store::STORE_PRINCIPAL, STATE_UI_LANE_KEY).unwrap();
     store
         .commit_as(
             &caller,

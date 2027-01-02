@@ -918,7 +918,7 @@ impl Default for ViewerHandles {
 }
 
 impl ViewerHandles {
-    /// Constructs an empty strict handle set for `TenancyMode::MultiUser` (never seeded with
+    /// Constructs an empty strict handle set (never seeded with
     /// `"owner"` or `"human"` defaults).
     pub fn empty() -> Self {
         Self { handles: BTreeSet::new(), roles: BTreeSet::new(), strict: true }
