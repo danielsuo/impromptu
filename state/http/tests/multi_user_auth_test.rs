@@ -399,7 +399,40 @@ async fn oidc_pkce_flow_rejects_csrf_bad_redirect_and_unsigned_tokens_and_suppor
         .unwrap()
         .to_string();
 
-    // 4. Login CSRF: missing state cookie -> 403 Forbidden.
+    // 4. Direct GET /api/auth/oidc/callback validation & login CSRF checks.
+    assert!(
+        cb_loc.starts_with(&format!("{base}/api/auth/oidc/callback?")),
+        "expected IdP redirect to /api/auth/oidc/callback, got {cb_loc}"
+    );
+    let cb_idp_err = http
+        .get(format!("{base}/api/auth/oidc/callback?error=access_denied"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cb_idp_err.status(), StatusCode::UNAUTHORIZED);
+    let cb_no_code = http
+        .get(format!("{base}/api/auth/oidc/callback?state=st-only"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cb_no_code.status(), StatusCode::BAD_REQUEST);
+    let cb_no_state = http
+        .get(format!("{base}/api/auth/oidc/callback?code=code-only"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cb_no_state.status(), StatusCode::BAD_REQUEST);
+    let cb_unknown_state = http
+        .get(format!(
+            "{base}/api/auth/oidc/callback?code=code-only&state=no-such-state"
+        ))
+        .header(reqwest::header::COOKIE, "imp_oidc_state=any")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cb_unknown_state.status(), StatusCode::UNAUTHORIZED);
+
+    // Login CSRF: missing state cookie -> 403 Forbidden.
     let csrf_miss = http.get(&cb_loc).send().await.unwrap();
     assert_eq!(csrf_miss.status(), StatusCode::FORBIDDEN);
 
@@ -454,6 +487,32 @@ async fn oidc_pkce_flow_rejects_csrf_bad_redirect_and_unsigned_tokens_and_suppor
         .await
         .unwrap();
     assert_eq!(cb_ok.status(), StatusCode::OK);
+    // Consumed OIDC callback state is single-use: replay fails closed with 401.
+    let cb_replay = http
+        .get(&cb2)
+        .header(reqwest::header::COOKIE, &state_cookie2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cb_replay.status(), StatusCode::UNAUTHORIZED);
+    // OIDC-disabled server returns 404 on GET /api/auth/oidc/callback.
+    {
+        let disabled_srv = StoreHttpServer::builder(Arc::new(MemoryBackend::new()))
+            .server_auth(StoreServerAuth::with_secret([9u8; 32], None))
+            .build()
+            .expect("build oidc-disabled server");
+        let disabled_handle = disabled_srv
+            .spawn(TcpListener::bind("127.0.0.1:0").await.unwrap())
+            .unwrap();
+        let disabled_base = disabled_handle.base_url();
+        let disabled_resp = http
+            .get(format!("{disabled_base}/api/auth/oidc/callback?code=c&state=s"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(disabled_resp.status(), StatusCode::NOT_FOUND);
+        disabled_handle.shutdown().await.unwrap();
+    }
     let sess_cookie = cb_ok
         .headers()
         .get_all(reqwest::header::SET_COOKIE)

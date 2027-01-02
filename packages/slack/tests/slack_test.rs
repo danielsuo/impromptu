@@ -611,6 +611,164 @@ async fn webhook_signature_replay_and_url_verification_security() {
     .await;
 }
 
+mod handle_events_post {
+    use super::*;
+
+    #[tokio::test]
+    async fn custom_path_validates_signature_payloads_and_inflight_backpressure() {
+        let secret = "test-signing-secret-custom-path";
+        let now = 1_735_000_500_i64;
+        let ts = now.to_string();
+        let custom_path = "/hooks/custom-slack/events";
+
+        let release = tokio_util::sync::CancellationToken::new();
+        let started = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let seen_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let wh_state = EventsWebhookState::new(secret, {
+            let release = release.clone();
+            let started = Arc::clone(&started);
+            let finished = Arc::clone(&finished);
+            let seen_ids = Arc::clone(&seen_ids);
+            Arc::new(move |cb: EventCallback| {
+                let release = release.clone();
+                let started = Arc::clone(&started);
+                let finished = Arc::clone(&finished);
+                let seen_ids = Arc::clone(&seen_ids);
+                Box::pin(async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    if let Some(id) = cb.event_id {
+                        seen_ids.lock().unwrap().push(id);
+                    }
+                    release.cancelled().await;
+                    finished.fetch_add(1, Ordering::SeqCst);
+                })
+            })
+        })
+        .with_clock(Arc::new(move || now));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}{custom_path}");
+        let stop = tokio_util::sync::CancellationToken::new();
+        let stop_srv = stop.clone();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, events_router(custom_path, wh_state))
+                .with_graceful_shutdown(stop_srv.cancelled_owned())
+                .await;
+        });
+        let http = reqwest::Client::new();
+
+        let post_signed = |body: Vec<u8>| {
+            let sig = compute_slack_signature(secret, &ts, &body).unwrap();
+            http.post(&url)
+                .header(HEADER_SLACK_TIMESTAMP, &ts)
+                .header(HEADER_SLACK_SIGNATURE, sig)
+                .body(body)
+                .send()
+        };
+
+        // Unmounted default path returns 404 when mounted at a custom dynamic path.
+        let wrong_path = http
+            .post(format!("http://{addr}/slack/events"))
+            .body(b"{}".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_path.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // Missing or wrong signature on malformed JSON still fails closed with 401 before parsing.
+        let unsigned_bad = http.post(&url).body(b"{not-json".to_vec()).send().await.unwrap();
+        assert_eq!(unsigned_bad.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let bad_sig = http
+            .post(&url)
+            .header(HEADER_SLACK_TIMESTAMP, &ts)
+            .header(HEADER_SLACK_SIGNATURE, "v0=deadbeef")
+            .body(b"{not-json".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_sig.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Signed malformed JSON -> 400 with ok=false and invalid JSON error.
+        let malformed = post_signed(b"{not-json".to_vec()).await.unwrap();
+        assert_eq!(malformed.status(), reqwest::StatusCode::BAD_REQUEST);
+        let malformed_json: Value = malformed.json().await.unwrap();
+        assert_eq!(malformed_json["ok"], false);
+        assert!(
+            malformed_json["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("invalid JSON payload")
+        );
+
+        // Signed url_verification and unknown payload type (Other) -> 200 without invoking handler.
+        let challenge = post_signed(
+            br#"{"type":"url_verification","challenge":"custom_chal_9"}"#.to_vec(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(challenge.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            challenge.json::<Value>().await.unwrap(),
+            json!({ "challenge": "custom_chal_9" })
+        );
+        let other = post_signed(br#"{"type":"app_rate_limited","minute_rate_limited":1}"#.to_vec())
+            .await
+            .unwrap();
+        assert_eq!(other.status(), reqwest::StatusCode::OK);
+        assert_eq!(other.json::<Value>().await.unwrap(), json!({ "ok": true }));
+        assert_eq!(started.load(Ordering::SeqCst), 0);
+
+        // Saturate all 64 in-flight permits -> 65th event_callback returns 503 event queue busy.
+        let mk_event = |id: &str| {
+            serde_json::to_vec(&json!({
+                "type": "event_callback",
+                "team_id": TEAM_ID,
+                "event_id": id,
+                "event": {
+                    "type": "message",
+                    "channel": "D01WH",
+                    "channel_type": "im",
+                    "user": "U01ALICE",
+                    "text": "ping",
+                    "ts": "1735000500.000100"
+                }
+            }))
+            .unwrap()
+        };
+        for i in 0..64 {
+            let resp = post_signed(mk_event(&format!("Ev_BP_{i}"))).await.unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK, "event {i} should enqueue");
+        }
+        let busy = post_signed(mk_event("Ev_BP_OVERFLOW")).await.unwrap();
+        assert_eq!(busy.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            busy.json::<Value>().await.unwrap(),
+            json!({ "ok": false, "error": "event queue busy" })
+        );
+
+        // Releasing held callbacks drains all 64 (never the overflow) and restores 200 admission.
+        release.cancel();
+        wait_until(Duration::from_secs(3), || async {
+            finished.load(Ordering::SeqCst) == 64
+        })
+        .await;
+        assert!(!seen_ids.lock().unwrap().iter().any(|id| id == "Ev_BP_OVERFLOW"));
+
+        let after = post_signed(mk_event("Ev_BP_AFTER")).await.unwrap();
+        assert_eq!(after.status(), reqwest::StatusCode::OK);
+        wait_until(Duration::from_secs(3), || async {
+            finished.load(Ordering::SeqCst) == 65
+        })
+        .await;
+
+        stop.cancel();
+        let _ = srv.await;
+    }
+}
+
 #[tokio::test]
 async fn socket_mode_ack_ping_dedup_loop_guard_and_reconnect() {
     assert_eq!(compute_backoff(0, 100, 1000), Duration::from_millis(100));

@@ -8344,4 +8344,148 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
     ctxMid.ac.abort();
     hostMid.remove();
   });
+
+  it('renderWorkDrawerTop gates one_way liveCanon actions on imp-confirm-gate (cancel, mid-gate offline, confirm, and direct two_way)', async () => {
+    const waitTick = () => new Promise<void>((r) => setTimeout(r, 20));
+    const openedGates: Array<{
+      readonly el: FakeElement & { description?: string; confirmLabel?: string; reversibility?: string; tone?: string };
+      resolve: (ok: boolean) => void;
+    }> = [];
+    class StubConfirmGate extends FakeElement {
+      description = '';
+      confirmLabel = '';
+      reversibility = '';
+      tone = '';
+      private resolver: ((ok: boolean) => void) | null = null;
+      waitForDecision(): Promise<boolean> {
+        return new Promise<boolean>((r) => {
+          this.resolver = r;
+          openedGates.push({ el: this, resolve: (ok) => { const fn = this.resolver; this.resolver = null; fn?.(ok); } });
+        });
+      }
+      override remove(): void {
+        super.remove();
+        const fn = this.resolver;
+        this.resolver = null;
+        fn?.(false);
+      }
+    }
+    const { renderWorkDrawerTop } = await import('../tasks_model.ts');
+    const prevGate = ceRegistry.get('imp-confirm-gate');
+    ceRegistry.set('imp-confirm-gate', StubConfirmGate);
+    const ac = new AbortController();
+    const drawer = currentFakeDoc.createElement('div');
+    const body = currentFakeDoc.createElement('div');
+    const canonHost = currentFakeDoc.createElement('div');
+    currentFakeDoc.body.appendChild(drawer);
+    drawer.appendChild(body);
+    try {
+      let offline = false;
+      const offlineWarns: Array<[string, boolean]> = [];
+      const executed: Array<{ label: string; confirmed: boolean | undefined }> = [];
+      const res = renderWorkDrawerTop({
+        doc: currentFakeDoc as unknown as Document,
+        drawer: drawer as unknown as HTMLElement,
+        body: body as unknown as HTMLElement,
+        sig: ac.signal,
+        task: mkTask({ id: 't-top-gate', title: 'Top gate task', status: 'blocked', priority: 1 }),
+        hold: 'awaiting_decision',
+        blocker: null,
+        attAsk: null,
+        hasStall: false,
+        unresolvedCount: 0,
+        seedPending: false,
+        mutating: false,
+        canNudge: false,
+        nudgeUntil: null,
+        keepSpecOpen: false,
+        keepBlockerOpen: false,
+        holdFormOpen: false,
+        holdTargetDraft: '',
+        holdReasonDraft: '',
+        liveCanon: {
+          decision_id: 'dec-top-1',
+          decision_status: 'open',
+          headline: 'Drop legacy index?',
+          context: 'Removes the archived index permanently.',
+          evidence: [],
+          options: [
+            { id: 'drop', label: 'Drop index', summary: '', tradeoff: '', what_happens_next: '', door: 'one_way' },
+            { id: 'keep', label: 'Keep index', summary: '', tradeoff: '', what_happens_next: '', door: 'two_way' },
+          ],
+          clarifications: [],
+        },
+        liveCanonVer: 3,
+        canonHost: canonHost as unknown as HTMLElement,
+        snoozeMenu: null,
+        mdOpts: {} as unknown as Parameters<typeof renderWorkDrawerTop>[0]['mdOpts'],
+        shownHold: [],
+        isOffline: () => offline,
+        warnOffline: (what, oneWay) => { offlineWarns.push([what, oneWay]); },
+        mountMd: () => {},
+        makeBodySeed: () => currentFakeDoc.createElement('div') as unknown as HTMLElement,
+        setHoldDraft: () => {},
+        onSaveHold: () => {},
+        onCancelHold: () => {},
+        onClearHold: () => {},
+        onRetry: () => {},
+        onNudge: () => {},
+        onSnooze: () => {},
+        onCanonAction: async (sp, confirmed) => {
+          executed.push({ label: sp.label, confirmed });
+          return true;
+        },
+        onFallbackChoose: async () => true,
+        onFallbackAsk: async () => true,
+        onFallbackOther: async () => true,
+      });
+      assert.equal(res.renderedCanon, true);
+      const findOpt = (id: string) =>
+        body.querySelectorAll('[data-action="choose-option"]').find((b) => b.dataset['optionId'] === id)!;
+
+      // Cancel -> onCanonAction not called, gate removed.
+      findOpt('drop').click();
+      await waitTick();
+      assert.equal(openedGates.length, 1);
+      assert.equal(openedGates[0]!.el.title, 'Confirm: Drop index');
+      assert.equal(openedGates[0]!.el.description, 'Removes the archived index permanently.');
+      assert.equal(openedGates[0]!.el.confirmLabel, 'Confirm');
+      assert.equal(openedGates[0]!.el.reversibility, 'one-way');
+      assert.equal(openedGates[0]!.el.tone, 'warn');
+      openedGates[0]!.resolve(false);
+      await waitTick();
+      assert.equal(executed.length, 0);
+      assert.equal(currentFakeDoc.querySelector('imp-confirm-gate'), null);
+
+      // Going offline while gate is open blocks execution even after confirm resolves true.
+      findOpt('drop').click();
+      await waitTick();
+      assert.equal(openedGates.length, 2);
+      offline = true;
+      openedGates[1]!.resolve(true);
+      await waitTick();
+      assert.equal(executed.length, 0);
+      assert.deepEqual(offlineWarns, [['complete this decision', true]]);
+      offline = false;
+
+      // Confirm while online -> executes onCanonAction with confirmed=true.
+      findOpt('drop').click();
+      await waitTick();
+      assert.equal(openedGates.length, 3);
+      openedGates[2]!.resolve(true);
+      await waitTick();
+      assert.deepEqual(executed, [{ label: 'Choose Drop index', confirmed: true }]);
+
+      // two_way option executes directly with confirmed=false without opening a gate.
+      findOpt('keep').click();
+      await waitTick();
+      assert.equal(openedGates.length, 3);
+      assert.deepEqual(executed[1], { label: 'Choose Keep index', confirmed: false });
+    } finally {
+      ac.abort();
+      drawer.remove();
+      if (prevGate) ceRegistry.set('imp-confirm-gate', prevGate);
+      else ceRegistry.delete('imp-confirm-gate');
+    }
+  });
 });

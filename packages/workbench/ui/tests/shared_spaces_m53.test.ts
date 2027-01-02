@@ -300,6 +300,7 @@ class FakeEl {
 
 function matchesSel(el: FakeEl, sel: string): boolean {
   if (sel === '[hidden]') return el.hidden;
+  if (sel.startsWith('#')) return el.id === sel.slice(1);
   if (sel.startsWith('.')) return el.className.split(/\s+/).includes(sel.slice(1));
   const dataM = /^\[data-([a-z0-9-]+)="([^"]+)"\]$/.exec(sel);
   if (dataM) {
@@ -743,6 +744,35 @@ describe('Multi-User M5.3 Spaces Settings, Mentions, Share Gate & Approvals', ()
         spaceHint: 'team-alpha',
       });
 
+      // Cancel on owned #workbench-share-promote-gate invokes onDone(Cancelled), skips executePromote, and removes gate.
+      let cancelPromoted = 0;
+      const cancelOutcomes: Array<{ ok: boolean; error?: string }> = [];
+      const cancelled = openSharePromoteGate({
+        doc,
+        request: {
+          fromStore: 'personal',
+          toStore: 'team-alpha',
+          toSpaceLabel: 'Team Alpha',
+          toStoreUid: 'uid-alpha',
+          nodeId: 'draft-cancel',
+          artifactKind: 'draft',
+          channel: 'general',
+          body: text,
+        },
+        executePromote: async () => {
+          cancelPromoted += 1;
+          return { ok: true, promotedId: 'should-not-run' };
+        },
+        onDone: (res) => { cancelOutcomes.push(res); },
+      });
+      assert.equal(doc.querySelector('#workbench-share-promote-gate'), cancelled.gate);
+      assert.equal(cancelled.gate.open, true);
+      assert.equal(cancelled.gate.reversibility, 'one-way');
+      cancelled.gate.onCancel?.();
+      assert.equal(cancelPromoted, 0, 'cancelling #workbench-share-promote-gate must not execute promote');
+      assert.deepEqual(cancelOutcomes, [{ ok: false, error: 'Cancelled' }]);
+      assert.equal(doc.querySelector('#workbench-share-promote-gate'), null, 'owned gate removed on cancel');
+
       let promoted: SharePromoteExecuteInput | null = null;
       const { gate } = openSharePromoteGate({
         doc,
@@ -762,10 +792,11 @@ describe('Multi-User M5.3 Spaces Settings, Mentions, Share Gate & Approvals', ()
           return { ok: true, promotedId: 'msg-shared-1' };
         },
       });
+      assert.equal(doc.querySelector('#workbench-share-promote-gate'), gate);
       assert.equal(gate.open, true);
       assert.equal(gate.reversibility, 'one-way');
 
-      // Confirm invokes executePromote with redacted body & store UID
+      // Confirm invokes executePromote with redacted body & store UID and removes owned gate.
       await gate.onConfirm?.();
       assert.ok(promoted !== null);
       const p = promoted as SharePromoteExecuteInput;
@@ -773,6 +804,7 @@ describe('Multi-User M5.3 Spaces Settings, Mentions, Share Gate & Approvals', ()
       assert.equal(p.confirm, true);
       assert.equal(p.redact, true);
       assert.equal(p.body.includes('sk-proj-'), false);
+      assert.equal(doc.querySelector('#workbench-share-promote-gate'), null, 'owned gate removed on confirm');
     } finally {
       cleanup();
     }
@@ -870,6 +902,36 @@ describe('Multi-User M5.3 Spaces Settings, Mentions, Share Gate & Approvals', ()
       await new Promise((r) => setTimeout(r, 20));
       assert.equal(linkedState.length, 1);
       assert.equal(linkedState[0]!.label, 'Lab Bench');
+
+      // Owned <imp-confirm-gate> in mountSpacesSettings gates remove-member (cancel/dismiss -> 0 calls, confirm -> removes).
+      const spacesGate = host.querySelector('imp-confirm-gate') as unknown as (FakeEl & {
+        reversibility?: string;
+        tone?: string;
+        intent?: { commandId?: string };
+        onConfirm?: () => Promise<boolean>;
+        onCancel?: () => void;
+      }) | null;
+      assert.ok(spacesGate, 'mountSpacesSettings must mount an owned imp-confirm-gate when none is supplied');
+      const bobRow = host.querySelector('[data-principal="human:bob"]') as unknown as FakeEl | null;
+      assert.ok(bobRow, 'expected human:bob member row');
+      const bobRemoveBtn = bobRow.querySelector('[data-action="remove-member"]') as unknown as FakeEl;
+      assert.equal(bobRemoveBtn.disabled, false);
+      bobRemoveBtn.dispatchEvent({ type: 'imp-action', bubbles: true });
+      assert.equal(spacesGate.open, true);
+      assert.equal(spacesGate.reversibility, 'one-way');
+      assert.equal(spacesGate.tone, 'danger');
+      assert.equal(spacesGate.intent?.commandId, 'workbench.space.remove_member');
+      // Dismiss/cancel without confirming must not call removeMember.
+      spacesGate.onCancel?.();
+      spacesGate.open = false;
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(api.calls.some((c) => c.startsWith('removeMember:')), false, 'dismissing gate must not remove member');
+      // Re-open and confirm -> calls removeMember and returns true.
+      bobRemoveBtn.dispatchEvent({ type: 'imp-action', bubbles: true });
+      assert.equal(spacesGate.open, true);
+      const removedOk = await spacesGate.onConfirm?.();
+      assert.equal(removedOk, true);
+      assert.ok(api.calls.includes('removeMember:team-alpha:human:bob'));
 
       ctrl.sync({ spaces: spacesState, linkedWorkbenches: linkedState });
       ac.abort();

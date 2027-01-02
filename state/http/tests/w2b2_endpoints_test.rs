@@ -656,6 +656,373 @@ async fn relay_end_to_end_and_tainted_turn_token_clamping() {
 }
 
 #[tokio::test]
+async fn relay_tools_and_request_endpoints_roundtrip_and_fail_closed() {
+    let dir = TempDir::new().unwrap();
+    let (op, dev) = setup_auth(&dir);
+    let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
+    let server = StoreHttpServer::builder(Arc::clone(&backend))
+        .auth_backend(op)
+        .device_auth(dev)
+        .build()
+        .unwrap();
+    let handle = spawn(server).await;
+    let base = handle.base_url();
+    let http = client();
+
+    let reg = http
+        .post(format!("{base}/api/v1/relay/clients"))
+        .bearer_auth("owner-tok")
+        .json(&json!({
+            "tab_id": "tab-beta",
+            "visible": true,
+            "view": "/tasks",
+            "title": "Tasks Window"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::OK);
+
+    let turn_resp: Value = http
+        .post(format!("{base}/api/v1/relay/turn-tokens"))
+        .bearer_auth("owner-tok")
+        .json(&json!({
+            "turn_id": "turn-tools",
+            "allowed_caller": "agent:w1",
+            "actor_label": "Agent W1",
+            "tainted": true,
+            "ttl_secs": 30,
+            "manifest": {
+                "capabilities": ["state.read", "tools", "call"],
+                "reads": ["*"],
+                "writes": ["*"],
+                "tainted": false
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let turn_token = turn_resp["token"].as_str().unwrap().to_string();
+
+    // Unauthenticated callers fail closed with 401 on both endpoints.
+    assert_eq!(
+        http.post(format!("{base}/api/v1/relay/tools"))
+            .json(&json!({ "tab_id": "tab-beta" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        http.post(format!("{base}/api/v1/relay/request"))
+            .json(&json!({ "kind": "state", "tab_id": "tab-beta" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Wrong caller presenting the delegated TurnToken fails closed with 403.
+    assert_eq!(
+        http.post(format!("{base}/api/v1/relay/tools"))
+            .bearer_auth("peer-tok")
+            .header(TURN_TOKEN_HEADER, &turn_token)
+            .json(&json!({ "tab_id": "tab-beta" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        http.post(format!("{base}/api/v1/relay/request"))
+            .bearer_auth("peer-tok")
+            .header(TURN_TOKEN_HEADER, &turn_token)
+            .json(&json!({ "kind": "state", "tab_id": "tab-beta" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Conflicting kind on /tools, missing/invalid kind & unsafe call args on /request -> 400.
+    assert_eq!(
+        http.post(format!("{base}/api/v1/relay/tools"))
+            .bearer_auth("owner-tok")
+            .json(&json!({ "kind": "state", "tab_id": "tab-beta" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        http.post(format!("{base}/api/v1/relay/request"))
+            .bearer_auth("owner-tok")
+            .json(&json!({ "tab_id": "tab-beta" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        http.post(format!("{base}/api/v1/relay/request"))
+            .bearer_auth("owner-tok")
+            .json(&json!({ "kind": "bogus", "tab_id": "tab-beta" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        http.post(format!("{base}/api/v1/relay/request"))
+            .bearer_auth("owner-tok")
+            .json(&json!({
+                "kind": "call",
+                "tab_id": "tab-beta",
+                "tool": "ui.click",
+                "args": { "__proto__": { "x": 1 } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let mut sse_resp = http
+        .get(format!("{base}/api/v1/relay/events?tab_id=tab-beta"))
+        .bearer_auth("owner-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+
+    async fn next_drive_frame(resp: &mut reqwest::Response) -> Value {
+        let mut buf = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Some(pos) = buf.find("event: ui_drive_req") {
+                let tail = &buf[pos..];
+                if let Some(end) = tail.find("\n\n") {
+                    let data_line = tail[..end]
+                        .lines()
+                        .find(|l| l.starts_with("data:") && l.contains("req_id"))
+                        .expect("expected ui_drive_req data line");
+                    return serde_json::from_str::<Value>(
+                        data_line.trim_start_matches("data:").trim(),
+                    )
+                    .unwrap();
+                }
+            }
+            if let Ok(Ok(Some(chunk))) =
+                tokio::time::timeout(Duration::from_millis(250), resp.chunk()).await
+            {
+                buf.push_str(&String::from_utf8_lossy(&chunk));
+            }
+        }
+        panic!("timed out waiting for ui_drive_req frame; got: {buf}");
+    }
+
+    let sample_tools = json!([
+        { "name": "ui.inspect", "door": "read", "read_only": true, "taint_safe": true },
+        { "name": "ui.read_secret", "door": "read", "read_only": true, "taint_safe": false },
+        { "name": "ui.toggle", "door": "two_way" },
+        { "name": "ui.delete", "door": "one_way" }
+    ]);
+
+    // 1. Untainted owner POST /api/v1/relay/tools returns all projected tools.
+    let owner_tools_task = {
+        let (h, b) = (http.clone(), base.clone());
+        tokio::spawn(async move {
+            h.post(format!("{b}/api/v1/relay/tools"))
+                .bearer_auth("owner-tok")
+                .json(&json!({ "tab_id": "tab-beta", "timeout_ms": 5000 }))
+                .send()
+                .await
+                .unwrap()
+        })
+    };
+    let frame1 = next_drive_frame(&mut sse_resp).await;
+    assert_eq!(frame1["kind"], "tools");
+    assert_eq!(
+        http.post(format!("{base}/api/v1/relay/reply"))
+            .bearer_auth("owner-tok")
+            .json(&json!({
+                "req_id": frame1["req_id"],
+                "tab_id": "tab-beta",
+                "reply_nonce": frame1["reply_nonce"],
+                "ok": true,
+                "result": { "tools": sample_tools }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let owner_tools_resp = owner_tools_task.await.unwrap();
+    assert_eq!(owner_tools_resp.status(), StatusCode::OK);
+    let owner_tools_json: Value = owner_tools_resp.json().await.unwrap();
+    assert_eq!(owner_tools_json["ok"], true);
+    assert_eq!(owner_tools_json["surface_tainted"], false);
+    assert_eq!(owner_tools_json["tools"].as_array().unwrap().len(), 4);
+
+    // 2. Tainted delegated POST /api/v1/relay/tools clamps to read + taint_safe tools only.
+    let tainted_tools_task = {
+        let (h, b, tt) = (http.clone(), base.clone(), turn_token.clone());
+        tokio::spawn(async move {
+            h.post(format!("{b}/api/v1/relay/tools"))
+                .bearer_auth("agent-tok")
+                .header(TURN_TOKEN_HEADER, &tt)
+                .json(&json!({ "tab_id": "tab-beta", "timeout_ms": 5000 }))
+                .send()
+                .await
+                .unwrap()
+        })
+    };
+    let frame2 = next_drive_frame(&mut sse_resp).await;
+    assert_eq!(frame2["kind"], "tools");
+    assert_eq!(frame2["tainted"], true);
+    assert_eq!(
+        http.post(format!("{base}/api/v1/relay/reply"))
+            .bearer_auth("owner-tok")
+            .json(&json!({
+                "req_id": frame2["req_id"],
+                "tab_id": "tab-beta",
+                "reply_nonce": frame2["reply_nonce"],
+                "ok": true,
+                "result": { "tools": sample_tools }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let tainted_tools_resp = tainted_tools_task.await.unwrap();
+    assert_eq!(tainted_tools_resp.status(), StatusCode::OK);
+    let tainted_tools_json: Value = tainted_tools_resp.json().await.unwrap();
+    assert_eq!(tainted_tools_json["surface_tainted"], true);
+    let kept: Vec<&str> = tainted_tools_json["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(kept, vec!["ui.inspect"]);
+
+    // 3. POST /api/v1/relay/request rejects tainted kind=call (403) and round-trips kind=state & owner kind=call.
+    assert_eq!(
+        http.post(format!("{base}/api/v1/relay/request"))
+            .bearer_auth("agent-tok")
+            .header(TURN_TOKEN_HEADER, &turn_token)
+            .json(&json!({
+                "kind": "call",
+                "tab_id": "tab-beta",
+                "tool": "ui.toggle",
+                "args": {}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let req_state_task = {
+        let (h, b, tt) = (http.clone(), base.clone(), turn_token.clone());
+        tokio::spawn(async move {
+            h.post(format!("{b}/api/v1/relay/request"))
+                .bearer_auth("agent-tok")
+                .header(TURN_TOKEN_HEADER, &tt)
+                .json(&json!({ "kind": "state", "tab_id": "tab-beta", "timeout_ms": 5000 }))
+                .send()
+                .await
+                .unwrap()
+        })
+    };
+    let frame3 = next_drive_frame(&mut sse_resp).await;
+    assert_eq!(frame3["kind"], "state");
+    assert_eq!(
+        http.post(format!("{base}/api/v1/relay/reply"))
+            .bearer_auth("owner-tok")
+            .json(&json!({
+                "req_id": frame3["req_id"],
+                "tab_id": "tab-beta",
+                "reply_nonce": frame3["reply_nonce"],
+                "ok": true,
+                "result": { "route": "/tasks", "epoch": 7 }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let req_state_resp = req_state_task.await.unwrap();
+    assert_eq!(req_state_resp.status(), StatusCode::OK);
+    let req_state_json: Value = req_state_resp.json().await.unwrap();
+    assert_eq!(req_state_json["ok"], true);
+    assert_eq!(req_state_json["state"]["epoch"], 7);
+
+    let req_call_task = {
+        let (h, b) = (http.clone(), base.clone());
+        tokio::spawn(async move {
+            h.post(format!("{b}/api/v1/relay/request"))
+                .bearer_auth("owner-tok")
+                .json(&json!({
+                    "kind": "call",
+                    "tab_id": "tab-beta",
+                    "tool": "ui.toggle",
+                    "args": { "id": "t-1" },
+                    "timeout_ms": 5000
+                }))
+                .send()
+                .await
+                .unwrap()
+        })
+    };
+    let frame4 = next_drive_frame(&mut sse_resp).await;
+    assert_eq!(frame4["kind"], "call");
+    assert_eq!(frame4["tool"], "ui.toggle");
+    assert_eq!(
+        http.post(format!("{base}/api/v1/relay/reply"))
+            .bearer_auth("owner-tok")
+            .json(&json!({
+                "req_id": frame4["req_id"],
+                "tab_id": "tab-beta",
+                "reply_nonce": frame4["reply_nonce"],
+                "ok": true,
+                "client_op_id": "op-42",
+                "result": { "toggled": true }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let req_call_resp = req_call_task.await.unwrap();
+    assert_eq!(req_call_resp.status(), StatusCode::OK);
+    let req_call_json: Value = req_call_resp.json().await.unwrap();
+    assert_eq!(req_call_json["ok"], true);
+    assert_eq!(req_call_json["client_op_id"], "op-42");
+    assert_eq!(req_call_json["result"]["toggled"], true);
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn push_ssrf_vapid_subscriptions_device_revocation_and_bounded_delta() {
     // 1. SSRF URL validation unit gates.
     assert!(validate_webpush_endpoint("http://push.example.com/v1").is_err());

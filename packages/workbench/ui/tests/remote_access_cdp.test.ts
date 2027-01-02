@@ -806,7 +806,10 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
     // Symmetric close via Escape restores focus & leaves 0 stuck visible inert/scroll-lock.
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
-    await waitFor('!document.querySelector("#workbench-settings-pair-dialog[open]")', 'dialog closed via Escape');
+    await waitFor(
+      '!document.querySelector("#workbench-settings-pair-dialog[open]") && !document.querySelector("#workbench-settings-pair-dialog dialog[open]") && !document.querySelector(\'[data-state="exiting"]\')',
+      'dialog closed via Escape and exit transition settled',
+    );
     const afterEsc = await cdp.evalJs<{ focusedAction: string | null; inertCount: number; hostInert: boolean; scrollLocked: boolean }>(`({
       focusedAction: document.activeElement?.dataset?.action ?? null,
       inertCount: document.querySelectorAll('[inert]:not([hidden])').length,

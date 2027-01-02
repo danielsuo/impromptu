@@ -815,6 +815,142 @@ describe('agent/ui behavioral model & transport', () => {
       toggleCalls[3]!.d.reject(new mod.AgentsApiError(500, 'http_error', 'late'));
       await flush();
       assert.equal(activeToasts().length, 0);
+
+      // 7. createAgentsCtrl confirm-gate (ask): offline blocks, cancel skips RPC, confirm executes, unmount aborts.
+      const openedGates: Array<{
+        el: FakeNode & {
+          title?: string;
+          confirmLabel?: string;
+          cancelLabel?: string;
+          reversibility?: string;
+          requireTrusted?: boolean;
+          open?: boolean;
+        };
+        resolve: (ok: boolean) => void;
+      }> = [];
+      class GateFakeNode extends FakeNode {
+        title = '';
+        confirmLabel = '';
+        cancelLabel = '';
+        reversibility = '';
+        requireTrusted = false;
+        open = false;
+        private resolver: ((ok: boolean) => void) | null = null;
+        waitForDecision(): Promise<boolean> {
+          return new Promise<boolean>((r) => {
+            this.resolver = r;
+            openedGates.push({
+              el: this,
+              resolve: (ok) => { const fn = this.resolver; this.resolver = null; fn?.(ok); },
+            });
+          });
+        }
+        override remove(): void {
+          super.remove();
+          const fn = this.resolver;
+          this.resolver = null;
+          fn?.(false);
+        }
+      }
+      const gDoc = new FakeDoc();
+      const origCreate = gDoc.createElement.bind(gDoc);
+      gDoc.createElement = (tag: string): FakeNode => {
+        if (tag.toLowerCase() === 'imp-confirm-gate') {
+          const g = new GateFakeNode(tag);
+          g.ownerDocument = gDoc;
+          return g;
+        }
+        return origCreate(tag);
+      };
+      const deletedSecrets: Array<[string, string]> = [];
+      const grantedSecrets: Array<[string, unknown]> = [];
+      const gView = new ImpAgentsView() as unknown as FakeNode & InstanceType<typeof ImpAgentsView>;
+      gView.ownerDocument = gDoc;
+      gView.autoLoad = false;
+      gView.clock = () => 1_900_000;
+      gView.transport = {
+        fetchRuntimes: async () => ({
+          ok: true,
+          runtimes: [{
+            runtime_id: 'codex', plugin_id: 'codex', display_name: 'Codex',
+            enabled: true, registered: true, running: true,
+            models: ['m1'], presets: [], capabilities: {},
+            setup: {
+              plugin: 'codex', enabled: true, has_setup: true, state: 'ready', badge: 'Ready', summary: '',
+              binaries: [],
+              secrets: [
+                { key: 'OPENAI_API_KEY', env_var: 'OPENAI_API_KEY', present: true, backend: 'vault' },
+                { key: 'SHARED_KEY', env_var: 'SHARED_KEY', present: false, grant_required: true, shareable_from: 'other' },
+              ],
+              checked_at_ms: 1,
+            },
+          }],
+        }),
+        fetchPluginsSetup: async () => ({ ok: true, plugins: [] }),
+        fetchSessions: async () => ({ ok: true, sessions: [], pending_interactions: [], quota_wakes: [] }),
+        fetchQuota: async () => ({ ok: true, now_ms: 1_900_000, total_events: 0, billed_usd: 0, shadow_usd: 0, buckets: [], quota_profiles: [], quota_snapshots: [], quota_wakes: [] }),
+        deleteSecret: async (pid: string, key: string) => { deletedSecrets.push([pid, key]); return { ok: true }; },
+        putSecret: async (pid: string, req: unknown) => { grantedSecrets.push([pid, req]); return { ok: true }; },
+        openEvents: () => ({ addEventListener() {}, close() {} }),
+      } as unknown as typeof gView.transport;
+      const prevDoc = (globalThis as Record<string, unknown>)['document'];
+      (globalThis as Record<string, unknown>)['document'] = gDoc;
+      try {
+        gDoc.body.appendChild(gView);
+        gView.connectedCallback();
+        await gView.refreshAll();
+        gView.querySelector('[data-testid="runtime-setup-toggle"]')!.dispatch('click');
+        await flush();
+        const delBtn = () => gView.querySelector('[data-testid="secret-delete-OPENAI_API_KEY"]')!;
+        const grantBtn = () => gView.querySelector('[data-testid="secret-grant-SHARED_KEY"]')!;
+        assert.ok(delBtn(), 'expected secret-delete button');
+        assert.ok(grantBtn(), 'expected secret-grant button');
+
+        // Offline blocks before opening <imp-confirm-gate>.
+        gDoc.nav.onLine = false;
+        delBtn().dispatch('click');
+        await flush();
+        assert.equal(openedGates.length, 0, 'createAgentsCtrl must not open imp-confirm-gate while offline');
+        assert.equal(deletedSecrets.length, 0);
+        gDoc.nav.onLine = true;
+
+        // Cancel delete -> 0 deleteSecret calls and gate removed.
+        delBtn().dispatch('click');
+        await flush();
+        assert.equal(openedGates.length, 1);
+        assert.equal(openedGates[0]!.el.reversibility, 'one-way');
+        assert.equal(openedGates[0]!.el.requireTrusted, true);
+        assert.equal(openedGates[0]!.el.tone, 'danger');
+        assert.equal(openedGates[0]!.el.confirmLabel, 'Delete key');
+        openedGates[0]!.resolve(false);
+        await flush();
+        assert.equal(deletedSecrets.length, 0);
+        assert.equal(gDoc.querySelector('imp-confirm-gate'), null);
+
+        // Confirm delete -> invokes deleteSecret once and removes gate.
+        delBtn().dispatch('click');
+        await flush();
+        assert.equal(openedGates.length, 2);
+        openedGates[1]!.resolve(true);
+        await flush();
+        assert.deepEqual(deletedSecrets, [['codex', 'OPENAI_API_KEY']]);
+        assert.equal(gDoc.querySelector('imp-confirm-gate'), null);
+
+        // Unmount/abort while share (two-way) confirm-gate is open -> dismisses gate and skips putSecret.
+        grantBtn().dispatch('click');
+        await flush();
+        assert.equal(openedGates.length, 3);
+        assert.equal(openedGates[2]!.el.reversibility, 'two-way');
+        gView.remove();
+        gView.disconnectedCallback();
+        await flush();
+        assert.equal(grantedSecrets.length, 0);
+        assert.equal(gDoc.querySelector('imp-confirm-gate'), null);
+      } finally {
+        if (gView.isConnected) { gView.remove(); gView.disconnectedCallback(); }
+        if (prevDoc === undefined) delete (globalThis as Record<string, unknown>)['document'];
+        else (globalThis as Record<string, unknown>)['document'] = prevDoc;
+      }
     } finally {
       if (view.isConnected) { view.remove(); view.disconnectedCallback(); }
       if (prevHtmlEl === undefined) delete (globalThis as Record<string, unknown>)['HTMLElement'];

@@ -4847,4 +4847,176 @@ describe('packages/views/ui — manifest, budgets, purity, domain model, and off
       ac.abort();
     }
   });
+
+  it('createDocDispatcher without hostDispatcher seals one-way commands behind imp-confirm-gate (offline, cancel, confirm)', async () => {
+    const { createDocDispatcher } = await import('../views_dom.ts');
+    const { CONFIRM_GUARD_MS } = await import('@imp/components/confirm_gate');
+    interface GateNode {
+      tagName: string;
+      isConnected: boolean;
+      open: boolean;
+      title?: string;
+      description?: string;
+      confirmLabel?: string;
+      tone?: string;
+      reversibility?: string;
+      requireTrusted?: boolean;
+      guardMs?: number;
+      waitForDecision: () => Promise<boolean>;
+      remove: () => void;
+    }
+    const opened: Array<{ gate: GateNode; resolve: (ok: boolean) => void }> = [];
+    const bodyChildren: unknown[] = [];
+    const fakeDoc: Record<string, unknown> = {};
+    const mkStubEl = (tag: string): Record<string, unknown> => {
+      const attrs = new Map<string, string>();
+      const kids: unknown[] = [];
+      const el: Record<string, unknown> = {
+        tagName: tag.toUpperCase(),
+        ownerDocument: fakeDoc,
+        isConnected: false,
+        dataset: {},
+        className: '',
+        textContent: '',
+        style: { setProperty() {}, removeProperty() {} },
+        setAttribute(k: string, v: string) { attrs.set(k, v); },
+        getAttribute(k: string) { return attrs.get(k) ?? null; },
+        hasAttribute(k: string) { return attrs.has(k); },
+        removeAttribute(k: string) { attrs.delete(k); },
+        addEventListener() {},
+        removeEventListener() {},
+        appendChild(c: Record<string, unknown>) { c['isConnected'] = true; kids.push(c); return c; },
+        append(...cs: Array<Record<string, unknown>>) { for (const c of cs) { c['isConnected'] = true; kids.push(c); } },
+        contains() { return false; },
+        closest() { return null; },
+        querySelector() { return null; },
+        querySelectorAll() { return []; },
+        remove() { el['isConnected'] = false; },
+        dismiss() { el['dismissed'] = true; el['isConnected'] = false; },
+      };
+      return el;
+    };
+    const fakeBody = {
+      ...mkStubEl('body'),
+      isConnected: true,
+      appendChild(c: Record<string, unknown>) { c['isConnected'] = true; bodyChildren.push(c); return c; },
+    };
+    const emittedToasts: Array<Record<string, unknown>> = [];
+    fakeDoc['body'] = fakeBody;
+    fakeDoc['documentElement'] = mkStubEl('html');
+    fakeDoc['activeElement'] = null;
+    fakeDoc['defaultView'] = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      getComputedStyle: () => ({ direction: 'ltr', getPropertyValue: () => '' }),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    fakeDoc['addEventListener'] = () => {};
+    fakeDoc['removeEventListener'] = () => {};
+    fakeDoc['querySelector'] = () => null;
+    fakeDoc['querySelectorAll'] = () => [];
+    fakeDoc['createElement'] = (tag: string) => {
+      const lower = tag.toLowerCase();
+      if (lower === 'imp-confirm-gate') {
+        let resolver: ((ok: boolean) => void) | null = null;
+        const gate: GateNode = {
+          tagName: 'IMP-CONFIRM-GATE',
+          isConnected: false,
+          open: false,
+          waitForDecision() {
+            return new Promise<boolean>((r) => {
+              resolver = r;
+              opened.push({ gate, resolve: (ok) => { const fn = resolver; resolver = null; fn?.(ok); } });
+            });
+          },
+          remove() {
+            const idx = bodyChildren.indexOf(gate);
+            if (idx >= 0) bodyChildren.splice(idx, 1);
+            gate.isConnected = false;
+            const fn = resolver;
+            resolver = null;
+            fn?.(false);
+          },
+        };
+        return gate;
+      }
+      const el = mkStubEl(tag);
+      if (lower === 'imp-toast') emittedToasts.push(el);
+      return el;
+    };
+
+    const prevDoc = (globalThis as Record<string, unknown>)['document'];
+    (globalThis as Record<string, unknown>)['document'] = fakeDoc;
+    const ac = new AbortController();
+    const tick = async () => { await new Promise<void>((r) => setTimeout(r, 20)); };
+    try {
+      let offline = true;
+      let runs = 0;
+      const { dispatcher } = createDocDispatcher(fakeDoc as unknown as Document, () => offline, ac.signal);
+      dispatcher.registerCommand(null, {
+        id: 'view.purge',
+        title: 'Purge items',
+        description: 'Permanently purges archived items.',
+        door: 'one-way',
+        capabilities: ['state.write'],
+        confirm: () => ({
+          title: 'Purge archived items?',
+          summary: 'Cannot be undone',
+          target: 'archive-7',
+          actionLabel: 'Purge now',
+          tone: 'danger',
+        }),
+        run: () => {
+          runs += 1;
+          return { value: 'purged' };
+        },
+      }, ac.signal);
+
+      const opts = { source: 'pointer' as const, manifest: { capabilities: ['state.write' as const], writes: ['*'] } };
+
+      // Offline -> E_OFFLINE_ONE_WAY, no confirm gate opened, handler not run.
+      const offRes = await dispatcher.dispatch('view.purge', {}, opts);
+      assert.equal(offRes.ok, false);
+      if (!offRes.ok) assert.equal(offRes.code, 'E_OFFLINE_ONE_WAY');
+      assert.equal(opened.length, 0);
+      assert.equal(runs, 0);
+      assert.equal(emittedToasts.some((t) => String(t['description'] ?? '').includes('E_OFFLINE_ONE_WAY')), true);
+
+      // Cancel -> gate opened with trusted one-way guard & target in description, handler not run, gate removed.
+      offline = false;
+      const cancelP = dispatcher.dispatch('view.purge', {}, opts);
+      await tick();
+      assert.equal(opened.length, 1);
+      assert.equal(opened[0]!.gate.open, true);
+      assert.equal(opened[0]!.gate.title, 'Purge archived items?');
+      assert.equal(opened[0]!.gate.description, 'Cannot be undone (archive-7)');
+      assert.equal(opened[0]!.gate.confirmLabel, 'Purge now');
+      assert.equal(opened[0]!.gate.tone, 'danger');
+      assert.equal(opened[0]!.gate.reversibility, 'one-way');
+      assert.equal(opened[0]!.gate.requireTrusted, true);
+      assert.equal(opened[0]!.gate.guardMs, CONFIRM_GUARD_MS);
+      opened[0]!.resolve(false);
+      const cancelRes = await cancelP;
+      assert.equal(cancelRes.ok, false);
+      if (!cancelRes.ok) assert.equal(cancelRes.code, 'E_CANCELLED');
+      assert.equal(runs, 0);
+      assert.equal(opened[0]!.gate.isConnected, false);
+
+      // Confirm -> handler executes once and gate is removed.
+      const okP = dispatcher.dispatch('view.purge', {}, opts);
+      await tick();
+      assert.equal(opened.length, 2);
+      opened[1]!.resolve(true);
+      const okRes = await okP;
+      assert.equal(okRes.ok, true);
+      if (okRes.ok) assert.equal(okRes.value, 'purged');
+      assert.equal(runs, 1);
+      assert.equal(opened[1]!.gate.isConnected, false);
+    } finally {
+      ac.abort();
+      if (prevDoc === undefined) delete (globalThis as Record<string, unknown>)['document'];
+      else (globalThis as Record<string, unknown>)['document'] = prevDoc;
+    }
+  });
 });

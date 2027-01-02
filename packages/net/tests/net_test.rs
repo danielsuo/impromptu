@@ -1061,3 +1061,83 @@ async fn emit_event_clamps_shared_and_malformed_turns_and_preserves_personal_pri
     }
 }
 
+#[tokio::test]
+async fn http_trailing_slash_route_dispatches_and_fails_closed() {
+    let received = Arc::new(Mutex::new(Vec::<EmitMsg>::new()));
+    let rm = received.clone();
+    let msg_sink: EmitMsgSink = Arc::new(move |msg| {
+        rm.lock().unwrap().push(msg);
+    });
+    let cfg = NetEventsConfig {
+        http_listen: Some("127.0.0.1:0".into()),
+        bearer_token: Some("tok-slash".into()),
+        ..Default::default()
+    };
+    let handle = net::start_listeners(
+        &cfg,
+        ServerState { msg_sink: Some(msg_sink), ..Default::default() },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let addr = handle.http_addr().unwrap();
+
+    // Missing and wrong bearer tokens fail closed on trailing-slash POST /events/.
+    assert_eq!(
+        http_status(addr, "/events/", None, br#"{"kind":"ping","payload":{}}"#).await,
+        401
+    );
+    assert_eq!(
+        http_status(addr, "/events/", Some("Bearer wrong"), br#"{"kind":"ping","payload":{}}"#)
+            .await,
+        401
+    );
+    // Malformed / non-object JSON and unknown trailing-slash op fail closed.
+    assert_eq!(http_status(addr, "/events/", Some("Bearer tok-slash"), br#"{bad"#).await, 400);
+    assert_eq!(http_status(addr, "/events/", Some("Bearer tok-slash"), br#"[1,2]"#).await, 400);
+    assert_eq!(
+        http_status(addr, "/unknown/", Some("Bearer tok-slash"), br#"{"kind":"ping"}"#).await,
+        404
+    );
+    assert!(received.lock().unwrap().is_empty(), "rejected requests must not reach sink");
+
+    // Authorized POST /events/ dispatches to the sink and returns 200.
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/events/"))
+        .timeout(Duration::from_secs(5))
+        .header("Authorization", "Bearer tok-slash")
+        .header("Content-Type", "application/json")
+        .body(br#"{"kind":"external","payload":{"via":"trailing-slash"},"priority":1}"#.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body, json!({"ok": true}));
+    {
+        let msgs = received.lock().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].kind, "external");
+        assert_eq!(msgs[0].priority, 1);
+        assert_eq!(msgs[0].payload["via"], "trailing-slash");
+    }
+    handle.shutdown().await;
+
+    // Without a configured sink, authorized POST /events/ returns 501 Not Implemented.
+    let no_sink = net::start_listeners(&cfg, ServerState::default(), CancellationToken::new())
+        .await
+        .unwrap();
+    let no_sink_addr = no_sink.http_addr().unwrap();
+    assert_eq!(
+        http_status(
+            no_sink_addr,
+            "/events/",
+            Some("Bearer tok-slash"),
+            br#"{"kind":"ping","payload":{}}"#,
+        )
+        .await,
+        501
+    );
+    no_sink.shutdown().await;
+}
+

@@ -1093,6 +1093,41 @@ describe('Cloud C6 — Workbench & Demo Cloud UI (T-CLOUD-13, T-CLOUD-14)', () =
 
     ac.abort();
     assert.equal(sseClosed, true, 'SSE stream must close on abort');
+
+    // Owned #workbench-cloud-confirm (no opts.confirmGate): cancel -> 0 starts, confirm -> 1 start, abort removes gate.
+    const ownDoc = new FakeDocument();
+    const ownHost = ownDoc.createElement('div');
+    ownDoc.body.append(ownHost);
+    const ownAc = new AbortController();
+    curMig = null;
+    curMirror = makeMirror({ lag_events: 0, phase: 'caught_up', cutover_eligible: true });
+    const startsBefore = starts.length;
+    cloudSettings.mountCloudSettings(ownHost as unknown as HTMLElement, {
+      api,
+      getApprovedBy: () => 'alice',
+      signal: ownAc.signal,
+    });
+    await flush(20);
+    const ownGate = ownDoc.getElementById('workbench-cloud-confirm');
+    assert.ok(ownGate, 'mountCloudSettings must create #workbench-cloud-confirm when confirmGate is omitted');
+    assert.equal(ownGate.reversibility, 'one-way');
+    assert.equal(ownGate.requireTrusted, true);
+    byAction(ownHost, 'start-live-mirror')!.click();
+    await flush(15);
+    assert.equal(ownGate.open, true);
+    ownGate.onCancel!();
+    ownGate.open = false;
+    await flush(10);
+    assert.equal(starts.length, startsBefore, 'cancelling #workbench-cloud-confirm must not start mirror');
+    byAction(ownHost, 'start-live-mirror')!.click();
+    await flush(15);
+    assert.equal(ownGate.open, true);
+    ownGate.onConfirm!();
+    ownGate.open = false;
+    await flush(20);
+    assert.equal(starts.length, startsBefore + 1, 'confirming #workbench-cloud-confirm must start mirror');
+    ownAc.abort();
+    assert.equal(ownDoc.getElementById('workbench-cloud-confirm'), null, 'abort must remove owned #workbench-cloud-confirm');
   });
 
   it('5. enforces non-Owner read-only topology summary, 403 cutover rejection, and HTTP wire contract', async () => {

@@ -988,4 +988,161 @@ describe('Self-Update U5 behavioral contracts', () => {
     assert.equal(upCat?.server.totalPendingCount, undefined);
     assert.equal(upCat?.server.pendingChanges, undefined);
   });
+
+  it('openUpdateConfirmGate mounts [data-part="update-confirm-gate"], filters release URLs, and handles cancel, confirm, and abort', async () => {
+    const resolvers: Array<(ok: boolean) => void> = [];
+    class MiniEl {
+      tagName: string;
+      ownerDocument: MiniDoc;
+      parentElement: MiniEl | null = null;
+      children: MiniEl[] = [];
+      dataset: Record<string, string> = {};
+      className = '';
+      textContent = '';
+      href = '';
+      target = '';
+      rel = '';
+      title = '';
+      description = '';
+      confirmLabel = '';
+      cancelLabel = '';
+      tone = '';
+      reversibility = '';
+      requireTrusted = false;
+      open = false;
+      isConnected = false;
+      private resolveFn: ((ok: boolean) => void) | null = null;
+      constructor(tag: string, doc: MiniDoc) {
+        this.tagName = tag.toUpperCase();
+        this.ownerDocument = doc;
+      }
+      appendChild<T extends MiniEl>(child: T): T {
+        child.parentElement = this;
+        child.isConnected = this.isConnected;
+        this.children.push(child);
+        return child;
+      }
+      append(...nodes: MiniEl[]): void { for (const n of nodes) this.appendChild(n); }
+      insertBefore(node: MiniEl, ref: MiniEl): MiniEl {
+        const idx = this.children.indexOf(ref);
+        node.parentElement = this;
+        node.isConnected = this.isConnected;
+        if (idx >= 0) this.children.splice(idx, 0, node);
+        else this.children.push(node);
+        return node;
+      }
+      remove(): void {
+        if (this.parentElement) {
+          this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+          this.parentElement = null;
+        }
+        this.isConnected = false;
+        const fn = this.resolveFn;
+        this.resolveFn = null;
+        fn?.(false);
+      }
+      waitForDecision(): Promise<boolean> {
+        return new Promise<boolean>((r) => {
+          this.resolveFn = r;
+          resolvers.push((ok) => {
+            const fn = this.resolveFn;
+            this.resolveFn = null;
+            fn?.(ok);
+          });
+        });
+      }
+      querySelector(sel: string): MiniEl | null {
+        const partM = /^\[data-part="([^"]+)"\]$/.exec(sel);
+        const slotM = /^\[data-slot="([^"]+)"\]$/.exec(sel);
+        const walk = (node: MiniEl): MiniEl | null => {
+          for (const c of node.children) {
+            if (partM && c.dataset['part'] === partM[1]) return c;
+            if (slotM && c.dataset['slot'] === slotM[1]) return c;
+            if (sel.startsWith('.') && c.className.split(/\s+/).includes(sel.slice(1))) return c;
+            const hit = walk(c);
+            if (hit) return hit;
+          }
+          return null;
+        };
+        return walk(this);
+      }
+    }
+    class MiniDoc {
+      defaultView = null;
+      adoptedStyleSheets: unknown[] = [];
+      body: MiniEl;
+      constructor() {
+        this.body = new MiniEl('body', this);
+        this.body.isConnected = true;
+      }
+      createElement(tag: string): MiniEl {
+        const el = new MiniEl(tag, this);
+        if (tag.toLowerCase() === 'imp-confirm-gate') {
+          const inner = new MiniEl('div', this);
+          inner.className = 'imp-cg-body';
+          const acts = new MiniEl('div', this);
+          acts.dataset['slot'] = 'actions';
+          inner.appendChild(acts);
+          el.appendChild(inner);
+        }
+        return el;
+      }
+    }
+
+    const doc = new MiniDoc();
+    let applied = 0;
+    const runGatedUpdate = async (releaseUrl?: string, signal?: AbortSignal): Promise<boolean> => {
+      const ok = await ver.openUpdateConfirmGate({
+        title: 'Update server',
+        description: 'Restarts after active turns drain.',
+        confirmLabel: 'Update now',
+        tone: 'warn',
+        host: doc.body as unknown as HTMLElement,
+        ...(releaseUrl !== undefined ? { releaseUrl } : {}),
+        ...(signal ? { signal } : {}),
+      });
+      if (ok) applied += 1;
+      return ok;
+    };
+
+    // Cancel path: unsafe javascript: releaseUrl omitted, resolves false, action not run, gate removed.
+    const cancelP = runGatedUpdate('javascript:alert(1)');
+    const g1 = doc.body.querySelector('[data-part="update-confirm-gate"]');
+    assert.ok(g1, 'expected [data-part="update-confirm-gate"] mounted');
+    assert.equal(g1.open, true);
+    assert.equal(g1.reversibility, 'one-way');
+    assert.equal(g1.requireTrusted, true);
+    assert.equal(g1.confirmLabel, 'Update now');
+    assert.equal(g1.cancelLabel, 'Cancel');
+    assert.equal(g1.querySelector('[data-part="confirm-release-link"]'), null, 'unsafe releaseUrl must be dropped');
+    resolvers.pop()!(false);
+    assert.equal(await cancelP, false);
+    assert.equal(applied, 0);
+    assert.equal(doc.body.querySelector('[data-part="update-confirm-gate"]'), null);
+
+    // Abort path (in-flight + pre-aborted): removes gate and resolves false without applying.
+    const ac = new AbortController();
+    const abortP = runGatedUpdate(undefined, ac.signal);
+    assert.ok(doc.body.querySelector('[data-part="update-confirm-gate"]'));
+    ac.abort();
+    assert.equal(await abortP, false);
+    assert.equal(applied, 0);
+    assert.equal(doc.body.querySelector('[data-part="update-confirm-gate"]'), null);
+    assert.equal(await runGatedUpdate(undefined, ac.signal), false);
+    assert.equal(doc.body.querySelector('[data-part="update-confirm-gate"]'), null);
+
+    // Confirm path: safe https releaseUrl inserted before actions, resolves true, action runs, gate removed.
+    const confirmP = runGatedUpdate('https://example.com/releases/v0.4.3');
+    const g2 = doc.body.querySelector('[data-part="update-confirm-gate"]');
+    assert.ok(g2);
+    const link = g2.querySelector('[data-part="confirm-release-link"]');
+    assert.ok(link);
+    assert.equal(link.href, 'https://example.com/releases/v0.4.3');
+    assert.equal(link.rel, 'noopener noreferrer');
+    assert.equal(g2.querySelector('.imp-cg-body')?.children[0], link);
+    resolvers.pop()!(true);
+    assert.equal(await confirmP, true);
+    assert.equal(applied, 1);
+    assert.equal(doc.body.querySelector('[data-part="update-confirm-gate"]'), null);
+  });
 });

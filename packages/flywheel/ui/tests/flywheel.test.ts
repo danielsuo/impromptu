@@ -675,6 +675,121 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
     h.abort();
   });
 
+  it('packages/flywheel/ui/index.ts askConfirmGate handles cancel, re-entrancy guard, confirm, and abort on one-way controls', async () => {
+    const indexMod = await import(pathToFileURL(resolve(REPO_ROOT, 'packages/flywheel/ui/index.ts')).href);
+    assert.equal(typeof indexMod.registerWidgets, 'function');
+
+    const posts: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const h = mountFakeController(async (url, init) => {
+      if (init?.method === 'POST') {
+        const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        posts.push({ url, body });
+        return jsonResp({
+          ok: true,
+          receipt: { op_id: String(body['client_op_id'] ?? ''), store_seq: 101, door: 'one_way', actor: 'owner', undo: null },
+        });
+      }
+      if (url.startsWith('/api/flywheel/health')) return jsonResp({ now_ms: 1_700_000_000_000, suites: [] });
+      return jsonResp(mkDash());
+    });
+    await h.flush();
+
+    interface FakeGate {
+      tagName: string;
+      isConnected: boolean;
+      open: boolean;
+      title?: string;
+      reversibility?: string;
+      waitForDecision: () => Promise<boolean>;
+      remove: () => void;
+    }
+    const opened: Array<{ gate: FakeGate; resolve: (ok: boolean) => void }> = [];
+    const bodyChildren: FakeGate[] = [];
+    const fakeDoc = h.doc as unknown as Record<string, unknown>;
+    const origCreate = fakeDoc['createElement'] as (tag?: string) => unknown;
+    const fakeBody = {
+      ownerDocument: fakeDoc,
+      appendChild(el: FakeGate) {
+        el.isConnected = true;
+        bodyChildren.push(el);
+        return el;
+      },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+    fakeDoc['body'] = fakeBody;
+    fakeDoc['querySelector'] = () => null;
+    fakeDoc['createElement'] = (tag?: string) => {
+      if (tag?.toLowerCase() === 'imp-confirm-gate') {
+        let resolver: ((ok: boolean) => void) | null = null;
+        const gate: FakeGate = {
+          tagName: 'IMP-CONFIRM-GATE',
+          isConnected: false,
+          open: false,
+          waitForDecision() {
+            return new Promise<boolean>((r) => {
+              resolver = r;
+              opened.push({ gate, resolve: (ok) => { const fn = resolver; resolver = null; fn?.(ok); } });
+            });
+          },
+          remove() {
+            const idx = bodyChildren.indexOf(gate);
+            if (idx >= 0) bodyChildren.splice(idx, 1);
+            gate.isConnected = false;
+            const fn = resolver;
+            resolver = null;
+            fn?.(false);
+          },
+        };
+        return gate;
+      }
+      return origCreate(tag);
+    };
+
+    const prevDoc = (globalThis as Record<string, unknown>)['document'];
+    (globalThis as Record<string, unknown>)['document'] = fakeDoc;
+    try {
+      // Cancel + re-entrancy guard: second one-way request while confirmOpen is true is ignored.
+      h.cbs.onControl?.({ action: 'sync_dag_edges', task_ids: ['task-2'], dry_run: false });
+      await h.flush();
+      assert.equal(opened.length, 1);
+      assert.equal(opened[0]!.gate.open, true);
+      assert.equal(bodyChildren.length, 1);
+      h.cbs.onControl?.({ action: 'sync_dag_edges', task_ids: ['task-3'], dry_run: false });
+      await h.flush();
+      assert.equal(opened.length, 1, 'askConfirmGate must reject concurrent open while a gate is active');
+      opened[0]!.resolve(false);
+      await h.flush();
+      assert.equal(posts.length, 0, 'cancelling confirmGate must send 0 POSTs');
+      assert.equal(bodyChildren.length, 0);
+
+      // Confirm -> sends POST with confirmed: true and clears gate.
+      h.cbs.onControl?.({ action: 'sync_dag_edges', task_ids: ['task-2'], dry_run: false });
+      await h.flush();
+      assert.equal(opened.length, 2);
+      opened[1]!.resolve(true);
+      await h.flush();
+      assert.equal(posts.length, 1);
+      assert.equal(posts[0]!.body['action'], 'sync_dag_edges');
+      assert.equal(posts[0]!.body['dry_run'], false);
+      assert.equal(posts[0]!.body['confirmed'], true);
+      assert.equal(bodyChildren.length, 0);
+
+      // Abort while open -> removes gate and sends 0 additional POSTs.
+      h.cbs.onControl?.({ action: 'sync_dag_edges', task_ids: ['task-4'], dry_run: false });
+      await h.flush();
+      assert.equal(opened.length, 3);
+      h.abort();
+      await h.flush();
+      assert.equal(posts.length, 1);
+      assert.equal(bodyChildren.length, 0);
+    } finally {
+      h.abort();
+      if (prevDoc === undefined) delete (globalThis as Record<string, unknown>)['document'];
+      else (globalThis as Record<string, unknown>)['document'] = prevDoc;
+    }
+  });
+
   it('optimistically removes Flywheel triage attention rows at 0ms, dedups concurrent siblings, fences stale GETs, rolls back on 500/409, and gates one-way external triage', async () => {
     const mkItem = (bindingId: string, title: string, rev: string) => ({
       subject: `binding:${bindingId}`,
