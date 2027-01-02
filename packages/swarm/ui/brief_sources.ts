@@ -499,10 +499,11 @@ export function allowBriefInbox(
   const isFw = srcLc === 'flywheel' || Boolean(bindingId) || sw(n.id, 'inbox_decision_fw_') || sw(targetRef, 'lane:');
   const isCos = srcLc === 'cos' || Boolean(strOf(b['draft_id']) || strOf(b['loop_run_id'])) || sw(targetRef, 'cos:');
   const chatSrc = !isFw && !isCos && (!srcLc || srcLc === 'inbox' || CHAT_NATIVE_SOURCES.has(srcLc));
+  const hasThread = Boolean(tStr(b['thread_id']) || tStr(b['origin_thread_id']) || tStr(b['origin_message_id']));
   const gatesChat = chatSrc && (
     taskId
       ? chatTaskIds.has(taskId) && (kind === 'decision' || isChatPermissionInbox(n, kind, true))
-      : isChatPermissionInbox(n, kind, false)
+      : isChatPermissionInbox(n, kind, false, hasThread)
   );
   return (sources.has('chat_tasks') && gatesChat)
     || (isFw && sources.has('flywheel'))

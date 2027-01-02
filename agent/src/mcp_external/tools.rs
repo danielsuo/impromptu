@@ -2059,6 +2059,8 @@ fn post_message_tool() -> McpToolSpec {
                     channel: Some(channel),
                     to: opt_str_vec(args.get("to")),
                     waiting_on: Vec::new(),
+                    waiting_on_explicit: true,
+                    decision: None,
                 },
             )
             .await?;
@@ -2122,6 +2124,8 @@ fn reply_thread_tool() -> McpToolSpec {
                     channel: None,
                     to: opt_str_vec(args.get("to")),
                     waiting_on: Vec::new(),
+                    waiting_on_explicit: true,
+                    decision: None,
                 },
             )
             .await?;

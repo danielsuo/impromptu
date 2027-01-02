@@ -701,6 +701,7 @@ pub(crate) struct ReplyDecisionEmitSpec<'a> {
     pub(crate) msg_id: &'a str,
     pub(crate) msg_body: &'a str,
     pub(crate) thread_id: Option<&'a str>,
+    pub(crate) channel: Option<&'a str>,
     pub(crate) target_node: Option<&'a Node>,
     pub(crate) thread_node: Option<&'a Node>,
     pub(crate) desired_waits: &'a BTreeSet<String>,
@@ -742,7 +743,27 @@ pub(crate) fn plan_reply_decision_ops(
     let context = if let Some(ref ctx) = dec.why_blocked {
         ctx.clone()
     } else if !trimmed_body.is_empty() && find_raw_machine_id(trimmed_body).is_none() {
-        trimmed_body.to_string()
+        // `DecisionPacket::validate_structural` rejects control characters (including `\n`)
+        // in `context`; flatten multi-line reply bodies and preserve the original in
+        // `technical_details` so `store_reply(decision=...)` succeeds without `why_blocked`.
+        if trimmed_body.chars().any(char::is_control) {
+            if technical_details.is_none() {
+                technical_details = Some(trimmed_body.to_string());
+            }
+            let flat = trimmed_body
+                .split(char::is_control)
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !flat.is_empty() && find_raw_machine_id(&flat).is_none() {
+                flat
+            } else {
+                dec.question.clone()
+            }
+        } else {
+            trimmed_body.to_string()
+        }
     } else {
         if !trimmed_body.is_empty() && technical_details.is_none() {
             technical_details = Some(trimmed_body.to_string());
@@ -813,6 +834,9 @@ pub(crate) fn plan_reply_decision_ops(
         "metadata": Value::Object(metadata),
     });
     if let Some(obj) = inbox_body.as_object_mut() {
+        if let Some(ch) = spec.channel.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("channel".into(), json!(ch));
+        }
         if !dec.options.is_empty() {
             obj.insert("options".into(), json!(dec.options));
         }
@@ -830,16 +854,21 @@ pub(crate) fn plan_reply_decision_ops(
             );
         }
     }
+    let mut inbox_tags = vec![
+        AttentionReason::Decision.tag_str().to_string(),
+        TAG_DECISION_NODE.to_string(),
+        TAG_INBOX_READ.to_string(),
+        TAG_STATUS_PENDING.to_string(),
+    ];
+    if let Ok(thread_tag) = impromptu_core::state::normalize_tag(&format!("thread:{eff_thread_id}"))
+    {
+        inbox_tags.push(thread_tag);
+    }
     let pre = Precondition::NodeVersion { id: inbox_id.clone(), expected: 0 };
     let mut ops = vec![
         CommitOp::PutNode {
             id: Some(inbox_id.clone()),
-            tags: vec![
-                AttentionReason::Decision.tag_str().to_string(),
-                TAG_DECISION_NODE.to_string(),
-                TAG_INBOX_READ.to_string(),
-                TAG_STATUS_PENDING.to_string(),
-            ],
+            tags: inbox_tags,
             owner: spec.actor.to_string(),
             body: inbox_body,
         },
@@ -4430,9 +4459,12 @@ pub(crate) fn check_untagged_human_decision_reply(
     };
     Err(format!(
         "store_reply not posted: this human-directed reply appears to ask a question, \
-         confirmation, or decision without an explicit `waiting_on`. Re-call `store_reply` with \
-         `waiting_on: [\"{suggested}\"]` to mark the thread{work_hint} as waiting on the human \
-         (auto-clears on reply), or pass `waiting_on: []` if no human reply is needed."
+         confirmation, or decision without an explicit `waiting_on`. If the action is safe and \
+         reversible, proceed autonomously and report back with `waiting_on: []`. Otherwise re-call \
+         `store_reply` with `waiting_on: [\"{suggested}\"]` AND a structured `decision` \
+         (`question`, `why_blocked`, `options`, `recommendation`) to render a Decision Card and \
+         mark the thread{work_hint} as waiting on the human (auto-clears on reply), or pass \
+         `waiting_on: []` if no human reply is needed."
     ))
 }
 

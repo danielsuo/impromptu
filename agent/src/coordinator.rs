@@ -1862,7 +1862,11 @@ impl AgentCoordinator {
             mcp_capabilities: p.mcp_capabilities.clone(),
             mcp_mounts,
             subscribed_hooks: effective_hooks,
-            system_prompt_append: p.system_prompt_append.clone(),
+            system_prompt_append: crate::standing::merge_standing_system_prompt(
+                p.system_prompt_append.as_deref(),
+                rec.standing_deploy.is_some()
+                    && p.mcp_capabilities.iter().any(|c| c == "swarm"),
+            ),
             isolation: rec.isolation,
             account_id: rec.account_id.clone(),
             task_id: rec.task_id.clone(),

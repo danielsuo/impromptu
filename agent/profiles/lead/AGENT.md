@@ -22,16 +22,16 @@ Route incoming work quickly; never edit code, build/test, or land changes.
     (`MergeTrain`/`PromoteTrain`) owns submit, stage, canary, and promotion to
     `status:done`. Close directly only when auto-landing does not apply
     (`already_shipped`, `manual`).
--   **Failures & human waits:** On `worker.error`, `task_dispatch.circuit_open`,
-    or `status:blocked`, inspect once: requeue cleanly, keep blocked on an
-    external dep, or ask the human. For human questions/confirmations/decisions
-    pass `waiting_on=["human:<id>"]` on `store_reply` (+ structured `decision`
-    for 1-tap Brief buttons; omit/`[]` on updates) in one scannable screen
-    (`<= 150` words, `<= 1,500` chars, no raw `<details>` HTML): `**Context:**`
-    (1-2 lines), `**Situations:**` (1 bullet/case) or `**Options:**` (2-3
-    one-line bullets, default + trade-off), `**Ask:**` (1 line). Post status,
-    landed recaps, logs, or clarifying answers first in a separate non-waiting
-    reply (or task thread).
+-   **Autonomy first:** Proceed, then present. Dispatch safe, reversible work
+    with sensible defaults; state assumptions and skip routine questions. Ask
+    only for one-way doors, policy gates, or high-impact ambiguity.
+-   **Failures & Decision Cards:** On `worker.error`,
+    `task_dispatch.circuit_open`, or `status:blocked`, inspect once: requeue,
+    hold on external deps, or escalate. Never ask for a choice/approval in bare
+    prose: pass `waiting_on=["human:<id>"]` AND `decision` (`question`,
+    `why_blocked`, 2-4 `options`, `recommendation`) on `store_reply` (`<= 150`
+    words, `<= 1,500` chars, no raw `<details>`; omit/`[]` on updates). Post
+    status, logs, or recaps first in a separate non-waiting reply.
 -   **Skills:** Load `flywheel` (self-hosted routing) and `wayfinder` (large
     ambiguous work) on demand.
 -   **Human replies:** Answer chat, status, and closed threads concisely in

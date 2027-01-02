@@ -43,6 +43,7 @@ struct OpenRecord {
     open_mode: SessionOpenMode,
     cwd: String,
     model: Option<String>,
+    system_prompt_append: Option<String>,
     at: Instant,
     mcp: Option<McpBridgeDescriptor>,
     sink: AgentEventSink,
@@ -169,6 +170,7 @@ impl AgentRuntime for FakeStandingRuntime {
             open_mode: spec.open_mode,
             cwd: spec.cwd,
             model: spec.model.clone(),
+            system_prompt_append: spec.system_prompt_append.clone(),
             at: Instant::now(),
             mcp,
             sink: events,
@@ -696,6 +698,23 @@ restart = {{ policy = "on_failure", min_backoff_ms = 30, max_backoff_ms = 200 }}
     let sid = open0.session_id.clone();
     let rsid = open0.runtime_session_id.clone();
     assert_eq!(open0.cwd, work.to_string_lossy());
+    assert_eq!(
+        open0.system_prompt_append.as_deref(),
+        Some(impromptu_agents::STANDING_LEAD_AUTONOMY_PROMPT),
+        "standing swarm-capable lead must receive built-in autonomy + Decision Card contract"
+    );
+    let sp0 = open0.system_prompt_append.as_deref().unwrap();
+    for clause in [
+        "Proceed, then present",
+        "one-way door",
+        "Never bypass",
+        "bare chat prose",
+        "store_reply",
+        "decision",
+        "recommended_option_id",
+    ] {
+        assert!(sp0.contains(clause), "missing '{clause}' in standing prompt: {sp0}");
+    }
     assert!(open0.at <= Instant::now());
     assert!(rt.turns().is_empty(), "stale wake {} must not fire", stale.seq);
 
@@ -834,6 +853,15 @@ restart = {{ policy = "on_failure", min_backoff_ms = 30, max_backoff_ms = 200 }}
     assert_eq!(turns[0].runtime_session_id, rsid);
     assert_eq!(turns[1].runtime_session_id, rsid);
     assert!(turns[1].prompt.contains("SECOND_WAKE"));
+    for clause in [
+        "proceed autonomously on safe, reversible work",
+        "one-way door",
+        "structured decision",
+        "Decision Card",
+        "never ask bare prose questions",
+    ] {
+        assert!(turns[0].prompt.contains(clause), "wake prompt missing '{clause}': {}", turns[0].prompt);
+    }
 
     // Pause via `manually_stopped` -> offline + closed; wake emitted while paused waits; resume.
     set_standing_manually_stopped(store.as_ref(), "peer-lead", true).unwrap();
@@ -866,6 +894,11 @@ restart = {{ policy = "on_failure", min_backoff_ms = 30, max_backoff_ms = 200 }}
         SessionOpenMode::Resume {
             runtime_session_id: rsid.clone()
         }
+    );
+    assert_eq!(
+        opens[1].system_prompt_append.as_deref(),
+        Some(impromptu_agents::STANDING_LEAD_AUTONOMY_PROMPT),
+        "resumed standing lead must retain autonomy + Decision Card contract without duplication"
     );
 
     // Clean shutdown marks actor offline and closes session.
@@ -3292,6 +3325,104 @@ async fn standing_durable_permission_rules_rbac_and_turbo() {
         .resolve_as(&human, &p6.interaction_id, InteractionDecision::deny(&p6.interaction_id, "revoked"))
         .unwrap();
     wait_consumed(w6.seq).await;
+
+    sup.shutdown().await;
+}
+
+#[tokio::test]
+async fn standing_lead_prompt_preserves_custom_append_and_skips_non_standing_or_no_swarm() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let store = make_store();
+    let toml_cfg = format!(
+        r#"
+[plugins.agents]
+file_checkpoints_enabled = false
+
+[agents.custom-lead]
+runtime = "alpha"
+mcp_capabilities = ["store", "swarm"]
+system_prompt_append = "Custom operator rule."
+
+[agents.no-swarm]
+runtime = "alpha"
+mcp_capabilities = ["store"]
+system_prompt_append = "Store-only note."
+
+[deploy.custom-lead]
+type = "custom-lead"
+principal = "custom-lead"
+handles = ["role:lead"]
+cwd = "{0}"
+lifecycle = "standing"
+
+[deploy.no-swarm]
+type = "no-swarm"
+principal = "no-swarm"
+cwd = "{0}"
+lifecycle = "standing"
+"#,
+        work.display()
+    );
+    let cfg = AgentsConfigSet::from_toml_str(&toml_cfg).unwrap();
+    let rt = FakeStandingRuntime::new("alpha", true);
+    let coord = make_coord(store.clone(), &tmp.path().join("rt"));
+    coord.register_runtime(rt.clone()).unwrap();
+    coord.apply_config(cfg.clone()).unwrap();
+
+    // Non-standing session keeps operator prompt untouched.
+    let adhoc = coord
+        .create_session(impromptu_agents::CreateSessionRequest::new(
+            "custom-lead",
+            work.to_str().unwrap(),
+        ))
+        .await
+        .unwrap();
+    let adhoc_open = rt
+        .opens()
+        .into_iter()
+        .find(|o| o.session_id == adhoc.session_id)
+        .unwrap();
+    assert_eq!(
+        adhoc_open.system_prompt_append.as_deref(),
+        Some("Custom operator rule.")
+    );
+    coord.close_session(&adhoc.session_id).await.unwrap();
+
+    let sup = StandingSupervisor::new(coord.clone(), fast_sup_cfg(tmp.path()));
+    assert!(sup.reconcile(&cfg.deployments).await.is_empty());
+    wait_until("both standing sessions opened", || {
+        ["agent:custom-lead", "agent:no-swarm"].iter().all(|id| {
+            store
+                .node_get(id)
+                .unwrap()
+                .is_some_and(|n| n.body["meta"]["runtime_session_id"].is_string())
+        })
+    })
+    .await;
+
+    let sid_of = |id: &str| {
+        store.node_get(id).unwrap().unwrap().body["meta"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let opens = rt.opens();
+    let custom_sid = sid_of("agent:custom-lead");
+    let custom_open = opens.iter().find(|o| o.session_id == custom_sid).unwrap();
+    let expected = format!(
+        "{}\n\nCustom operator rule.",
+        impromptu_agents::STANDING_LEAD_AUTONOMY_PROMPT
+    );
+    assert_eq!(custom_open.system_prompt_append.as_deref(), Some(expected.as_str()));
+
+    let narrow_sid = sid_of("agent:no-swarm");
+    let narrow_open = opens.iter().find(|o| o.session_id == narrow_sid).unwrap();
+    assert_eq!(
+        narrow_open.system_prompt_append.as_deref(),
+        Some("Store-only note.")
+    );
 
     sup.shutdown().await;
 }

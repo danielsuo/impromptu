@@ -6,7 +6,7 @@ cmd = ["impromptu-agents"]
 handshake = true
 handshake_timeout_ms = 15000
 owns_tags = ["agent_session:", "inbox_kind:", "runtime:"]
-reads_edges = ["assigned_to", "depends_on", "derived_from", "leads", "relates_to", "replies_to", "subtask_of", "working_on"]
+reads_edges = ["assigned_to", "depends_on", "derived_from", "inbox_for", "leads", "relates_to", "replies_to", "subtask_of", "working_on"]
 
 [capabilities]
 allow = ["events.emit", "graph.read", "graph.write"]

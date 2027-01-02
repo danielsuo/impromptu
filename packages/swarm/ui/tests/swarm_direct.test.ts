@@ -2819,8 +2819,11 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
       ['task-fw-tag', { id: 'task-fw-tag', owner: 'human:alice', tags: ['task', 'status:needs_decision', 'flywheel', 'channel:ops'], body: { title: 'FW tagged task', status: 'needs_decision', created_by: 'human:alice', origin_message_id: 'msg-fw1' }, version: 1, updated_at: NOW - 400 }],
       ['task-fw-ch', { id: 'task-fw-ch', owner: 'human:alice', tags: ['task', 'status:needs_decision', 'channel:imp::flywheel'], body: { title: 'FW channel task', status: 'needs_decision', created_by: 'human:alice', origin_message_id: 'msg-fw2', channel: 'imp::flywheel' }, version: 1, updated_at: NOW - 350 }],
       ['task-cos', { id: 'task-cos', owner: 'human:alice', tags: ['task', 'status:needs_decision', 'cos', 'channel:ops'], body: { title: 'CoS task', status: 'needs_decision', created_by: 'human:alice', origin_message_id: 'msg-cos' }, version: 1, updated_at: NOW - 300 }],
-      // (a) swarm.reply gating a user-from-chat task -> admitted under default ['chat_tasks'].
+      // (a) swarm.reply gating a user-from-chat task or linked to a chat thread -> admitted under default ['chat_tasks'].
       ['inb-reply-chat', mkDecision('inb-reply-chat', 'swarm.reply', { task_id: 'task-chat', thread_id: 'msg-chat' })],
+      ['inb-reply-thread', mkDecision('inb-reply-thread', 'swarm.reply', { thread_id: 'msg-chat-2', channel: 'main' })],
+      ['inb-reply-thread-fw-ch', mkDecision('inb-reply-thread-fw-ch', 'swarm.reply', { thread_id: 'msg-fw-3', channel: 'imp::flywheel' })],
+      ['inb-reply-thread-cos-ch', mkDecision('inb-reply-thread-cos-ch', 'swarm.reply', { thread_id: 'msg-cos-3', channel: 'cos' })],
       // (b) swarm.reply pointing at flywheel-tagged, channel:imp::flywheel, CoS task, or CoS draft -> excluded under ['chat_tasks'].
       ['inb-reply-fw-tag', mkDecision('inb-reply-fw-tag', 'swarm.reply', { task_id: 'task-fw-tag' })],
       ['inb-reply-fw-ch', mkDecision('inb-reply-fw-ch', 'swarm.reply', { task_id: 'task-fw-ch' })],
@@ -2842,6 +2845,10 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
 
     // Direct allowBriefInbox contract checks.
     assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-reply-chat'), 'decision', 'swarm.reply', 'task-chat', '', ''), true);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-reply-thread'), 'decision', 'swarm.reply', '', '', 'msg-chat-2'), true);
+    assert.equal(briefSrc.allowBriefInbox(emptySources, chatTaskIds, asRaw('inb-reply-thread'), 'decision', 'swarm.reply', '', '', 'msg-chat-2'), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-reply-thread-fw-ch'), 'decision', 'swarm.reply', '', '', 'msg-fw-3'), false);
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-reply-thread-cos-ch'), 'decision', 'swarm.reply', '', '', 'msg-cos-3'), false);
     assert.equal(briefSrc.allowBriefInbox(emptySources, chatTaskIds, asRaw('inb-reply-chat'), 'decision', 'swarm.reply', 'task-chat', '', ''), false);
     assert.equal(briefSrc.allowBriefInbox(inboxOnly, chatTaskIds, asRaw('inb-reply-chat'), 'decision', 'swarm.reply', 'task-chat', '', ''), true);
     assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-reply-fw-tag'), 'decision', 'swarm.reply', 'task-fw-tag', '', ''), false);
@@ -2888,7 +2895,7 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
 
     const bDefault = await getBrief();
     assert.deepEqual(bDefault.sources, ['chat_tasks']);
-    assert.deepEqual(bDefault.decide.map((d) => d.id), ['decision:inbox:inb-reply-chat']);
+    assert.deepEqual(bDefault.decide.map((d) => d.id).sort(), ['decision:inbox:inb-reply-chat', 'decision:inbox:inb-reply-thread']);
 
     const bNone = await getBrief('?sources=none');
     assert.deepEqual(bNone.sources, []);
@@ -3038,6 +3045,14 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
     assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-aod-chat-task'), 'approval', 'inbox', 'task-chat', '', ''), true);
 
     assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-lead-question'), 'decision', 'inbox', '', '', 'asess-000001'), false);
+    const threadQuestion = {
+      ...mkBrokerPerm('inb-lead-question-thread', {
+        blocked_kind: 'input_request', decision_kind: 'choice', thread_id: 'msg-q1', channel: 'main',
+        metadata: { interaction_kind: 'question', agent_id: 'lead-agy', thread_id: 'msg-q1' },
+      }),
+      outEdges: [],
+    } as unknown as Parameters<typeof briefSrc.allowBriefInbox>[2];
+    assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, threadQuestion, 'decision', 'inbox', '', '', 'asess-000001'), true);
     assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-lead-fw-task'), 'decision', 'inbox', 'task-fw', '', 'asess-000001'), false);
     assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-lead-fw-tag'), 'decision', 'inbox', '', '', 'asess-000001'), false);
     assert.equal(briefSrc.allowBriefInbox(chatOnly, chatTaskIds, asRaw('inb-lead-fw-ch'), 'decision', 'inbox', '', '', 'asess-000001'), false);

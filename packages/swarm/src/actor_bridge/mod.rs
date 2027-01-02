@@ -38,7 +38,7 @@ pub use review_reconcile::{
 pub use store_wiring::{
     register_agent_spec, register_agent_tools, wire_store_agent_lifecycle, StoreAgentSpec,
     StoreWireResult, StoreWiringOpts, WiredStore, EVENT_WAKE_RETRY_EXHAUSTED,
-    MAX_WAKE_CRASH_ATTEMPTS, REPLY_BOUNDARY_PROMPT,
+    LEAD_AUTONOMY_PROMPT, MAX_WAKE_CRASH_ATTEMPTS, REPLY_BOUNDARY_PROMPT,
 };
 pub use watchdog::{
     ephemeral_for_tasks, has_live_child_processes, is_actor_node_wakeable, is_ephemeral_agent,

@@ -595,13 +595,17 @@ function matchPrompts(input: MatchThreadPromptsInput, anyThread: boolean): Threa
     const isToolReq = ik === 'tool_access_request' || ik === 'agent_permission';
     if (!isDecReq && !isToolReq) continue;
     const isPermission = isToolReq || low(b['blocked_kind']) === 'tool_access_request';
-    if (anyThread && !isPermission) continue;
+    const hasExplicitThread = Boolean(nodeThreadId || str(b['origin_message_id']));
+    if (anyThread && !isPermission && !hasExplicitThread) continue;
 
+    const tm = nodeThreadId ? input.messagesById?.get(nodeThreadId) : undefined;
     const om = !nodeThreadId && originMsgId ? input.messagesById?.get(originMsgId) : undefined;
-    const resolvedThreadId = nodeThreadId || (om ? (om.rootId ?? om.replyTo ?? om.id) : originMsgId) || null;
+    const resolvedThreadId = (tm ? (tm.rootId ?? tm.replyTo ?? tm.id) : nodeThreadId)
+      || (om ? (om.rootId ?? om.replyTo ?? om.id) : originMsgId)
+      || null;
     const threadLinked = anyThread
       ? Boolean(resolvedThreadId)
-      : (nodeThreadId ? nodeThreadId === rootId : Boolean(originMsgId && isMessageInThread(originMsgId, rootId, input.messagesById)));
+      : (nodeThreadId ? isMessageInThread(nodeThreadId, rootId, input.messagesById) : Boolean(originMsgId && isMessageInThread(originMsgId, rootId, input.messagesById)));
     if (!anyThread && (nodeThreadId || originMsgId) && !threadLinked) continue;
 
     if (taskId) {
@@ -686,7 +690,7 @@ function matchPrompts(input: MatchThreadPromptsInput, anyThread: boolean): Threa
 export const matchThreadPermissionPrompts = (input: MatchThreadPromptsInput): ThreadPermissionPrompt[] =>
   matchPrompts(input, false);
 
-/** Selects all unresolved Chat-eligible permission approvals across threads for the feed bar and badges. */
+/** Selects all unresolved Chat-eligible permission approvals and thread-linked decisions across threads for the feed bar and badges. */
 export const matchPendingChatApprovals = (
   input: Pick<MatchThreadPromptsInput, 'nodes' | 'messagesById' | 'tasks' | 'resolvedVersions'>,
 ): ThreadPermissionPrompt[] => matchPrompts({ ...input, rootId: '' }, true);
@@ -1442,7 +1446,7 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
       ? []
       : matchPendingChatApprovals({ nodes: inboxNodes, messagesById: vm.messagesById, tasks, resolvedVersions });
     syncBriefApprovalBadge(doc, badgeToken, allApprovals.length, opts.getStoreId(), ctx.chromeSummary, sig);
-    const activeApprovals = prompts.filter((p) => p.kind === 'approval');
+    const activeApprovals = prompts;
     const activeIds = new Set(activeApprovals.map((p) => p.id));
     const otherApprovals = allApprovals.filter((p) => !activeIds.has(p.id));
     const logEl = feed.querySelector<HTMLElement>('.imp-feed-log');

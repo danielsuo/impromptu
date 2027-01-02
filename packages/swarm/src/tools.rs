@@ -153,7 +153,7 @@ fn swarm_domain_tool_description(name: &'static str) -> &'static str {
     match name {
         "node_readiness" => "Compute dependency readiness for a Store graph node",
         "store_reply" => {
-            "Post a message reply to the Store main channel or a thread (pass waiting_on=[\"human:<id>\"] when asking a human a question, confirmation, or decision — keep human-wait bodies scannable and <= 1,500 chars; pass waiting_on=[] for non-blocking asks or long background)"
+            "Post a message reply to the Store main channel or a thread. Proceed autonomously on safe, reversible work; when a human decision, confirmation, or choice is genuinely required, pass waiting_on=[\"human:<id>\"] AND structured decision (question, why_blocked, options, recommendation) to render a 1-tap Decision Card instead of a bare prose question (keep human-wait bodies scannable and <= 1,500 chars; pass waiting_on=[] for non-blocking updates or long background)"
         }
         "store_conversation" => "Read messages from the Store main channel or a thread conversation",
         "store_fork" => {

@@ -591,7 +591,7 @@ type = "string"
 
 [[tools]]
 name = "store_reply"
-description = "Post a message reply to the Store main channel or a thread (pass waiting_on=[\"human:<id>\"] when asking a human a question, confirmation, or decision — keep human-wait bodies scannable and <= 1,500 chars; pass waiting_on=[] for non-blocking asks or long background)"
+description = "Post a message reply to the Store main channel or a thread. Proceed autonomously on safe, reversible work; when a human decision, confirmation, or choice is genuinely required, pass waiting_on=[\"human:<id>\"] AND structured decision (question, why_blocked, options, recommendation) to render a 1-tap Decision Card instead of a bare prose question (keep human-wait bodies scannable and <= 1,500 chars; pass waiting_on=[] for non-blocking updates or long background)"
 door = "two_way"
 
 [tools.parameters]
@@ -625,6 +625,7 @@ items = { type = "string" }
 
 [tools.parameters.properties.decision]
 type = ["object", "null"]
+description = "Structured Decision Card rendered inline in Chat and Brief when waiting_on includes a human target. Always pass this instead of asking a bare prose question for a choice or approval."
 additionalProperties = false
 required = ["question"]
 

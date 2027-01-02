@@ -3,14 +3,19 @@
 //! enforced by `packages/services::decision` and `InboxResponseValidator`).
 
 use crate::inbox_broker::{
-    validate_decision, InteractionContext, INBOX_KIND_INPUT_REQUEST,
-    INBOX_KIND_TOOL_ACCESS_REQUEST,
+    validate_decision, InteractionContext, INBOX_ATTENTION_DECISION, INBOX_KIND_INPUT_REQUEST,
+    INBOX_KIND_TOOL_ACCESS_REQUEST, INBOX_NODE_KIND,
 };
 use crate::wire::{
     DoorClass, ElicitationMode, InteractionDecision, InteractionPayload, InteractionRequest,
     InteractionVerdict, QuestionPrompt,
 };
 use impromptu_core::redact::{redact_json, redact_secrets};
+use impromptu_core::state::{
+    is_human_principal, next_numbered_id, normalize_tags, CommitOp, Handle, Node, NodeQuery,
+    Precondition, StoreBackend, StoreBackendExt,
+};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1090,4 +1095,569 @@ pub(crate) fn encode_canonical_answer(
         answer_text: Some(text.clone()),
         legacy_answer: text,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical `decision:v1` builder for loopback MCP `store_reply(decision=...)`
+// (mirrors `packages/swarm::waiting_sync::ReplyDecision` & `packages/services::decision`
+// with zero sibling-crate dependency and zero raw wait-tag literals).
+// ---------------------------------------------------------------------------
+
+const MAX_REPLY_DECISION_TEXT_CHARS: usize = 500;
+const MAX_REPLY_DECISION_OPTIONS: usize = 6;
+const MAX_REPLY_DECISION_OPTION_CHARS: usize = 160;
+const EDGE_KIND_INBOX_FOR: &str = "inbox_for";
+const REPLY_DECISION_SOURCE: &str = "swarm.reply";
+const REPLY_INBOX_SUBJECT_KINDS: &[&str] = &[
+    "task",
+    "goal",
+    "message",
+    "feedback",
+    "knowledge",
+    "digest",
+    "branch",
+    "request",
+    "plugin",
+    "flywheel_binding",
+    "cos.draft",
+    "cos.loop_run",
+    "cos.commitment",
+];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum McpDecisionDoor {
+    #[default]
+    TwoWay,
+    OneWay,
+}
+
+impl McpDecisionDoor {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::TwoWay => DOOR_TWO_WAY,
+            Self::OneWay => DOOR_ONE_WAY,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpDecisionOptionObj {
+    id: String,
+    label: String,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    tradeoff: Option<String>,
+    #[serde(default)]
+    what_happens_next: Option<String>,
+    #[serde(default)]
+    door: McpDecisionDoor,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMcpReplyDecision {
+    #[serde(alias = "headline")]
+    question: String,
+    #[serde(default, alias = "context")]
+    why_blocked: Option<String>,
+    #[serde(default)]
+    if_ignored: Option<String>,
+    #[serde(default)]
+    technical_details: Option<String>,
+    #[serde(default)]
+    options: Option<Vec<Value>>,
+    #[serde(default)]
+    recommended_option_id: Option<String>,
+    #[serde(default)]
+    recommendation_rationale: Option<String>,
+    #[serde(default)]
+    recommendation: Option<String>,
+}
+
+/// Validated, secret-redacted `decision:v1` payload ready for atomic emission
+/// alongside a loopback MCP `store_reply` message.
+#[derive(Debug, Clone)]
+pub(crate) struct ValidatedReplyDecision {
+    question: String,
+    why_blocked: Option<String>,
+    if_ignored: Option<String>,
+    technical_details: Option<String>,
+    options: Vec<Value>,
+    recommended_option_id: Option<String>,
+    recommendation_rationale: Option<String>,
+}
+
+/// Inputs for [`plan_mcp_reply_decision_ops`].
+pub(crate) struct ReplyDecisionPlanSpec<'a> {
+    pub decision: &'a ValidatedReplyDecision,
+    pub actor: &'a str,
+    pub msg_id: &'a str,
+    pub msg_body: &'a str,
+    pub thread_id: &'a str,
+    pub channel: &'a str,
+    pub target_node: Option<&'a Node>,
+    pub thread_node: Option<&'a Node>,
+    pub human_targets: &'a [String],
+    pub now_ms: i64,
+}
+
+/// Returns `true` when a canonical `wait_target` string names a human principal
+/// or human/owner/admin role handle.
+pub(crate) fn is_human_wait_target(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    is_human_principal(&low)
+        || matches!(low.as_str(), "role:human" | "role:owner" | "role:admin")
+}
+
+/// JSON Schema (no `oneOf` or `const`) for the optional `decision` parameter on
+/// loopback MCP `store_reply`.
+pub(crate) fn reply_decision_json_schema() -> Value {
+    json!({
+        "type": ["object", "null"],
+        "description": "Structured Decision Card rendered inline in Chat and Brief when waiting_on includes a human target. Always pass this instead of asking a bare prose question for a choice or approval.",
+        "additionalProperties": false,
+        "required": ["question"],
+        "properties": {
+            "question": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_REPLY_DECISION_TEXT_CHARS,
+                "description": "Concise single-line decision headline/question (no raw message/node IDs)."
+            },
+            "why_blocked": {
+                "type": ["string", "null"],
+                "maxLength": MAX_REPLY_DECISION_TEXT_CHARS,
+                "description": "Concise single-line context explaining why human input is needed."
+            },
+            "if_ignored": {
+                "type": ["string", "null"],
+                "maxLength": MAX_REPLY_DECISION_TEXT_CHARS,
+                "description": "Optional consequence of leaving the decision unanswered."
+            },
+            "technical_details": {
+                "type": ["string", "null"],
+                "description": "Optional collapsible multi-line technical details, logs, or raw IDs."
+            },
+            "options": {
+                "type": ["array", "null"],
+                "maxItems": MAX_REPLY_DECISION_OPTIONS,
+                "description": "Up to 6 crisp selectable choices (string labels or typed option objects; mark irreversible choices door='one_way').",
+                "items": {
+                    "anyOf": [
+                        {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": MAX_REPLY_DECISION_OPTION_CHARS
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["id", "label"],
+                            "properties": {
+                                "id": { "type": "string", "minLength": 1, "maxLength": MAX_REPLY_DECISION_OPTION_CHARS },
+                                "label": { "type": "string", "minLength": 1, "maxLength": MAX_REPLY_DECISION_OPTION_CHARS },
+                                "summary": { "type": ["string", "null"], "maxLength": MAX_REPLY_DECISION_TEXT_CHARS },
+                                "tradeoff": { "type": ["string", "null"], "maxLength": MAX_REPLY_DECISION_TEXT_CHARS },
+                                "what_happens_next": { "type": ["string", "null"], "maxLength": MAX_REPLY_DECISION_TEXT_CHARS },
+                                "door": { "type": "string", "enum": [DOOR_TWO_WAY, DOOR_ONE_WAY] }
+                            }
+                        }
+                    ]
+                }
+            },
+            "recommended_option_id": {
+                "type": ["string", "null"],
+                "description": "Optional ID matching one of options[].id for the recommended default."
+            },
+            "recommendation_rationale": {
+                "type": ["string", "null"],
+                "maxLength": MAX_REPLY_DECISION_TEXT_CHARS,
+                "description": "Optional concise reason for the recommended default."
+            },
+            "recommendation": {
+                "type": ["string", "null"],
+                "maxLength": MAX_REPLY_DECISION_TEXT_CHARS,
+                "description": "Optional recommended option label/ID (exact match selects the default; otherwise stored as rationale)."
+            }
+        }
+    })
+}
+
+fn validate_mcp_decision_text(field: &str, raw: &str, max_chars: usize) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("decision.{field} must not be empty"));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(format!("decision.{field} must not contain control characters"));
+    }
+    if trimmed.chars().count() > max_chars {
+        return Err(format!(
+            "decision.{field} exceeds maximum of {max_chars} characters"
+        ));
+    }
+    let safe = redact_secrets(trimmed);
+    let safe_trimmed = safe.trim();
+    if safe_trimmed.is_empty() {
+        return Err(format!("decision.{field} must not be empty"));
+    }
+    Ok(safe_trimmed.to_string())
+}
+
+fn validate_opt_mcp_decision_text(
+    field: &str,
+    raw: Option<String>,
+) -> Result<Option<String>, String> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    if val.trim().is_empty() {
+        return Ok(None);
+    }
+    validate_mcp_decision_text(field, &val, MAX_REPLY_DECISION_TEXT_CHARS).map(Some)
+}
+
+/// Validates and normalizes an MCP `store_reply` `decision` object fail-closed
+/// (rejecting side-question branches, missing human `waiting_on` targets,
+/// unknown fields such as `policy_grant`, control characters, raw machine IDs,
+/// duplicate option IDs, and dangling `recommended_option_id` references).
+pub(crate) fn validate_mcp_reply_decision(
+    raw: &Value,
+    human_targets: &[String],
+    in_side_question: bool,
+) -> Result<ValidatedReplyDecision, String> {
+    if in_side_question {
+        return Err("decision is not allowed on read-only side-question threads".into());
+    }
+    if human_targets.is_empty() {
+        return Err(
+            "decision requires waiting_on to include at least one human target (human:<id>, role:human, role:owner, or role:admin)"
+                .into(),
+        );
+    }
+    let dec: RawMcpReplyDecision =
+        serde_json::from_value(raw.clone()).map_err(|e| format!("invalid decision: {e}"))?;
+    let question =
+        validate_mcp_decision_text("question", &dec.question, MAX_REPLY_DECISION_TEXT_CHARS)?;
+    if let Some(tok) = find_raw_machine_id(&question) {
+        return Err(format!(
+            "decision headline must not contain raw machine ID '{tok}'; place IDs in technical_details"
+        ));
+    }
+    let why_blocked = validate_opt_mcp_decision_text("why_blocked", dec.why_blocked)?;
+    if let Some(ref ctx) = why_blocked {
+        if let Some(tok) = find_raw_machine_id(ctx) {
+            return Err(format!(
+                "decision context must not contain raw machine ID '{tok}'; place IDs in technical_details"
+            ));
+        }
+    }
+    let if_ignored = validate_opt_mcp_decision_text("if_ignored", dec.if_ignored)?;
+    let technical_details = redacted_non_empty(dec.technical_details.as_deref());
+    let recommendation = validate_opt_mcp_decision_text("recommendation", dec.recommendation)?;
+    let mut recommendation_rationale =
+        validate_opt_mcp_decision_text("recommendation_rationale", dec.recommendation_rationale)?;
+
+    let raw_opts = dec.options.unwrap_or_default();
+    if raw_opts.len() > MAX_REPLY_DECISION_OPTIONS {
+        return Err(format!(
+            "decision.options exceeds maximum of {MAX_REPLY_DECISION_OPTIONS}"
+        ));
+    }
+    let mut options = Vec::with_capacity(raw_opts.len());
+    let mut opt_index: Vec<(String, String)> = Vec::with_capacity(raw_opts.len());
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_shorthand_labels = BTreeSet::new();
+    for (idx, item) in raw_opts.into_iter().enumerate() {
+        let (id, label, summary, tradeoff, what_happens_next, door) = match item {
+            Value::String(raw_label) => {
+                let label = validate_mcp_decision_text(
+                    "options",
+                    &raw_label,
+                    MAX_REPLY_DECISION_OPTION_CHARS,
+                )?;
+                if !seen_shorthand_labels.insert(label.clone()) {
+                    continue;
+                }
+                let mut n = options.len();
+                let id = loop {
+                    let cand = format!("opt_{n}");
+                    if !seen_ids.contains(&cand) {
+                        break cand;
+                    }
+                    n += 1;
+                };
+                (id, label, None, None, None, McpDecisionDoor::TwoWay)
+            }
+            Value::Object(_) => {
+                let obj: McpDecisionOptionObj = serde_json::from_value(item)
+                    .map_err(|e| format!("invalid decision.options[{idx}]: {e}"))?;
+                if obj.id.trim().is_empty() {
+                    return Err(format!("decision.options[{idx}].id must not be empty"));
+                }
+                if obj.id.trim() != obj.id {
+                    return Err(format!(
+                        "decision option id '{}' must not have leading or trailing whitespace",
+                        obj.id
+                    ));
+                }
+                let id = validate_mcp_decision_text(
+                    "options.id",
+                    &obj.id,
+                    MAX_REPLY_DECISION_OPTION_CHARS,
+                )?;
+                let label = validate_mcp_decision_text(
+                    "options",
+                    &obj.label,
+                    MAX_REPLY_DECISION_OPTION_CHARS,
+                )?;
+                (
+                    id,
+                    label,
+                    validate_opt_mcp_decision_text("options.summary", obj.summary)?,
+                    validate_opt_mcp_decision_text("options.tradeoff", obj.tradeoff)?,
+                    validate_opt_mcp_decision_text(
+                        "options.what_happens_next",
+                        obj.what_happens_next,
+                    )?,
+                    obj.door,
+                )
+            }
+            _ => {
+                return Err(format!(
+                    "decision.options[{idx}] must be a string label or typed option object"
+                ));
+            }
+        };
+        if !seen_ids.insert(id.clone()) {
+            return Err(format!("duplicate decision option id '{id}'"));
+        }
+        let mut map = Map::new();
+        map.insert("id".into(), Value::String(id.clone()));
+        map.insert("label".into(), Value::String(label.clone()));
+        if let Some(v) = summary {
+            map.insert("summary".into(), Value::String(v));
+        }
+        if let Some(v) = tradeoff {
+            map.insert("tradeoff".into(), Value::String(v));
+        }
+        if let Some(v) = what_happens_next {
+            map.insert("what_happens_next".into(), Value::String(v));
+        }
+        map.insert("door".into(), Value::String(door.as_str().into()));
+        opt_index.push((id, label));
+        options.push(Value::Object(map));
+    }
+
+    let recommended_option_id = match dec.recommended_option_id {
+        Some(raw_rec) => {
+            let trimmed = raw_rec.trim().to_string();
+            if trimmed.is_empty() || !seen_ids.contains(&trimmed) {
+                let valid: Vec<&str> = seen_ids.iter().map(String::as_str).collect();
+                return Err(format!(
+                    "recommended_option_id '{trimmed}' does not match any option id in {valid:?}"
+                ));
+            }
+            Some(trimmed)
+        }
+        None => {
+            let matched = recommendation.as_deref().and_then(|r| {
+                opt_index
+                    .iter()
+                    .find(|(id, label)| id == r || label.eq_ignore_ascii_case(r))
+                    .map(|(id, _)| id.clone())
+            });
+            if matched.is_none() && recommendation_rationale.is_none() {
+                recommendation_rationale = recommendation;
+            }
+            matched
+        }
+    };
+
+    Ok(ValidatedReplyDecision {
+        question,
+        why_blocked,
+        if_ignored,
+        technical_details,
+        options,
+        recommended_option_id,
+        recommendation_rationale,
+    })
+}
+
+fn is_valid_reply_inbox_subject(node: &Node) -> bool {
+    !node.deleted
+        && REPLY_INBOX_SUBJECT_KINDS
+            .iter()
+            .any(|k| node.has_tag(k))
+}
+
+/// Allocates a candidate `inbox_decision<N>` ID and builds the atomic
+/// `PutNode`, `inbox_for` `PutEdge`, and `decision.requested` `EmitEvent` ops
+/// for a durable canonical `decision:v1` node emitted by MCP `store_reply`.
+///
+/// Intentionally omits `interaction_id` and `session_id` so `WakeRouter` treats
+/// the node as a durable reply decision and wakes the requesting actor once the
+/// human answers it.
+pub(crate) fn plan_mcp_reply_decision_ops(
+    store: &dyn StoreBackend,
+    spec: &ReplyDecisionPlanSpec<'_>,
+    attempt: usize,
+) -> Result<(String, Precondition, Vec<CommitOp>), String> {
+    let existing: Vec<String> = store
+        .node_query(NodeQuery {
+            tags: vec![INBOX_NODE_KIND.into()],
+            ..Default::default()
+        })?
+        .into_iter()
+        .map(|n| n.id)
+        .collect();
+    let mut inbox_id = next_numbered_id("inbox_decision", existing.iter().map(String::as_str));
+    if attempt > 0 {
+        let suffix = inbox_id
+            .strip_prefix("inbox_decision")
+            .and_then(|n| n.parse::<u64>().ok())
+            .map(|n| n + attempt as u64)
+            .unwrap_or(attempt as u64 + 1);
+        inbox_id = format!("inbox_decision{suffix}");
+    }
+    let dec = spec.decision;
+    let safe_body = redact_secrets(spec.msg_body.trim());
+    let trimmed_body = safe_body.trim();
+    let mut technical_details = dec.technical_details.clone();
+    let context = if let Some(ref ctx) = dec.why_blocked {
+        ctx.clone()
+    } else if !trimmed_body.is_empty() && find_raw_machine_id(trimmed_body).is_none() {
+        if trimmed_body.chars().any(char::is_control) {
+            if technical_details.is_none() {
+                technical_details = Some(trimmed_body.to_string());
+            }
+            let flat = collapse_controls(trimmed_body);
+            if !flat.is_empty() && find_raw_machine_id(&flat).is_none() {
+                flat
+            } else {
+                dec.question.clone()
+            }
+        } else {
+            trimmed_body.to_string()
+        }
+    } else {
+        if !trimmed_body.is_empty() && technical_details.is_none() {
+            technical_details = Some(trimmed_body.to_string());
+        }
+        dec.question.clone()
+    };
+
+    let mut packet = Map::new();
+    packet.insert("headline".into(), json!(dec.question));
+    packet.insert("context".into(), json!(context));
+    if let Some(ref v) = dec.if_ignored {
+        packet.insert("if_ignored".into(), json!(v));
+    }
+    if let Some(ref v) = technical_details {
+        packet.insert("technical_details".into(), json!(v));
+    }
+    if !dec.options.is_empty() {
+        packet.insert("options".into(), Value::Array(dec.options.clone()));
+    }
+    if let Some(ref v) = dec.recommended_option_id {
+        packet.insert("recommended_option_id".into(), json!(v));
+    }
+    if let Some(ref v) = dec.recommendation_rationale {
+        packet.insert("recommendation_rationale".into(), json!(v));
+    }
+
+    let subject_id = spec
+        .target_node
+        .filter(|n| is_valid_reply_inbox_subject(n))
+        .map(|n| n.id.as_str())
+        .or_else(|| {
+            spec.thread_node
+                .filter(|n| is_valid_reply_inbox_subject(n))
+                .map(|n| n.id.as_str())
+        })
+        .unwrap_or(spec.msg_id);
+    let dkind = if dec.options.len() >= 2 {
+        "choice"
+    } else {
+        "question"
+    };
+    let mut inbox_body = json!({
+        "inbox_kind": INBOX_KIND_DECISION_REQUEST,
+        "status": INBOX_STATUS_PENDING,
+        "attention_reason": INBOX_ATTENTION_DECISION,
+        "blocked_kind": INBOX_KIND_DECISION_REQUEST,
+        "request_id": inbox_id,
+        "decision_kind": dkind,
+        "title": dec.question,
+        "prompt": dec.question,
+        "context": context,
+        "principal": spec.actor,
+        "requested_by": spec.actor,
+        "created_at": spec.now_ms,
+        DECISION_PACKET_FIELD: Value::Object(packet),
+        DECISION_STATUS_FIELD: DECISION_STATUS_OPEN,
+        "target_ref": subject_id,
+        "thread_id": spec.thread_id,
+        "channel": spec.channel,
+        "metadata": {
+            "source": REPLY_DECISION_SOURCE,
+            "message_id": spec.msg_id,
+        },
+    });
+    if let Some(obj) = inbox_body.as_object_mut() {
+        if !dec.options.is_empty() {
+            obj.insert("options".into(), Value::Array(dec.options.clone()));
+        }
+        if !spec.human_targets.is_empty() {
+            obj.insert("handles".into(), json!(spec.human_targets));
+        }
+    }
+    let mut ev_payload = inbox_body.clone();
+    if let Some(ev_obj) = ev_payload.as_object_mut() {
+        ev_obj.insert("node_id".into(), json!(inbox_id));
+        if !ev_obj.contains_key("handles") {
+            ev_obj.insert(
+                "handles".into(),
+                json!(["role:human", spec.actor, format!("node:{inbox_id}")]),
+            );
+        }
+    }
+    let base_tags = normalize_tags(&[
+        format!("attention:{INBOX_ATTENTION_DECISION}"),
+        DECISION_NODE_TAG.into(),
+        INBOX_NODE_KIND.into(),
+        format!("status:{INBOX_STATUS_PENDING}"),
+    ])?;
+    let mut with_thread = base_tags.clone();
+    with_thread.push(format!("thread:{}", spec.thread_id));
+    let tags = normalize_tags(&with_thread).unwrap_or(base_tags);
+    let pre = Precondition::NodeVersion {
+        id: inbox_id.clone(),
+        expected: 0,
+    };
+    let ops = vec![
+        CommitOp::PutNode {
+            id: Some(inbox_id.clone()),
+            tags,
+            owner: spec.actor.to_string(),
+            body: inbox_body,
+        },
+        CommitOp::PutEdge {
+            actor: spec.actor.to_string(),
+            src: inbox_id.clone(),
+            dst: Handle::Node(subject_id.to_string()),
+            kind: Some(EDGE_KIND_INBOX_FOR.into()),
+        },
+        CommitOp::EmitEvent {
+            kind: EVENT_DECISION_REQUESTED.into(),
+            actor: spec.actor.to_string(),
+            target: inbox_id.clone(),
+            payload: ev_payload,
+        },
+    ];
+    Ok((inbox_id, pre, ops))
 }

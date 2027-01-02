@@ -4860,3 +4860,315 @@ one_way = "ask"
         "resolve_interaction_as must NOT restore Running on a closed/cancelled session"
     );
 }
+
+#[tokio::test]
+async fn lead_mcp_store_reply_emits_canonical_decision_card_and_guards_untagged_asks() {
+    use impromptu_services::decision::{is_canonical_decision_node, Decision, DecisionStatus};
+    use impromptu_services::inbox::{register_inbox_graph_schemas, InboxResponseValidator};
+    use impromptu_swarm::{
+        configure_swarm_backend, register_waiting_graph_schemas, Swarm, SWARM_MUTABLE_TAG_PREFIXES,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let rt_root = tmp.path().join("rt");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+
+    let raw_store = in_memory_store();
+    raw_store.seed_owner("human:owner").unwrap();
+    configure_swarm_backend(&raw_store);
+    raw_store.register_graph_schemas(register_agent_graph_schemas).unwrap();
+    raw_store.register_graph_schemas(register_inbox_graph_schemas).unwrap();
+    raw_store
+        .register_graph_schemas(|reg| register_waiting_graph_schemas(reg))
+        .unwrap();
+    raw_store
+        .update_protected_writes(|pw| {
+            for p in SWARM_MUTABLE_TAG_PREFIXES {
+                if !pw.mutable_tag_prefixes.iter().any(|x| x == p) {
+                    pw.mutable_tag_prefixes.push((*p).to_string());
+                }
+                if !pw.store_mutable_tag_prefixes.iter().any(|x| x == p) {
+                    pw.store_mutable_tag_prefixes.push((*p).to_string());
+                }
+            }
+        })
+        .unwrap();
+    raw_store
+        .register_commit_validator(Arc::new(InboxResponseValidator::default()))
+        .unwrap();
+    raw_store.install_hook_plugin(&Swarm::default()).unwrap();
+    let backend = raw_store.as_hooked_backend();
+    let store = Arc::new(raw_store);
+
+    struct RealSwarmWaiting(Arc<Store>);
+    #[async_trait]
+    impl McpWaitingHandler for RealSwarmWaiting {
+        async fn plan_initial_waits(
+            &self,
+            caller: &Caller,
+            node_id: &str,
+            targets: &[String],
+        ) -> Result<PlannedWaitOps, String> {
+            let st = Arc::clone(&self.0);
+            let req = json!({
+                "op": "plan_initial",
+                "caller": caller.principal,
+                "node_id": node_id,
+                "targets": targets,
+            });
+            let val = tokio::task::spawn_blocking(move || {
+                impromptu_swarm::waiting::handle_agent_waiting_rpc(st.as_ref(), req)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            serde_json::from_value(val).map_err(|e| e.to_string())
+        }
+        async fn set_waiting_on(
+            &self,
+            _store: &Arc<dyn impromptu_core::state::StoreBackend>,
+            caller: &Caller,
+            request: Value,
+        ) -> Result<Value, String> {
+            let st = Arc::clone(&self.0);
+            let req = json!({ "op": "set", "caller": caller.principal, "request": request });
+            tokio::task::spawn_blocking(move || {
+                impromptu_swarm::waiting::handle_agent_waiting_rpc(st.as_ref(), req)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+    }
+
+    let toml_cfg = r#"
+[agents.lead]
+runtime = "alpha"
+mcp_capabilities = ["store", "swarm", "tasks"]
+
+[agents.lead.tool_policy]
+two_way = "allow"
+"#;
+    let rt = FakeCliRuntime::new("alpha", &["store", "swarm", "tasks"]);
+    let bridges = CoordinatorBridgeConfig {
+        runtime_root: Some(rt_root),
+        waiting_handler: Some(Arc::new(RealSwarmWaiting(Arc::clone(&store)))),
+        ..Default::default()
+    };
+    let coord = AgentCoordinator::with_bridge_config(
+        backend,
+        Caller::agent("agents").unwrap(),
+        AgentsConfigSet::default(),
+        bridges,
+    )
+    .unwrap();
+    coord.register_runtime(rt.clone()).unwrap();
+    coord.apply_config(AgentsConfigSet::from_toml_str(toml_cfg).unwrap()).unwrap();
+
+    let human = Caller::human("owner").unwrap();
+    store
+        .commit_as(
+            &human,
+            &[],
+            &[
+                impromptu_store::CommitOp::PutNode {
+                    id: Some("msg-human-root".into()),
+                    tags: vec!["message".into(), "channel:main".into()],
+                    owner: human.principal.clone(),
+                    body: json!({ "body": "Clean up old storage", "author": "human:owner", "channel": "main", "created_at": 1000 }),
+                },
+                impromptu_store::CommitOp::PutNode {
+                    id: Some("msg-human-child".into()),
+                    tags: vec!["message".into()],
+                    owner: human.principal.clone(),
+                    body: json!({ "body": "Check retention first", "author": "human:owner", "created_at": 1010 }),
+                },
+                impromptu_store::CommitOp::PutEdge {
+                    actor: human.principal.clone(),
+                    src: "msg-human-child".into(),
+                    dst: impromptu_store::Handle::Node("msg-human-root".into()),
+                    kind: Some("replies_to".into()),
+                },
+                impromptu_store::CommitOp::PutNode {
+                    id: Some("branch-btw".into()),
+                    tags: vec!["branch".into()],
+                    owner: human.principal.clone(),
+                    body: json!({ "title": "Side question", "side_question": true }),
+                },
+            ],
+        )
+        .unwrap();
+
+    let _sess = coord
+        .create_session(CreateSessionRequest::new("lead", work.to_str().unwrap()))
+        .await
+        .unwrap();
+    let mcp = rt.last_open().bridges.mcp.unwrap();
+    let client = http_client();
+
+    // 1. `tools/list` exposes `store_reply.inputSchema.properties.decision` with no oneOf/const.
+    let (status, list_body) = mcp_post(
+        &client,
+        &mcp,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let reply_tool = list_body["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "store_reply")
+        .expect("store_reply in default lead MCP toolset");
+    let desc = reply_tool["description"].as_str().unwrap();
+    assert!(desc.contains("Decision Card") && desc.contains("decision"), "{desc}");
+    let schema = &reply_tool["inputSchema"];
+    assert!(schema["properties"].get("decision").is_some(), "{schema}");
+    fn assert_no_one_of_or_const(v: &Value, path: &str) {
+        match v {
+            Value::Object(m) => {
+                assert!(!m.contains_key("oneOf"), "forbidden oneOf at {path}");
+                assert!(!m.contains_key("const"), "forbidden const at {path}");
+                for (k, c) in m {
+                    assert_no_one_of_or_const(c, &format!("{path}.{k}"));
+                }
+            }
+            Value::Array(a) => {
+                for (i, c) in a.iter().enumerate() {
+                    assert_no_one_of_or_const(c, &format!("{path}[{i}]"));
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_no_one_of_or_const(schema, "store_reply.inputSchema");
+
+    // 2. Typed decision packet commits atomically past InboxResponseValidator (no interaction_id).
+    let r1 = mcp_call_ok(
+        &client,
+        &mcp,
+        "store_reply",
+        json!({
+            "thread_id": "msg-human-root",
+            "body": "Legacy bucket has 40 GB of snapshots. Keep 30d or delete permanently?",
+            "waiting_on": ["human:owner"],
+            "decision": {
+                "question": "Delete the legacy snapshot bucket?",
+                "why_blocked": "Deleting snapshots is irreversible.",
+                "if_ignored": "Bucket stays retained at current cost.",
+                "options": [
+                    { "id": "keep_30d", "label": "Keep for 30 days", "summary": "Archive then purge.", "door": "two_way" },
+                    { "id": "delete_now", "label": "Delete now", "tradeoff": "Cannot restore.", "door": "one_way" }
+                ],
+                "recommended_option_id": "keep_30d",
+                "recommendation_rationale": "Preserves rollback safety for a month."
+            }
+        }),
+    )
+    .await;
+    let m1_id = r1["message_id"].as_str().unwrap().to_string();
+    let d1_id = r1["decision_id"].as_str().expect("decision_id returned").to_string();
+    let m1 = store.node_get(&m1_id).unwrap().unwrap();
+    assert_eq!(m1.body["decision_id"], d1_id);
+    assert!(m1.body.get("decision").is_none(), "must not dual-write message.body.decision");
+    let d1 = store.node_get(&d1_id).unwrap().unwrap();
+    assert!(is_canonical_decision_node(&d1));
+    let decoded = Decision::from_node(&d1).expect("decode canonical Decision");
+    assert_eq!(decoded.status, DecisionStatus::Open);
+    assert!(d1.has_tag("inbox") && d1.has_tag("decision:v1") && d1.has_tag("status:pending"));
+    assert!(d1.has_tag("attention:decision") && d1.has_tag("thread:msg-human-root"));
+    assert_eq!(d1.body["thread_id"], "msg-human-root");
+    assert_eq!(d1.body["channel"], "main");
+    assert_eq!(d1.body["blocked_kind"], "decision_request");
+    assert_eq!(d1.body["decision_kind"], "choice");
+    assert_eq!(d1.body["requested_by"], "agent:lead");
+    assert_eq!(d1.body["handles"], json!(["human:owner"]));
+    assert_eq!(d1.body["metadata"], json!({ "source": "swarm.reply", "message_id": m1_id }));
+    assert!(d1.body.get("interaction_id").is_none() && d1.body.get("session_id").is_none());
+    assert_eq!(d1.body["decision_packet"]["recommended_option_id"], "keep_30d");
+    assert_eq!(d1.body["decision_packet"]["options"][1]["door"], "one_way");
+    assert_eq!(store.edge_list_kind(Some(&d1_id), None, Some("inbox_for")).unwrap().len(), 1);
+    let evs = store.events_since(0, Some(200)).unwrap();
+    assert!(evs.iter().any(|e| e.kind == "decision.requested" && e.target == d1_id));
+    assert!(evs.iter().any(|e| e.kind == "message" && e.payload["message_id"] == m1_id && e.payload["decision_id"] == d1_id));
+
+    // 3. Multi-line body without why_blocked + nested reply + string-shorthand options + label match.
+    let r2 = mcp_call_ok(
+        &client,
+        &mcp,
+        "store_reply",
+        json!({
+            "thread_id": "msg-human-child",
+            "body": "Line one context.\nLine two details.",
+            "waiting_on": ["human:owner"],
+            "decision": {
+                "question": "Which rollout window?",
+                "options": ["Canary 10%", "Canary 50%", "Canary 10%"],
+                "recommendation": "canary 50%"
+            }
+        }),
+    )
+    .await;
+    let d2_id = r2["decision_id"].as_str().unwrap().to_string();
+    let d2 = store.node_get(&d2_id).unwrap().unwrap();
+    assert_eq!(d2.body["thread_id"], "msg-human-root");
+    assert!(d2.has_tag("thread:msg-human-root"));
+    assert_eq!(d2.body["channel"], "main");
+    assert_eq!(d2.body["decision_packet"]["context"], "Line one context. Line two details.");
+    assert_eq!(d2.body["decision_packet"]["technical_details"], "Line one context.\nLine two details.");
+    assert_eq!(d2.body["decision_packet"]["options"].as_array().unwrap().len(), 2);
+    assert_eq!(d2.body["decision_packet"]["recommended_option_id"], "opt_1");
+
+    // 4. Fail-closed rejections commit zero orphan messages.
+    let msg_count = || {
+        store
+            .node_query(impromptu_store::NodeQuery {
+                tags: vec!["message".into()],
+                ..Default::default()
+            })
+            .unwrap()
+            .len()
+    };
+    let before = msg_count();
+    for bad_args in [
+        json!({ "thread_id": "msg-human-root", "body": "Pick?", "decision": { "question": "Pick?" } }),
+        json!({ "thread_id": "msg-human-root", "body": "Pick?", "waiting_on": ["agent:worker1"], "decision": { "question": "Pick?" } }),
+        json!({ "thread_id": "msg-human-root", "body": "Pick?", "waiting_on": ["human:owner"], "decision": { "question": "Pick?", "policy_grant": { "task_id": "t-1" } } }),
+        json!({ "thread_id": "msg-human-root", "body": "Pick?", "waiting_on": ["human:owner"], "decision": { "question": "Pick?", "options": ["A"], "recommended_option_id": "missing" } }),
+        json!({ "thread_id": "msg-human-root", "body": "Pick?", "waiting_on": ["human:owner"], "decision": { "question": "Approve msg-1700000000000-000001-abcdef01?" } }),
+        json!({ "thread_id": "branch-btw", "body": "Pick?", "waiting_on": ["human:owner"], "decision": { "question": "Pick?" } }),
+    ] {
+        let resp = mcp_call_raw(&client, &mcp, "store_reply", bad_args.clone()).await;
+        assert!(
+            resp.get("error").is_some() || resp["result"]["isError"] == true,
+            "expected rejection for {bad_args}, got {resp}"
+        );
+    }
+    // Untagged human-directed question is rejected before posting with Decision Card guidance.
+    let untagged = mcp_call_raw(
+        &client,
+        &mcp,
+        "store_reply",
+        json!({ "thread_id": "msg-human-root", "body": "Should I switch the default to B?" }),
+    )
+    .await;
+    let untagged_text = untagged.to_string();
+    assert!(
+        untagged.get("error").is_some() || untagged["result"]["isError"] == true,
+        "{untagged_text}"
+    );
+    for needle in ["store_reply not posted:", "human:owner", "Decision Card", "waiting_on: []"] {
+        assert!(untagged_text.contains(needle), "missing '{needle}' in {untagged_text}");
+    }
+    assert_eq!(msg_count(), before, "rejected calls must not commit orphan messages");
+
+    // 5. Explicit `decision: null`, negated/code/URL/quote `?`, agent-only `to`, and `waiting_on: []` pass.
+    for ok_args in [
+        json!({ "thread_id": "msg-human-root", "body": "Done.", "waiting_on": [], "decision": null }),
+        json!({ "thread_id": "msg-human-root", "body": "We don't need your approval. See https://example.org?a=1 and `foo?`.\n> Old?" }),
+        json!({ "thread_id": "msg-human-root", "to": ["agent:worker1"], "body": "Can you check line 10?" }),
+        json!({ "thread_id": "msg-human-root", "body": "Optional note — want to peek later?", "waiting_on": [] }),
+    ] {
+        let out = mcp_call_ok(&client, &mcp, "store_reply", ok_args).await;
+        assert!(out.get("decision_id").is_none(), "{out}");
+    }
+}

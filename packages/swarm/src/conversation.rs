@@ -1323,7 +1323,11 @@ pub fn reply_in_store_with_peers(
                     actor: &actor,
                     msg_id: &msg_id,
                     msg_body: &body,
-                    thread_id: thread_id.as_deref(),
+                    thread_id: thread_root
+                        .as_ref()
+                        .map(|n| n.id.as_str())
+                        .or(thread_id.as_deref()),
+                    channel: eff_channel.as_deref(),
                     target_node: target_node.as_ref(),
                     thread_node: thread_node.as_ref(),
                     desired_waits: &desired_waits,

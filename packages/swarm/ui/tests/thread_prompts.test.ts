@@ -985,19 +985,56 @@ describe('thread_prompts: inline permission matching, timers, RPCs, and 90s stal
     assert.equal(card!.threadId, 'th-1');
     assert.equal(card!.channel, 'main');
 
-    // Cross-thread pending approval projection (excludes plain decisions & Flywheel, keeps thread-linked & standing lead).
+    // Cross-thread pending prompt projection (keeps thread-linked & standing-lead approvals plus
+    // explicitly thread-linked non-internal decisions; excludes unbound decisions & Flywheel/internal channels).
     const all = tp.matchPendingChatApprovals({
+      messagesById: new Map([['rep-nested', { id: 'rep-nested', rootId: 'th-3', replyTo: 'th-3' }]]),
       nodes: [
         mkAcpPerm('p-th1', { thread_id: 'th-1', channel: 'main', created_at_ms: NOW - 3000 }),
         mkAcpPerm('p-th2', { thread_id: 'th-2', channel: 'infra', agent_id: 'worker1', created_at_ms: NOW - 2000 }),
         mkAcpPerm('p-fw', { thread_id: 'th-1', agent_id: 'lead-flywheel', created_at_ms: NOW - 1000 }),
         mkNode('p-dec', ['inbox', 'decision:v1', 'inbox_kind:decision_request', 'status:pending'], {
-          inbox_kind: 'decision_request', status: 'pending', decision_status: 'open', thread_id: 'th-1', agent_id: 'lead',
+          inbox_kind: 'decision_request', status: 'pending', decision_status: 'open', thread_id: 'th-1', channel: 'main',
+          agent_id: 'lead', created_at_ms: NOW - 500,
           decision_packet: { headline: 'Pick one', context: 'c', options: [{ id: 'a', label: 'A', door: 'two_way' }] },
+        }),
+        mkNode('p-dec-nested', ['inbox', 'decision:v1', 'status:pending'], {
+          inbox_kind: 'decision_request', blocked_kind: 'decision_request', status: 'pending', decision_status: 'open',
+          thread_id: 'rep-nested', channel: 'main', requested_by: 'agent:lead', created_at_ms: NOW - 250,
+          metadata: { source: 'swarm.reply', message_id: 'rep-nested' },
+          decision_packet: { headline: 'Pick nested', context: 'c', options: [{ id: 'a', label: 'A', door: 'two_way' }] },
+        }),
+        mkNode('p-dec-unbound', ['inbox', 'decision:v1', 'status:pending'], {
+          inbox_kind: 'decision_request', blocked_kind: 'decision_request', status: 'pending', decision_status: 'open',
+          requested_by: 'agent:lead', metadata: { source: 'swarm.reply', message_id: 'msg-only' },
+          decision_packet: { headline: 'Unbound', context: 'c', options: [{ id: 'a', label: 'A', door: 'two_way' }] },
+        }),
+        mkNode('p-dec-fw-ch', ['inbox', 'decision:v1', 'status:pending'], {
+          inbox_kind: 'decision_request', blocked_kind: 'decision_request', status: 'pending', decision_status: 'open',
+          thread_id: 'th-fw', channel: 'imp::flywheel', requested_by: 'agent:lead',
+          metadata: { source: 'swarm.reply', message_id: 'msg-fw' },
+          decision_packet: { headline: 'Internal', context: 'c', options: [{ id: 'a', label: 'A', door: 'two_way' }] },
         }),
       ],
     });
-    assert.deepEqual(all.map((p: { id: string; threadId?: string | null }) => [p.id, p.threadId]), [['p-th1', 'th-1'], ['p-th2', 'th-2']]);
+    assert.deepEqual(
+      all.map((p: { id: string; threadId?: string | null; kind: string }) => [p.id, p.threadId, p.kind]),
+      [['p-th1', 'th-1', 'approval'], ['p-th2', 'th-2', 'approval'], ['p-dec', 'th-1', 'decision'], ['p-dec-nested', 'th-3', 'decision']],
+    );
+    // Nested-reply thread_id also matches the open root thread inline.
+    const nestedInThread = tp.matchThreadPermissionPrompts({
+      rootId: 'th-3',
+      messagesById: new Map([['rep-nested', { id: 'rep-nested', rootId: 'th-3', replyTo: 'th-3' }]]),
+      nodes: [
+        mkNode('p-dec-nested', ['inbox', 'decision:v1', 'status:pending'], {
+          inbox_kind: 'decision_request', blocked_kind: 'decision_request', status: 'pending', decision_status: 'open',
+          thread_id: 'rep-nested', channel: 'main', requested_by: 'agent:lead',
+          metadata: { source: 'swarm.reply', message_id: 'rep-nested' },
+          decision_packet: { headline: 'Pick nested', context: 'c', options: [{ id: 'a', label: 'A', door: 'two_way' }] },
+        }),
+      ],
+    });
+    assert.deepEqual(nestedInThread.map((p: { id: string; kind: string }) => [p.id, p.kind]), [['p-dec-nested', 'decision']]);
 
     // Resolved/expired approval projection (Allowed, Allowed for session, Denied, Expired, Cancelled; Store overrides optimistic).
     const ab = await import('../approval_bar.ts');
@@ -1176,6 +1213,47 @@ describe('thread_prompts: inline permission matching, timers, RPCs, and 90s stal
     bar.update({ prompt: pPaused!, scope: 'active', extraCount: 0, busyKey: 'allow_once', error: '', timer: tp.formatPromptTimer(pPaused!, NOW, true) });
     assert.equal(allowBtn.hidden, false);
     assert.equal(allowBtn.textContent, 'Resuming…');
+
+    // Plain decision prompt on feed & other-thread scopes -> decision wording, hourglass icon,
+    // headline shown on feed, primary Review CTA, and zero blind Allow/Deny buttons.
+    const [pDec] = tp.matchThreadPermissionPrompts({
+      rootId: 'th-dec',
+      nodes: [mkNode('d-bar', ['inbox', 'decision:v1', 'status:pending'], {
+        inbox_kind: 'decision_request', blocked_kind: 'decision_request', status: 'pending', decision_status: 'open',
+        thread_id: 'th-dec', channel: 'ops', requested_by: 'agent:lead', created_at: NOW - 10_000,
+        metadata: { source: 'swarm.reply', message_id: 'rep-dec' },
+        decision_packet: {
+          headline: 'Delete legacy bucket?', context: 'Irreversible cleanup.',
+          options: [
+            { id: 'keep', label: 'Keep for 30d', door: 'two_way' },
+            { id: 'delete', label: 'Delete now', door: 'one_way' },
+          ],
+          recommended_option_id: 'keep',
+        },
+      })],
+    });
+    assert.ok(pDec);
+    const titleEl = allEls.find((e) => e.dataset['part'] === 'approval-bar-title')!;
+    const iconEl = allEls.find((e) => e.className === 'stp-ic') as unknown as { name?: string };
+    const barRoot = bar.el as unknown as { dataset: Record<string, string> };
+    bar.update({ prompt: pDec!, scope: 'feed', extraCount: 0, busyKey: null, error: '', timer: tp.formatPromptTimer(pDec!, NOW) });
+    assert.equal(barRoot.dataset['kind'], 'decision');
+    assert.equal(titleEl.textContent, '@lead needs a decision');
+    assert.equal(iconEl.name, 'hourglass');
+    assert.equal(cmdEl.hidden, false);
+    assert.equal(cmdEl.textContent, 'Delete legacy bucket?');
+    assert.equal(allowBtn.hidden, true);
+    assert.equal(denyBtn.hidden, true);
+    assert.equal(reviewBtn.hidden, false);
+    assert.equal((reviewBtn as unknown as { variant?: string }).variant, 'primary');
+    bar.update({ prompt: pDec!, scope: 'other', extraCount: 1, busyKey: null, error: '', timer: tp.formatPromptTimer(pDec!, NOW) });
+    assert.equal(titleEl.textContent, '@lead needs a decision in #ops');
+    assert.equal(cmdEl.hidden, true);
+    // Switching back to an approval restores permission icon, wording, and secondary Review.
+    bar.update({ prompt: pLive!, scope: 'active', extraCount: 0, busyKey: null, error: '', timer: tp.formatPromptTimer(pLive!, NOW) });
+    assert.equal(barRoot.dataset['kind'], 'approval');
+    assert.equal(iconEl.name, 'shield-alert');
+    assert.equal((reviewBtn as unknown as { variant?: string }).variant, 'secondary');
 
     // syncResolvedApprovalCards keeps chronological order before anchor when an optimistic newer
     // card mounts before older resolved cards arrive, and reports no change once already ordered.

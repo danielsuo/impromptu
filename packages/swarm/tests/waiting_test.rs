@@ -10467,3 +10467,139 @@ async fn conjunction_led_mixed_question_decision_replies_sync_and_async() {
         }
     }
 }
+
+#[tokio::test]
+async fn store_reply_decision_flattens_multiline_context_roots_nested_thread_and_wires_lead_prompt() {
+    use impromptu_core::agent::SystemPrompt;
+    use impromptu_core::tool::{DoorClass, FuncToolExt};
+    use impromptu_services::inbox::InboxResponseValidator;
+    use impromptu_services::RoleToolPolicyConfig;
+    use impromptu_swarm::{
+        StoreWiringOpts, LEAD_AUTONOMY_PROMPT, REPLY_BOUNDARY_PROMPT,
+    };
+
+    let st = setup_store(in_memory_store());
+    st.register_commit_validator(std::sync::Arc::new(InboxResponseValidator::default()))
+        .unwrap();
+    st.install_hook_plugin(&Swarm::default()).unwrap();
+    register_human(&st, "alice");
+    register_agent(&st, "lead", &["lead"]);
+
+    st.node_put(
+        &human("alice"),
+        NodePutReq {
+            id: Some("msg-ml-root".into()),
+            tags: vec!["message".into(), "channel:main".into()],
+            body: json!({ "body": "Plan the rollout", "author": "human:alice", "channel": "main" }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    let child = reply_in_store(
+        &st,
+        &human("alice"),
+        ReplyReq {
+            thread_id: Some("msg-ml-root".into()),
+            body: "Also check canary".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut ctx = Context::new();
+    register_swarm_domain_tools(&mut ctx, &StoreRouter::new(st.clone(), agent("lead")));
+    let tool = ctx.funcs.iter().find(|f| f.name == "store_reply").expect("store_reply");
+    let desc = tool.tool_schema().unwrap()["description"].as_str().unwrap().to_string();
+    assert!(desc.contains("Decision Card") && desc.contains("decision"), "{desc}");
+
+    // Untagged human-directed question directs the agent to proceed autonomously or emit a Decision Card.
+    let err = tool
+        .invoke(
+            Input::new(
+                "store_reply",
+                Event::new(
+                    "tool.call",
+                    json!({ "thread_id": "msg-ml-root", "body": "Should I run the canary?" }),
+                ),
+                1,
+            ),
+            None,
+        )
+        .await
+        .expect_err("untagged question must fail");
+    for needle in ["store_reply not posted:", "proceed autonomously", "Decision Card", "`decision`"] {
+        assert!(err.contains(needle), "missing '{needle}' in {err}");
+    }
+
+    // Multi-line body without `why_blocked` on a nested reply commits past InboxResponseValidator,
+    // flattens `context`, preserves raw body in `technical_details`, anchors to thread root, and
+    // records `channel` + `thread:<root>` tag.
+    let out = tool
+        .invoke(
+            Input::new(
+                "store_reply",
+                Event::new(
+                    "tool.call",
+                    json!({
+                        "thread_id": child.message.id,
+                        "body": "Line one.\nLine two.",
+                        "waiting_on": ["human:alice"],
+                        "decision": {
+                            "question": "Pick rollout?",
+                            "options": ["Canary", "Full"],
+                            "recommendation": "Canary"
+                        }
+                    }),
+                ),
+                2,
+            ),
+            None,
+        )
+        .await
+        .expect("multi-line decision reply must pass InboxResponseValidator");
+    let out_json: Value = serde_json::from_str(out.as_text().unwrap()).unwrap();
+    let msg_id = out_json["message"]["id"].as_str().unwrap();
+    let msg = st.node_get(msg_id).unwrap().unwrap();
+    let dec_id = msg.body["decision_id"].as_str().unwrap();
+    let dec = st.node_get(dec_id).unwrap().unwrap();
+    assert_eq!(dec.body["decision_packet"]["context"], "Line one. Line two.");
+    assert_eq!(dec.body["decision_packet"]["technical_details"], "Line one.\nLine two.");
+    assert_eq!(dec.body["decision_packet"]["recommended_option_id"], "opt_0");
+    assert_eq!(dec.body["thread_id"], "msg-ml-root");
+    assert_eq!(dec.body["channel"], "main");
+    assert!(dec.has_tag("thread:msg-ml-root"), "tags={:?}", dec.tags);
+
+    // Native lead default role policy allows `store_reply` (two_way) and `wire_store_agent_lifecycle`
+    // injects `LEAD_AUTONOMY_PROMPT` for `lead`/`lead-*` (not `worker`).
+    let lead_pol = RoleToolPolicyConfig::default_for_role("lead");
+    assert_eq!(lead_pol.max_door, Some(DoorClass::TwoWay));
+    assert!(!lead_pol.deny.iter().any(|d| d == "store_reply"));
+    assert!(REPLY_BOUNDARY_PROMPT.contains("Decision Card") && REPLY_BOUNDARY_PROMPT.contains("`decision`"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lead_prompt.db");
+    impromptu_store::seed_store_owner_path(&db, "human:owner").unwrap();
+    let cfg = dir.path().join("c.toml");
+    std::fs::write(&cfg, format!("[store]\npath = \"{}\"\n", db.display())).unwrap();
+    for (role, principal, expect_lead) in [
+        ("lead", "lead", true),
+        ("lead-ops", "lead-ops", true),
+        ("worker", "worker-1", false),
+    ] {
+        let mut wctx = Context::new();
+        support::wire_store_agent_lifecycle(
+            &mut wctx,
+            StoreWiringOpts {
+                cfg_path: Some(&cfg),
+                principal: Some(principal),
+                role: Some(role),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(wctx.funcs.iter().any(|f| f.name == "store_reply"));
+        let sp = wctx.extensions.get::<SystemPrompt>().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(sp.contains(REPLY_BOUNDARY_PROMPT), "role={role} sp={sp}");
+        assert_eq!(sp.contains(LEAD_AUTONOMY_PROMPT), expect_lead, "role={role} sp={sp}");
+    }
+}

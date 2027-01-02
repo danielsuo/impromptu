@@ -75,7 +75,7 @@ export const THREAD_PROMPTS_CSS = `@layer widgets{
 .swarm-thread-perm{&:focus-visible{outline:2px solid var(--imp-focus-ring);outline-offset:-2px}&[data-kind='approval']{border:var(--imp-border-width) solid var(--imp-border);border-radius:var(--imp-radius-lg);.stp-t{font-weight:var(--imp-fw-regular);color:var(--imp-fg-muted);>strong{font-weight:var(--imp-fw-semibold);color:var(--imp-fg)}}.stp-cmd{background:var(--imp-surface-1)}}&[data-kind='decision']{--_c:var(--imp-accent);.stp-cmd{font-family:var(--imp-font-sans);line-height:var(--imp-lh-control)}}}
 .swarm-thread-perm-resolved{--_c:var(--imp-fg-muted);gap:var(--imp-space-0h);padding:var(--imp-space-1) var(--imp-space-2);border-color:var(--imp-border-subtle);border-inline-start-color:var(--_c);background:var(--imp-surface-1);&:is([data-state='allowed'],[data-state='allowed_session']){--_c:var(--imp-ok)}&[data-state='denied']{--_c:var(--imp-danger)}.stp-t{font-weight:var(--imp-fw-medium);color:var(--imp-fg-muted)}.stp-cmd{max-block-size:3rem;color:var(--imp-fg-muted)}}
 .swarm-thread-stall{padding-block:var(--imp-space-1);&[data-state='cancelled']{--_c:var(--imp-fg-muted);border-color:var(--imp-border);border-inline-start-color:var(--_c)}}
-.swarm-approval-bar{flex-direction:row;flex-wrap:wrap;align-items:center;gap:0 var(--imp-space-2);padding:var(--imp-space-1) var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border)}
+.swarm-approval-bar{flex-direction:row;flex-wrap:wrap;align-items:center;gap:0 var(--imp-space-2);padding:var(--imp-space-1) var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border);&[data-kind='decision']{--_c:var(--imp-accent);.sab-cmd{font-family:var(--imp-font-sans);line-height:var(--imp-lh-control)}}}
 .sab-main{display:flex;align-items:center;gap:var(--imp-space-1);flex:1 1 13rem;min-inline-size:0}
 .sab-t{flex:1 1 auto;min-inline-size:0;font-size:var(--imp-fs-xs);font-weight:var(--imp-fw-semibold);line-height:var(--imp-lh-control);overflow-wrap:anywhere}
 .sab-cmd{flex:1 1 100%;min-inline-size:0;margin:0;padding:var(--imp-space-1) var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-sm);background:var(--imp-surface-3);font:var(--imp-fs-2xs)/var(--imp-lh-code) var(--imp-font-mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -453,7 +453,8 @@ export function createApprovalBar(doc: Document, opts: {
   const moreEl = Object.assign(mkEl<ImpBadge>(doc, 'imp-badge', 'stp-tm', 'approval-bar-more'), {
     variant: 'soft' as const, size: 'sm' as const, tone: 'neutral' as const, hidden: true,
   });
-  main.append(makePromptIcon(doc, 'shield-alert'), title, timerEl, moreEl);
+  const icon = makePromptIcon(doc, 'shield-alert');
+  main.append(icon, title, timerEl, moreEl);
   const cmdEl = mkEl<HTMLElement>(doc, 'code', 'sab-cmd', 'approval-bar-command');
   cmdEl.hidden = true;
   const errEl = mkEl<HTMLParagraphElement>(doc, 'p', 'stp-e sab-e', undefined, 'alert');
@@ -527,15 +528,21 @@ export function createApprovalBar(doc: Document, opts: {
         allowAct = denyAct = null;
         el.hidden = true;
         delete el.dataset['inboxId'];
+        delete el.dataset['kind'];
         return !wasHidden;
       }
+      const isDec = cur.kind === 'decision';
       el.hidden = Boolean(st.hidden);
       el.dataset['inboxId'] = cur.id;
       el.dataset['scope'] = st.scope;
-      const toolLabel = formatBarTool(cur.tool);
-      const text = st.scope === 'other'
-        ? `@${cur.agent} needs permission in ${cur.channel ? `#${escapeApprovalText(cur.channel)}` : 'another thread'}`
-        : `@${cur.agent} needs permission to run ${toolLabel}`;
+      el.dataset['kind'] = cur.kind;
+      el.setAttribute('aria-label', isDec ? 'Pending decision' : 'Pending permission approval');
+      const icName = isDec ? 'hourglass' : 'shield-alert';
+      if (icon.name !== icName) icon.name = icName;
+      const where = cur.channel ? `#${escapeApprovalText(cur.channel)}` : 'another thread';
+      const text = isDec
+        ? (st.scope === 'other' ? `@${cur.agent} needs a decision in ${where}` : `@${cur.agent} needs a decision`)
+        : (st.scope === 'other' ? `@${cur.agent} needs permission in ${where}` : `@${cur.agent} needs permission to run ${formatBarTool(cur.tool)}`);
       setText(title, text);
       updateTimer(st.timer);
       moreEl.hidden = st.extraCount <= 0;
@@ -545,12 +552,14 @@ export function createApprovalBar(doc: Document, opts: {
       if (showCmd) { setText(cmdEl, cur.command); cmdEl.title = cur.command; }
       errEl.hidden = !st.error;
       setText(errEl, st.error);
-      // Never offer blind 1-tap Allow for another thread or a confirm-gated action.
-      const canAct = st.scope !== 'other';
+      // Never offer blind 1-tap Allow/Deny for another thread, a plain decision, or a confirm-gated action.
+      const canAct = st.scope !== 'other' && !isDec;
       allowAct = canAct ? (cur.actions.find((a) => a.actionAttr === 'allow-once' && !a.confirm) ?? null) : null;
       denyAct = canAct ? (cur.actions.find((a) => a.actionAttr === 'deny' && !a.confirm) ?? null) : null;
       syncAllow();
       denyBtn.hidden = !denyAct;
+      const revVar = isDec ? 'primary' : 'secondary';
+      if (reviewBtn.variant !== revVar) reviewBtn.variant = revVar;
       const busy = st.busyKey !== null;
       const pl = (a: ThreadPromptAction, lbl: string) => st.busyKey === a.key ? (st.timer?.mode === 'resuming' ? RESUMING_LABEL : a.pendingLabel) : lbl;
       reviewBtn.disabled = busy;
@@ -685,7 +694,7 @@ export async function bindFeedApprovals(opts: {
   ensureThreadPromptsCss(doc);
 
   const wrap = mkEl<HTMLElement>(doc, 'section', 'swarm-feed-approvals', 'feed-approvals');
-  wrap.setAttribute('aria-label', 'Pending approvals');
+  wrap.setAttribute('aria-label', 'Pending approvals and decisions');
   wrap.hidden = true;
   const readSid = (): string => untrack(() => opts.getStoreId?.().trim() || ctx.state.sync?.peek().storeId?.trim() || '');
   const resolved = new Map<string, number>();
@@ -758,7 +767,7 @@ export async function bindFeedApprovals(opts: {
       ? []
       : tp.matchPendingChatApprovals({ nodes: items, tasks, messagesById: opts.getMsgs(), resolvedVersions: resolved });
     syncBriefApprovalBadge(doc, badgeToken, all.length, sid, ctx.chromeSummary, sig);
-    if (all.length) requestPermissionsUiProvider(doc);
+    if (all.some((p) => p.kind === 'approval')) requestPermissionsUiProvider(doc);
     const activeTh = opts.getThread().trim();
     const hideActive = Boolean(activeTh && isThreadPaneVisible(doc));
     const visible = hideActive ? all.filter((p) => p.threadId !== activeTh) : all;

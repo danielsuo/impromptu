@@ -1341,6 +1341,7 @@ describe('Swarm Chat Thread inline permission card, 90s stall banner & omnibox c
       await settle(80);
       window.__td = {
         msgs, pgNode, sixNode, nodesSig, syncSig, rpcCalls, waitCalls, navCalls, activated, ws, mountThread, settle, toastMod,
+        reactive, state, bus, dispatcher, rootAc,
         setNextHandler: (fn) => { nextHandler = fn; },
         setNextWaitDecId: (id) => { nextWaitDecId = id; },
         destroy: () => { threadAc?.abort(); rootAc.abort(); toastMod.clearToasts(document); },
@@ -1595,6 +1596,106 @@ describe('Swarm Chat Thread inline permission card, 90s stall banner & omnibox c
     `);
     assert.equal(afterFwCancel.last?.['cancel_linked_decision'], true);
     assert.equal(afterFwCancel.pillGone, true);
+
+    // 8. Chat feed sticky bar surfaces a thread-linked plain Decision Card (desktop 1440x900 &
+    //    mobile 390x844, 0 overflow, >=44px mobile Review target, no blind Allow/Deny, Review navigates).
+    await ev(`
+      const T = window.__td;
+      T.toastMod.clearToasts(document);
+      const ab = await import('@plugin/swarm/approval_bar.js');
+      const feedStub = document.getElementById('feed-stub');
+      const threadSlot = document.getElementById('thread-slot');
+      const prevFeedCss = feedStub.style.cssText;
+      const prevThreadCss = threadSlot.style.cssText;
+      feedStub.style.cssText = 'display:flex;flex-direction:column;justify-content:space-between;padding:0;inline-size:100%;';
+      threadSlot.style.display = 'none';
+      const host = document.createElement('div');
+      host.id = 'feed-dec-host';
+      host.className = 'swarm-feed';
+      host.dataset.inShell = 'true';
+      host.style.cssText = 'display:flex;flex-direction:column;inline-size:100%;';
+      feedStub.appendChild(host);
+      const feedAc = new AbortController();
+      T.rootAc.signal.addEventListener('abort', () => {
+        feedAc.abort();
+        host.remove();
+        feedStub.style.cssText = prevFeedCss;
+        threadSlot.style.cssText = prevThreadCss;
+      }, { once: true });
+      const feedDec = {
+        ...T.sixNode,
+        id: 'inb-feed-dec',
+        body: { ...T.sixNode.body, thread_id: 'th-dec', channel: 'main' },
+      };
+      const inboxQ = T.reactive.signal({ items: [feedDec] });
+      const taskQ = T.reactive.signal({ items: [] });
+      await ab.bindFeedApprovals({
+        doc: document,
+        host,
+        ctx: { state: T.state, signal: feedAc.signal, owner: null, dispatch: (c, a) => T.dispatcher.dispatch(c, a) },
+        bus: T.bus,
+        inboxQuery: inboxQ,
+        taskQuery: taskQ,
+        getThread: () => '',
+        getMsgs: () => new Map([['th-dec', { id: 'th-dec', rootId: 'th-dec' }]]),
+        onChange: () => {},
+      });
+      await T.settle(60);
+    `);
+    for (const [w, h, mobile] of [[1440, 900, false], [390, 844, true]] as const) {
+      await setVp(w, h, mobile, 'dark');
+      const fb = await ev<{
+        hidden: boolean; kind: string; title: string; cmd: string; icon: string;
+        allowHidden: boolean; denyHidden: boolean; revVariant: string;
+        revW: number; revH: number; revTop: number; revBottom: number; overflow: number;
+      }>(`
+        await window.__td.settle(40);
+        const host = document.getElementById('feed-dec-host');
+        const wrap = host.querySelector('[data-part="feed-approvals"]');
+        const bar = host.querySelector('[data-part="approval-bar"]');
+        const rev = bar.querySelector('[data-action="review-approval"]');
+        const r = rev.getBoundingClientRect();
+        return {
+          hidden: Boolean(wrap.hidden || bar.hidden),
+          kind: bar.dataset.kind ?? '',
+          title: bar.querySelector('[data-part="approval-bar-title"]')?.textContent?.trim() ?? '',
+          cmd: bar.querySelector('[data-part="approval-bar-command"]')?.textContent?.trim() ?? '',
+          icon: bar.querySelector('.stp-ic')?.name ?? '',
+          allowHidden: Boolean(bar.querySelector('[data-action="bar-allow-once"]')?.hidden),
+          denyHidden: Boolean(bar.querySelector('[data-action="bar-deny"]')?.hidden),
+          revVariant: rev.variant ?? '',
+          revW: r.width,
+          revH: r.height,
+          revTop: r.top,
+          revBottom: r.bottom,
+          overflow: Math.max(0, host.scrollWidth - host.clientWidth, bar.scrollWidth - bar.clientWidth),
+        };
+      `);
+      assert.equal(fb.hidden, false, `${w}x${h} feed decision bar must be visible`);
+      assert.ok(fb.revTop >= 0 && fb.revBottom <= h, `${w}x${h} Review button in viewport: ${fb.revTop}..${fb.revBottom}`);
+      assert.equal(fb.kind, 'decision');
+      assert.equal(fb.title, '@lead needs a decision');
+      assert.equal(fb.cmd, 'Choose a deployment region');
+      assert.equal(fb.icon, 'hourglass');
+      assert.equal(fb.allowHidden, true);
+      assert.equal(fb.denyHidden, true);
+      assert.equal(fb.revVariant, 'primary');
+      assert.equal(fb.overflow, 0, `${w}x${h} feed decision bar overflow: ${fb.overflow}px`);
+      if (mobile) {
+        assert.ok(fb.revW >= 44 && fb.revH >= 44, `mobile Review hit target ${fb.revW}x${fb.revH}`);
+      }
+      await shot(`${w}x${h}_dark_feed_decision_bar`);
+    }
+    await ev(`window.__td.navCalls.length = 0;`);
+    await trustedClick('#feed-dec-host [data-action="review-approval"]');
+    const navAfter = await ev<{ nav: unknown[]; route: Record<string, unknown> }>(`
+      await window.__td.settle(40);
+      return { nav: [...window.__td.navCalls], route: { ...window.__td.bus.route.peek() } };
+    `);
+    assert.ok(
+      navAfter.route['thread'] === 'th-dec' || JSON.stringify(navAfter.nav).includes('th-dec'),
+      `expected Review click to navigate to th-dec: ${JSON.stringify(navAfter)}`,
+    );
 
     await ev(`window.__td.destroy();`);
     assert.deepEqual(errors, []);

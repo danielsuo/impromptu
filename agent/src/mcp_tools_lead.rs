@@ -790,6 +790,8 @@ pub(crate) struct StoreMessageInput {
     pub channel: Option<String>,
     pub to: Vec<String>,
     pub waiting_on: Vec<String>,
+    pub waiting_on_explicit: bool,
+    pub decision: Option<Value>,
 }
 
 pub(crate) struct CommittedStoreMessage {
@@ -798,6 +800,127 @@ pub(crate) struct CommittedStoreMessage {
     pub channel: String,
     pub author: String,
     pub head_seq: u64,
+    pub decision_id: Option<String>,
+}
+
+const EVENT_WAIT_OPENED: &str = "wait.opened";
+const TAG_BRANCH: &str = "branch";
+
+fn is_side_question_node(n: &Node) -> bool {
+    !n.deleted
+        && n.has_tag(TAG_BRANCH)
+        && n.body.get("side_question").and_then(Value::as_bool) == Some(true)
+}
+
+fn node_human_author(n: &Node) -> Option<String> {
+    let cand = n
+        .body
+        .get("author")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| n.owner.trim());
+    let low = cand.to_ascii_lowercase();
+    impromptu_core::state::is_human_principal(&low).then_some(low)
+}
+
+fn strip_markdown_noise_for_ask(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut in_fence = false;
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.starts_with('>') {
+            continue;
+        }
+        let mut in_code = false;
+        for ch in line.chars() {
+            if ch == '`' {
+                in_code = !in_code;
+                out.push(' ');
+            } else if !in_code {
+                out.push(ch);
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Conservative check for an untagged human-directed question in MCP `store_reply`
+/// (ignores fenced code, inline code, blockquotes, and URLs/query strings).
+fn looks_like_untagged_mcp_ask(body: &str) -> bool {
+    let stripped = strip_markdown_noise_for_ask(body);
+    let mut words = Vec::new();
+    for raw_tok in stripped.split_whitespace() {
+        let low_tok = raw_tok.trim_start_matches(['(', '[', '<', '"', '\'']).to_ascii_lowercase();
+        if low_tok.starts_with("http://")
+            || low_tok.starts_with("https://")
+            || low_tok.starts_with("aux://")
+            || low_tok.starts_with("/?")
+        {
+            continue;
+        }
+        let tail = raw_tok.trim_end_matches([')', ']', '"', '\'', '!', '*', '_']);
+        if tail.ends_with('?') && !tail.contains('=') {
+            let stem = tail.trim_end_matches('?');
+            if stem.chars().any(|c| c.is_ascii_alphanumeric()) {
+                return true;
+            }
+        }
+        words.push(raw_tok);
+    }
+    if words.is_empty() {
+        return false;
+    }
+    let norm = words.join(" ").replace('\u{2019}', "'").to_ascii_lowercase();
+    for phrase in [
+        "please confirm",
+        "say the word",
+        "should i proceed",
+        "need your approval",
+        "need your decision",
+        "need your confirmation",
+        "awaiting your approval",
+        "awaiting your decision",
+        "waiting for your approval",
+        "waiting for your decision",
+    ] {
+        for (pos, _) in norm.match_indices(phrase) {
+            let before = norm[..pos].trim_end();
+            let negated = ["don't", "do not", "no", "not", "without", "doesn't", "does not"]
+                .iter()
+                .any(|neg| {
+                    before.strip_suffix(neg).is_some_and(|prefix| {
+                        prefix.chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric())
+                    })
+                });
+            if !negated {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_human_wait_targets(planned: &PlannedWaitOps) -> Vec<String> {
+    let mut out = Vec::new();
+    for op in &planned.ops {
+        if let CommitOp::EmitEvent { kind, payload, .. } = op {
+            if kind == EVENT_WAIT_OPENED {
+                if let Some(wt) = payload.get("wait_target").and_then(Value::as_str) {
+                    let low = wt.trim().to_ascii_lowercase();
+                    if crate::inbox_decision::is_human_wait_target(&low) && !out.contains(&low) {
+                        out.push(low);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 pub(crate) async fn commit_store_message(
@@ -811,8 +934,10 @@ pub(crate) async fn commit_store_message(
         channel: explicit_channel,
         to,
         waiting_on: raw_waits,
+        waiting_on_explicit,
+        decision: raw_decision,
     } = input;
-    let (channel, now) = {
+    let (channel, now, thread_node, thread_root_node, target_node) = {
         let st = Arc::clone(&ctx.store);
         let tid_c = thread_id.clone();
         let nid_c = node_id.clone();
@@ -821,6 +946,11 @@ pub(crate) async fn commit_store_message(
                 Some(tid) => st.node_get(tid)?.filter(|n| !n.deleted),
                 None => None,
             };
+            let thread_root_node = tid_c
+                .as_deref()
+                .and_then(|tid| crate::standing::resolve_thread_root(st.as_ref(), tid))
+                .and_then(|rid| st.node_get(&rid).ok().flatten())
+                .filter(|n| !n.deleted);
             let target_node = match nid_c.as_deref() {
                 Some(nid) => Some(
                     st.node_get(nid)?
@@ -835,23 +965,17 @@ pub(crate) async fn commit_store_message(
                 thread_node
                     .as_ref()
                     .and_then(node_channel)
-                    .or_else(|| {
-                        tid_c
-                            .as_deref()
-                            .and_then(|tid| crate::standing::resolve_thread_root(st.as_ref(), tid))
-                            .and_then(|rid| st.node_get(&rid).ok().flatten())
-                            .filter(|n| !n.deleted)
-                            .as_ref()
-                            .and_then(node_channel)
-                    })
+                    .or_else(|| thread_root_node.as_ref().and_then(node_channel))
                     .or_else(|| target_node.as_ref().and_then(node_channel))
                     .unwrap_or_else(|| MAIN_CHANNEL.into())
             };
             let now = st.now_ms();
-            Ok((channel, now))
+            Ok((channel, now, thread_node, thread_root_node, target_node))
         })
         .await?
     };
+    let in_side_question = thread_node.as_ref().is_some_and(is_side_question_node)
+        || thread_root_node.as_ref().is_some_and(is_side_question_node);
     let mut to_handles = Vec::new();
     for raw in dedup_preserve(to) {
         let h = parse_actor_handle(&raw)?;
@@ -860,6 +984,47 @@ pub(crate) async fn commit_store_message(
         }
     }
     let to_strs: Vec<String> = to_handles.iter().map(Handle::as_str).collect();
+    if let Some(ref dec_val) = raw_decision {
+        if in_side_question || raw_waits.is_empty() {
+            crate::inbox_decision::validate_mcp_reply_decision(dec_val, &[], in_side_question)?;
+        }
+    } else if !waiting_on_explicit
+        && !in_side_question
+        && ctx.waiting_handler.is_some()
+        && !impromptu_core::state::is_human_principal(&ctx.caller.principal)
+        && !impromptu_core::state::is_store_principal(&ctx.caller.principal)
+    {
+        let to_human = to_strs
+            .iter()
+            .find(|s| crate::inbox_decision::is_human_wait_target(s))
+            .cloned();
+        let to_only_non_human = !to_strs.is_empty() && to_human.is_none();
+        let thread_human = thread_root_node
+            .as_ref()
+            .or(thread_node.as_ref())
+            .or(target_node.as_ref())
+            .and_then(node_human_author);
+        let is_main_root =
+            thread_node.is_none() && target_node.is_none() && channel == MAIN_CHANNEL;
+        if !to_only_non_human
+            && (to_human.is_some() || thread_human.is_some() || is_main_root)
+            && looks_like_untagged_mcp_ask(&text)
+        {
+            let suggested = to_human
+                .or(thread_human)
+                .unwrap_or_else(|| DEFAULT_HUMAN_PRINCIPAL.to_string());
+            return Err(format!(
+                "store_reply not posted: this human-directed reply appears to ask a question, \
+                 confirmation, or decision without an explicit `waiting_on`. If the action is safe \
+                 and reversible, proceed autonomously and report back with `waiting_on: []`. If \
+                 human input is genuinely required (irreversible one-way door, policy/permission \
+                 gate, or high-impact ambiguity), re-call `store_reply` with \
+                 `waiting_on: [\"{suggested}\"]` and a structured `decision` (`question`, \
+                 `why_blocked`, `options`, `recommendation`) to render a Decision Card; or pass \
+                 `waiting_on: []` if no human reply is needed."
+            ));
+        }
+    }
     let seq = MCP_MSG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let id = format!(
         "msg-{:013}-{seq:06}-{}",
@@ -876,6 +1041,21 @@ pub(crate) async fn commit_store_message(
             .plan_initial_waits(&ctx.caller, &id, &raw_waits)
             .await?
     };
+    let human_wait_targets = if raw_decision.is_some() {
+        extract_human_wait_targets(&planned_waits)
+    } else {
+        Vec::new()
+    };
+    let validated_decision = raw_decision
+        .as_ref()
+        .map(|d| {
+            crate::inbox_decision::validate_mcp_reply_decision(
+                d,
+                &human_wait_targets,
+                in_side_question,
+            )
+        })
+        .transpose()?;
     let eff_tid = thread_id.as_deref().unwrap_or(&id);
     let mut tags = vec![
         NODE_KIND_MESSAGE.into(),
@@ -974,21 +1154,79 @@ pub(crate) async fn commit_store_message(
             .unwrap_or_else(|| DEFAULT_HUMAN_PRINCIPAL.into()),
         payload: pl,
     });
-    let head_seq = {
+    let eff_root_tid = thread_root_node
+        .as_ref()
+        .map(|n| n.id.clone())
+        .or_else(|| thread_id.clone())
+        .unwrap_or_else(|| id.clone());
+    let (head_seq, decision_id) = {
         let st = Arc::clone(&ctx.store);
         let caller = ctx.caller.clone();
         let pre_id = id.clone();
+        let actor_c = actor.clone();
+        let channel_c = channel.clone();
+        let body_c = text.clone();
         crate::run_store_blocking(move || {
-            st.commit_as(
-                &caller,
-                &[Precondition::NodeVersion {
-                    id: pre_id,
+            let max_attempts = if validated_decision.is_some() {
+                MAX_MCP_CAS_RETRIES
+            } else {
+                1
+            };
+            for attempt in 0..max_attempts {
+                let mut attempt_pre = vec![Precondition::NodeVersion {
+                    id: pre_id.clone(),
                     expected: 0,
-                }],
-                &ops,
-            )
-            .map(|res| res.head_seq)
-            .map_err(|e| format!("store_reply: {e}"))
+                }];
+                let mut attempt_ops = ops.clone();
+                let mut cand_inbox_id = None;
+                if let Some(ref dec) = validated_decision {
+                    let (inbox_id, dec_pre, dec_ops) =
+                        crate::inbox_decision::plan_mcp_reply_decision_ops(
+                            st.as_ref(),
+                            &crate::inbox_decision::ReplyDecisionPlanSpec {
+                                decision: dec,
+                                actor: &actor_c,
+                                msg_id: &pre_id,
+                                msg_body: &body_c,
+                                thread_id: &eff_root_tid,
+                                channel: &channel_c,
+                                target_node: target_node.as_ref(),
+                                thread_node: thread_node.as_ref(),
+                                human_targets: &human_wait_targets,
+                                now_ms: now,
+                            },
+                            attempt,
+                        )?;
+                    if let Some(CommitOp::PutNode { body: ref mut mb, .. }) =
+                        attempt_ops.first_mut()
+                    {
+                        mb["decision_id"] = json!(inbox_id);
+                    }
+                    if let Some(CommitOp::EmitEvent {
+                        payload: ref mut ep,
+                        ..
+                    }) = attempt_ops.last_mut()
+                    {
+                        ep["decision_id"] = json!(inbox_id);
+                    }
+                    attempt_pre.push(dec_pre);
+                    attempt_ops.extend(dec_ops);
+                    cand_inbox_id = Some(inbox_id);
+                }
+                match st.commit_as(&caller, &attempt_pre, &attempt_ops) {
+                    Ok(res) => return Ok((res.head_seq, cand_inbox_id)),
+                    Err(impromptu_core::state::CommitError::PreconditionFailed(_))
+                        if attempt + 1 < max_attempts
+                            && cand_inbox_id
+                                .as_deref()
+                                .is_some_and(|did| st.node_get(did).ok().flatten().is_some()) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(format!("store_reply: {e}")),
+                }
+            }
+            Err("store_reply: exceeded inbox decision ID allocation retry budget".into())
         })
         .await?
     };
@@ -998,6 +1236,7 @@ pub(crate) async fn commit_store_message(
         channel,
         author: actor,
         head_seq,
+        decision_id,
     })
 }
 
@@ -1056,7 +1295,7 @@ pub(super) fn swarm_tool_specs() -> Vec<McpToolSpec> {
         McpToolSpec::new(
             "store_reply",
             "swarm",
-            "Post a Store message in a thread, node, or channel (defaults/inherits main) with optional waiting_on.",
+            "Post a Store message in a thread, node, or channel (defaults/inherits main). Proceed autonomously on safe, reversible work; when a genuine one-way door, policy/permission gate, or high-impact decision requires human input, pass waiting_on=[\"human:<id>\"] AND structured decision (question, why_blocked, options, recommendation) to render a 1-tap Decision Card instead of a bare prose question. Pass waiting_on=[] when no human reply is needed.",
             DoorClass::TwoWay,
             json!({
                 "type": "object",
@@ -1068,7 +1307,8 @@ pub(super) fn swarm_tool_specs() -> Vec<McpToolSpec> {
                     "node_id": { "type": ["string", "null"] },
                     "channel": { "type": ["string", "null"] },
                     "to": { "type": ["array", "null"], "items": { "type": "string", "minLength": 1 } },
-                    "waiting_on": { "type": ["array", "null"], "items": { "type": "string", "minLength": 1 } }
+                    "waiting_on": { "type": ["array", "null"], "items": { "type": "string", "minLength": 1 } },
+                    "decision": crate::inbox_decision::reply_decision_json_schema()
                 }
             }),
             |ctx, args| async move {
@@ -1087,6 +1327,8 @@ pub(super) fn swarm_tool_specs() -> Vec<McpToolSpec> {
                 let node_id = opt_non_empty_str(args.get("node_id"))
                     .map(|r| clean_node_id("node_id", &r))
                     .transpose()?;
+                let waiting_on_explicit = args.get("waiting_on").is_some_and(|v| !v.is_null());
+                let decision = args.get("decision").filter(|v| !v.is_null()).cloned();
                 let committed = commit_store_message(
                     &ctx,
                     StoreMessageInput {
@@ -1096,14 +1338,20 @@ pub(super) fn swarm_tool_specs() -> Vec<McpToolSpec> {
                         channel: opt_non_empty_str(args.get("channel")),
                         to: opt_str_vec(args.get("to")),
                         waiting_on: raw_str_vec(args.get("waiting_on")),
+                        waiting_on_explicit,
+                        decision,
                     },
                 )
                 .await?;
-                Ok(json!({
+                let mut out = json!({
                     "message_id": committed.message_id,
                     "thread_id": committed.thread_id,
                     "channel": committed.channel,
-                }))
+                });
+                if let Some(did) = committed.decision_id {
+                    out["decision_id"] = json!(did);
+                }
+                Ok(out)
             },
         )
         .expect("store_reply"),

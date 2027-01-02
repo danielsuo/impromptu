@@ -158,7 +158,17 @@ pub struct StoreWireResult {
 }
 
 pub const REPLY_BOUNDARY_PROMPT: &str =
-    "Reply Boundary: internal thinking, tool calls, and turn deltas remain in Tape/TraceDb; use `store_reply` for explicit user-facing or thread replies (passing `waiting_on=[\"human:<id>\"]` whenever asking a human a question, confirmation, or decision, or `waiting_on=[]` when non-blocking) and `store_conversation` to read conversation messages.";
+    "Reply Boundary: internal thinking, tool calls, and turn deltas remain in Tape/TraceDb; use `store_reply` for explicit user-facing or thread replies (passing `waiting_on=[\"human:<id>\"]` plus a structured `decision` — `question`, `why_blocked`, `options`, `recommendation` — to render a Decision Card whenever asking a human a question, confirmation, or decision, never bare prose questions; or `waiting_on=[]` when non-blocking) and `store_conversation` to read conversation messages.";
+
+/// Built-in autonomy-first and structured Decision Card contract appended to
+/// native `lead` / `lead-*` Store-wired agents.
+pub const LEAD_AUTONOMY_PROMPT: &str =
+    "Lead Autonomy: the human supervises asynchronously — proceed, then present. Execute or dispatch safe, reversible work with sensible defaults instead of asking routine clarifying or confirmation questions, and state your chosen assumption so the human can course-correct. Escalate only for irreversible (one-way door) actions, policy/permission-gated approvals, or high-impact ambiguous product decisions (never bypass one-way-door safety or permission gates). When escalating, always call `store_reply` with `waiting_on=[\"human:<id>\"]` and a structured `decision` (`question`, `why_blocked`, 2-4 crisp `options` marking irreversible choices `door: \"one_way\"`, and `recommended_option_id`/`recommendation` + `recommendation_rationale`) — never ask for a choice or approval in bare prose.";
+
+fn is_lead_role_name(role: Option<&str>) -> bool {
+    role.map(|r| r.trim().to_ascii_lowercase())
+        .is_some_and(|r| r == "lead" || r.starts_with("lead-"))
+}
 
 /// Runs ahead of default-priority `store.event` / `steer` hooks so a delivered turn-triggering
 /// event is tracked even when a later policy hook denies it (keeping `agent-store-lifecycle` at
@@ -2124,6 +2134,10 @@ pub fn wire_store_agent_lifecycle(
     }
     if !sp.contains(REPLY_BOUNDARY_PROMPT) {
         append_system_prompt(&mut sp, REPLY_BOUNDARY_PROMPT);
+        sp_changed = true;
+    }
+    if is_lead_role_name(primary_role.as_deref()) && !sp.contains(LEAD_AUTONOMY_PROMPT) {
+        append_system_prompt(&mut sp, LEAD_AUTONOMY_PROMPT);
         sp_changed = true;
     }
     if sp_changed {
