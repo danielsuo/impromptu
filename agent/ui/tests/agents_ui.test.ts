@@ -963,12 +963,20 @@ describe('agent/ui behavioral model & transport', () => {
   it('task-512: adopts @imp/components/section sticky headers across Launch Session, Sessions, File Checkpoints & Setup groups', () => {
     const panelSrc = readFileSync(resolve(AGENTS_UI, 'agents_panel.ts'), 'utf8');
     const css = readFileSync(resolve(AGENTS_UI, 'agents.css'), 'utf8');
+    const sectionCss = readFileSync(resolve(AGENTS_UI, '../../clients/web/components/section.css'), 'utf8');
     assert.match(panelSrc, /attachStickySections/);
     assert.match(panelSrc, /ag-card-head imp-section-sticky-head/);
     assert.match(panelSrc, /ag-checkpoints-head imp-section-sticky-head/);
     assert.match(panelSrc, /ag-group-title imp-section-sticky-head/);
     assert.match(css, /scroll-padding-block-start:\s*calc\(var\(--_sticky-base,\s*0px\)\s*\+\s*var\(--_sticky-stack-h,\s*0px\)/);
-    assert.match(css, /:not\(\[data-imp-sticky-trail\]\)::before/);
+    // The iOS-only reserve mask is gone; the folded breadcrumb comes solely from the shared section primitive.
+    assert.doesNotMatch(css, /data-imp-sticky-trail/);
+    assert.doesNotMatch(css, /data-imp-host/);
+    assert.doesNotMatch(css, /\.imp-section-sticky-head[^{},]*::(?:before|after)/);
+    assert.match(
+      sectionCss,
+      /&\[data-imp-sticky-stuck='true'\]\[data-imp-sticky-trail\]::before\s*\{\s*content:\s*attr\(data-imp-sticky-trail\) ' \\203a ';/,
+    );
     assert.match(css, /\.ag-group-title\.imp-section-sticky-head\s*\{[^}]*--_sticky-bg:\s*var\(--imp-surface-2\)/s);
     const segFv = css.indexOf('.ag-seg-btn:focus-visible');
     const stickyFv = css.indexOf('.imp-section-sticky-head :focus-visible');
