@@ -5725,6 +5725,8 @@ const MAX_UI_CONSTRUCTIONS = 50;
 const SHELL_WARM_CAPABILITY = 'offline.shell_warm_v1';
 const AUTH_SESSION_CAPABILITY = 'auth.session_v1';
 const SWITCHER_CAPABILITY = 'switcher.v1';
+const SWITCHER_EMBED_CAPABILITY = 'switcher.embed_v1';
+const SERVERS_BREADCRUMBS: readonly BreadcrumbSegment[] = Object.freeze([Object.freeze({ label: 'Servers' })]);
 
 let loadedFeedbackModule: LazyFeedbackModule | null = null;
 let loadedSettingsModule: LazySettingsModule | null = null;
@@ -5818,6 +5820,7 @@ function mkLazy<T>(load: () => Promise<T>, onLoad?: (m: T) => void): () => Promi
 }
 
 const loadIosShellWarmModule = mkLazy(() => import('./ios_shell_warm'), (m) => { iosWarmMod = m; });
+const loadServersHostModule = mkLazy(() => import('./servers_host'));
 const loadDraftsModule = mkLazy(() => import('./drafts'));
 const loadFeedbackModule = mkLazy(() => import('./feedback'), (m) => { loadedFeedbackModule = m; });
 const UPDATE_SSE_EVENTS = [
@@ -7866,6 +7869,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const hasNativeAuth = isNativeHost && platformAdapter.capabilities.has(AUTH_SESSION_CAPABILITY);
   const hasShellWarm = platformAdapter.capabilities.has(SHELL_WARM_CAPABILITY);
   const hasSwitcher = platformAdapter.capabilities.has(SWITCHER_CAPABILITY);
+  const embedSwitcher = platformAdapter.capabilities.has(SWITCHER_EMBED_CAPABILITY) ? platformAdapter.switcher : undefined;
   let signedOut = false;
   let refreshInflight: Promise<boolean> | null = null;
   const nativeRefreshSession = hasNativeAuth
@@ -12167,6 +12171,46 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const navPending = signal<readonly WorkbenchPageDescriptor[]>([]);
   const isHostServersView = (id: string): boolean =>
     hasSwitcher && id === SERVERS_PAGE_ID && !pageRegistry.peek().byId.has(SERVERS_PAGE_ID);
+  // Servers sits over the current page instead of replacing it in `params`, so the URL, history,
+  // and page state underneath survive a visit to the host app's own view.
+  const serversOpen = signal<boolean>(false);
+  const chromeView = computed<WorkbenchViewId>(() => (serversOpen.value ? SERVERS_PAGE_ID : view.value));
+  const chromeCanGoBack = computed<boolean>(() => serversOpen.value || canGoBack.value);
+  let unmountServers: (() => void) | null = null;
+  let serversSeq = 0;
+  const closeServers = (): boolean => {
+    if (!serversOpen.peek()) return false;
+    serversSeq += 1;
+    unmountServers?.();
+    unmountServers = null;
+    runP0(() => { serversOpen.value = false; });
+    return true;
+  };
+  const openServers = (): void => {
+    if (!embedSwitcher) {
+      platformAdapter.openInstanceSwitcher();
+      return;
+    }
+    if (serversOpen.peek()) return;
+    const seq = ++serversSeq;
+    runP0(() => { serversOpen.value = true; });
+    omniboxRef?.flushActiveDraft();
+    omniboxRef?.element.closeModal();
+    const fallback = (): void => {
+      if (seq !== serversSeq || ac.signal.aborted) return;
+      closeServers();
+      platformAdapter.openInstanceSwitcher();
+    };
+    void loadServersHostModule().then((m) => {
+      if (seq !== serversSeq || ac.signal.aborted) return;
+      unmountServers = m.mountServersHost({
+        container: viewsEl,
+        switcher: embedSwitcher,
+        onClose: (reason) => { if (reason === 'refused') fallback(); else closeServers(); },
+      });
+    }).catch(fallback);
+  };
+  ac.signal.addEventListener('abort', closeServers, { once: true });
   const navPages = computed<readonly WorkbenchPageDescriptor[]>(() => {
     const base = enabledPages.value, pend = navPending.value;
     const extra = hasSwitcher ? [...pend, SERVERS_PAGE_DESCRIPTOR] : pend;
@@ -12573,6 +12617,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     patch: Partial<WorkbenchParams>,
     opts?: { readonly history?: 'push' | 'replace'; readonly resetDetail?: boolean },
   ): void => {
+    // User navigation leaves Servers, even when the target is the page already underneath.
+    if (patch.view !== undefined || (opts?.history ?? 'push') === 'push') closeServers();
     maybeAdoptHeadlessView(patch, opts?.resetDetail);
     const prev = params.peek();
     const tr = viewFilters.resolveTransition(prev, patch, opts?.resetDetail ? { resetDetail: true } : undefined);
@@ -12657,7 +12703,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     opts?: { readonly history?: 'push' | 'replace' },
   ): void => {
     if (isHostServersView(nextView)) {
-      platformAdapter.openInstanceSwitcher();
+      openServers();
       return;
     }
     applyParamsTransition({ ...extra, view: nextView }, { history: opts?.history ?? 'push', resetDetail: !extra });
@@ -12939,6 +12985,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   };
 
   const goBack = (): boolean => {
+    if (closeServers()) return true;
     const stack = navStack.peek();
     const cur = params.peek();
     if (stack.length > 0) {
@@ -13025,7 +13072,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   };
 
   const breadcrumbs = computed<readonly BreadcrumbSegment[]>(() =>
-    buildWorkbenchBreadcrumbs(
+    serversOpen.value ? SERVERS_BREADCRUMBS : buildWorkbenchBreadcrumbs(
       params.value,
       detailBreadcrumbOverrides.value,
       settingsFullSnapshot.value,
@@ -13039,6 +13086,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   );
 
   urlDriver.subscribe(() => {
+    closeServers();
     const prev = params.peek();
     const rawSearch = urlDriver.read();
     const cleanSearch = stripStaleMvpLayoutParam(rawSearch);
@@ -14727,7 +14775,22 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     return false;
   });
 
+  const serversViewActions: readonly TopbarViewAction[] = Object.freeze(
+    ([
+      ['add', 'plus', 'Add server', 'create'],
+      ['refresh', 'refresh-cw', 'Refresh server status', 'refresh'],
+      ['settings', 'settings', 'App settings', undefined],
+    ] as const).map(([id, icon, ariaLabel, role]): TopbarViewAction => Object.freeze({
+      id: `servers-${id}`,
+      icon,
+      ariaLabel,
+      title: ariaLabel,
+      ...(role ? { role } : {}),
+      onActivate: () => { void embedSwitcher?.action(id); },
+    })),
+  );
   const activeViewActions = computed<readonly TopbarViewAction[]>(() => {
+    if (serversOpen.value) return serversViewActions;
     if (isMobileDetailWithDedicatedAction.value) return EMPTY_VIEW_ACTIONS;
     const base = stripSearchViewActions(viewToolbars.value[view.value]?.actions ?? EMPTY_VIEW_ACTIONS);
     if (!isMobileDetail.value || !base.some((a) => a.role === 'create')) return base;
@@ -14735,7 +14798,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   });
   const activeActionLayout = computed<TopbarActionLayout | null>(() => {
     const m = actionLayouts.layouts.value;
-    const v = view.value;
+    const v = chromeView.value;
     return Object.hasOwn(m, v) ? (m[v] ?? null) : null;
   });
   const recordActionLayoutUndo = (
@@ -14766,7 +14829,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     return true;
   };
   const activeViewTabs = computed<TopbarViewTabs | null>(
-    () => viewToolbars.value[view.value]?.tabs ?? null,
+    () => viewToolbars.value[chromeView.value]?.tabs ?? null,
   );
 
   const registerNavPinHandler = (
@@ -15388,8 +15451,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   };
 
   const topbar = mountWorkbenchTopbar(topbarPane, {
-    view,
-    canGoBack,
+    view: chromeView,
+    canGoBack: chromeCanGoBack,
     breadcrumbs,
     viewActions: activeViewActions,
     viewTabs: activeViewTabs,
@@ -15521,7 +15584,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   };
 
   const bottombar = mountWorkbenchBottombar(bottombarPane, {
-    view,
+    view: chromeView,
     pendingRestartCount,
     keyboardOpen,
     pages: navPages,
@@ -16275,7 +16338,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const slot = typeof rawSlot === 'number' ? rawSlot : Number(rawSlot);
     if (!Number.isInteger(slot) || slot < 1) return { switched: false, view: curView };
     const slotPage = resolvedNav.peek().pinned[slot - 1];
-    if (!slotPage || slotPage.id === curView) return { switched: false, view: curView };
+    if (!slotPage || slotPage.id === chromeView.peek()) return { switched: false, view: curView };
     const hostServers = isHostServersView(slotPage.id);
     if (!hostServers && !pageRegistry.peek().byId.has(slotPage.id)) return { switched: false, view: curView };
     closeTransientOmniboxPopup();
@@ -16478,7 +16541,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         const reg = pageRegistry.peek();
         const rawView = typeof args['view'] === 'string' ? args['view'].trim().toLowerCase() : '';
         if (isHostServersView(rawView)) {
-          platformAdapter.openInstanceSwitcher();
+          openServers();
           return;
         }
         const hasTarget = rawView.length > 0 && isValidPageId(rawView);
@@ -16880,9 +16943,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       category: 'Navigation',
       door: 'two-way',
       capabilities: [],
-      run: () => {
-        platformAdapter.openInstanceSwitcher();
-      },
+      run: () => openServers(),
     }, ac.signal);
   }
 
@@ -17088,6 +17149,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       || omnibox.element.hasAttribute('open')
       || omnibox.element.querySelector?.('[data-part="input"][aria-expanded="true"]'),
     );
+    if (!hasOverlay && !omniboxPopupOpen && closeServers()) return true;
     const pageSearchOpen = pageSearch.open.peek();
     const constructOpen = Boolean(constructHostRef?.isOpen());
     const constructFocused = Boolean(constructOpen && activeEl && constructHostRef?.element.contains(activeEl));

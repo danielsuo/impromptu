@@ -653,6 +653,17 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
     await ev('await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));');
   };
 
+  /** The page registry updates before the nav repaints, so give a live toggle time to reach the nav; callers then assert the slots. */
+  const settleNavSlots = async (expected: readonly string[]): Promise<void> => {
+    await ev(`
+      const want = ${JSON.stringify(JSON.stringify(expected))};
+      const slots = () => JSON.stringify([...document.querySelectorAll('[data-widget="workbench.nav"] button[data-slot-id]')]
+        .filter((b) => !b.hidden && getComputedStyle(b).display !== 'none').map((b) => b.dataset.slotId || ''));
+      const end = Date.now() + 5000;
+      while (slots() !== want && Date.now() < end) await new Promise((r) => requestAnimationFrame(r));
+    `);
+  };
+
   const inspectSurface = async (searchQuery = ''): Promise<SurfaceSnapshot> => ev<SurfaceSnapshot>(`
     const wb = window.__impWorkbench;
     const shell = document.querySelector('[data-widget="workbench.shell"]');
@@ -1689,9 +1700,10 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
       httpErrors.length = 0;
       const afterOffReqIdx = requests.length;
 
+      await settleNavSlots(['chat', 'brief', 'agents', 'quota', 'settings']);
       const afterOff = await inspectSurface();
       assert.equal(afterOff.view, 'settings');
-      assert.deepEqual(afterOff.navSlots, ['chat', 'brief', 'agents', 'quota', 'settings']);
+      assert.deepEqual(afterOff.navSlots, ['chat', 'brief', 'agents', 'quota', 'settings'], 'afterOff nav slots');
       assertPluginAbsent(afterOff, {
         plugin: 'tasks',
         pages: ['tasks'],
@@ -1745,8 +1757,9 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
         'tasks restored after Settings toggle on',
         20_000,
       );
+      await settleNavSlots(['chat', 'brief', 'tasks', 'agents', 'quota', 'settings']);
       const afterOn = await inspectSurface();
-      assert.deepEqual(afterOn.navSlots, ['chat', 'brief', 'tasks', 'agents', 'quota', 'settings']);
+      assert.deepEqual(afterOn.navSlots, ['chat', 'brief', 'tasks', 'agents', 'quota', 'settings'], 'afterOn nav slots');
       assert.ok(afterOn.viewCommands.includes('workbench.view.tasks'));
       assert.ok(afterOn.slashItems.some((i) => i.id === 'slash:tasks'));
       await ev(`window.__impWorkbench.navigateView('tasks');`);
@@ -2442,10 +2455,11 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
         `!window.__impWorkbench.inspect().pages.includes('notes') && !window.__impWorkbench.inspect().pages.includes('atlas')`,
         'oop_notes pages removed on disable',
       );
+      await settleNavSlots(['chat', 'brief', 'tasks', 'agents', 'quota', 'settings']);
       const afterDisable = await inspectSurface();
       assert.equal(afterDisable.view, 'chat');
       assert.equal(afterDisable.search, '');
-      assert.deepEqual(afterDisable.navSlots, ['chat', 'brief', 'tasks', 'agents', 'quota', 'settings']);
+      assert.deepEqual(afterDisable.navSlots, ['chat', 'brief', 'tasks', 'agents', 'quota', 'settings'], 'afterDisable nav slots');
       assertPluginAbsent(afterDisable, {
         plugin: 'oop_notes',
         pages: ['notes', 'atlas', 'notes_mod'],

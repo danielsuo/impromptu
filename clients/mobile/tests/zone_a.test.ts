@@ -2733,7 +2733,11 @@ describe('sync_web.sh determinism & clients/mobile/src token/primitive purity', 
     assert.match(rootVc, /registryStore\.load\(\)\.prefs\.theme/, 'RootViewController must load persisted theme before first paint');
     assert.match(rootVc, /activeZoneBStatusBar = nil/, 'RootViewController must clear Zone B status bar override on exit');
     assert.match(rootVc, /view\.window\?\.backgroundColor = zoneBContainer\.isHidden \? Self\.launchSurfaceColor : zoneBSurface/);
-    assert.match(rootVc, /zoneAWebView\?\.overrideUserInterfaceStyle = theme\.uiUserInterfaceStyle/);
+    assert.match(
+      rootVc,
+      /default: style = zoneATheme\.uiUserInterfaceStyle\s*\}\s*zoneAWebView\?\.overrideUserInterfaceStyle = style/,
+      'Zone A must use its own theme unless an embedding Workbench supplies a scheme',
+    );
   });
 
   it('matches the fixed Rust/TS/Swift cross-language Ed25519 UI bundle manifest vector', async () => {
@@ -4137,6 +4141,93 @@ describe('Servers view Back/exit & warm resume', () => {
       parseZoneANativeEvent({ type: 'switcher_opened', activePairingId: PAIR_A, access_token: 'secret' }),
       null,
     );
+  });
+
+  it('embeds the switcher in a Workbench page: keeps sub-views, forwards actions, and expands only for overlays', async () => {
+    const fullscreen: boolean[] = [];
+    let probes = 0;
+    const bridge = createFakeZoneABridge({
+      storage: new MemoryStorage(),
+      initialRegistry: makeRegistry([makeSavedInstance({ display_name: 'Home Lab' })], PAIR_A),
+      initialCredentialPairingIds: [PAIR_A],
+      onProbe: async ({ baseUrl }) => {
+        probes += 1;
+        return { status: 'ok', baseUrl, handshake: makeHandshake({}) };
+      },
+      onSetFullscreen: (v) => { fullscreen.push(v); },
+    });
+    const ctrl = new ZoneAController({ bridge, now: () => NOW, autoOpenOnBoot: false });
+    const shown = {
+      type: 'switcher_presentation', embedded: true, activePairingId: PAIR_A,
+      theme: 'default', scheme: 'dark', backgroundColor: '#101012',
+    } as const;
+    const hidden = {
+      type: 'switcher_presentation', embedded: false, activePairingId: null,
+      theme: null, scheme: null, backgroundColor: null,
+    } as const;
+    try {
+      await ctrl.boot();
+      assert.equal(ctrl.state.embed, null);
+
+      // Full screen: overlays need no native help and Workbench actions are ignored.
+      assert.equal(ctrl.setOverlayOpen(true), false);
+      ctrl.setOverlayOpen(false);
+      await ctrl.handleNativeEvent({ type: 'switcher_action', action: 'settings' });
+      assert.equal(ctrl.state.view, 'switcher');
+      assert.deepEqual(fullscreen, []);
+
+      await ctrl.handleNativeEvent(shown);
+      assert.deepEqual(ctrl.state.embed, { theme: 'default', scheme: 'dark', backgroundColor: '#101012' });
+      assert.equal(ctrl.state.openedPairingId, PAIR_A, 'the hosting server is the one already open');
+
+      await ctrl.handleNativeEvent({ type: 'switcher_action', action: 'refresh' });
+      assert.equal(probes, 1);
+      await ctrl.handleNativeEvent({ type: 'switcher_action', action: 'add' });
+      assert.equal(ctrl.state.view, 'onboarding');
+      await ctrl.handleNativeEvent({ type: 'switcher_action', action: 'settings' });
+      assert.equal(ctrl.state.view, 'settings');
+
+      // Workbench hides and reshows the embed around its own menus; that must not lose the sub-view.
+      await ctrl.handleNativeEvent(hidden);
+      assert.equal(ctrl.state.embed, null);
+      await ctrl.handleNativeEvent(shown);
+      assert.equal(ctrl.state.view, 'settings');
+
+      // One request per change, never an emit (a re-render would detach the menu's anchor).
+      let emits = 0;
+      const unsub = ctrl.subscribe(() => { emits += 1; });
+      assert.equal(ctrl.setOverlayOpen(true), true);
+      assert.equal(ctrl.setOverlayOpen(true), true);
+      assert.equal(ctrl.setOverlayOpen(false), false);
+      assert.equal(emits, 0);
+      unsub();
+      assert.deepEqual(fullscreen, [true, false]);
+
+      // Leaving the embed restores the native layout by itself, and the next one starts collapsed.
+      ctrl.setOverlayOpen(true);
+      await ctrl.handleNativeEvent(hidden);
+      assert.equal(ctrl.setOverlayOpen(false), false);
+      assert.deepEqual(fullscreen, [true, false, true]);
+      await ctrl.handleNativeEvent(shown);
+      assert.deepEqual(fullscreen, [true, false, true]);
+    } finally {
+      ctrl.dispose();
+    }
+  });
+
+  it('validates embedded switcher native events', () => {
+    const ok = parseZoneANativeEvent({
+      type: 'switcher_presentation', embedded: true, activePairingId: PAIR_A.toUpperCase(),
+      theme: 'Default', scheme: 'sepia', backgroundColor: 'red',
+    });
+    assert.deepEqual(ok, {
+      type: 'switcher_presentation', embedded: true, activePairingId: PAIR_A,
+      theme: 'default', scheme: null, backgroundColor: null,
+    });
+    assert.equal(parseZoneANativeEvent({ type: 'switcher_presentation', embedded: 'yes' }), null);
+    assert.equal(parseZoneANativeEvent({ type: 'switcher_presentation', embedded: true, activePairingId: 'nope' }), null);
+    assert.deepEqual(parseZoneANativeEvent({ type: 'switcher_action', action: 'add' }), { type: 'switcher_action', action: 'add' });
+    assert.equal(parseZoneANativeEvent({ type: 'switcher_action', action: 'disconnect' }), null);
   });
 
   it('resolves Back target, resumes opened active workspace via mode=auto without re-probing, and clears stuck openingPairingId on error', async () => {
