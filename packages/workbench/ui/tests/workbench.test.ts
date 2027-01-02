@@ -3764,6 +3764,7 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
       }
       setAttribute(k: string, v: string): void { this.attrs.set(k, String(v)); }
       getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
       removeAttribute(k: string): void { this.attrs.delete(k); }
       append(...nodes: FakeEl[]): void {
         for (const n of nodes) {
@@ -3985,6 +3986,87 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(relBtn3.disabled, false);
     assert.equal(relBtn3.getAttribute('aria-busy'), null);
     ac3.abort();
+
+    // Active server update (updateRunning / sync.serverUpdating) spins reload-ui, keeps it visible & clickable
+    // to open Settings -> Updates, and composes cleanly with an overlapping manual onReload.
+    {
+      const root4 = doc.createElement('div');
+      const ac4 = new AbortController();
+      const updateRunning = signal(false);
+      const serverUpdating = signal(false);
+      type TopbarOpts = Parameters<typeof wb.mountWorkbenchTopbar>[1];
+      const viewActions = signal<NonNullable<TopbarOpts['viewActions']>['value']>([
+        { id: 'refresh', ariaLabel: 'Refresh list', icon: 'refresh-cw', role: 'refresh', action: 'refresh-list', onActivate: () => {} },
+      ]);
+      const syncSig = signal({ phase: 'live' as const, storeId: 'default', lastSeq: 1, pendingCount: 0, conflictCount: 0, unknownCount: 0, failedCount: 0, authRequired: false });
+      const outboxSig = signal([]);
+      let opened = 0;
+      let reloads = 0;
+      let finishReload: ((v: boolean) => void) | null = null;
+      wb.mountWorkbenchTopbar(root4 as unknown as HTMLElement, {
+        view: signal('tasks'),
+        viewActions,
+        slots: signal([]),
+        navigateView: () => {},
+        dispatcher: { dispatch: async () => ({ ok: true }) } as unknown as TopbarOpts['dispatcher'],
+        updateRunning,
+        onOpenUpdates: () => { opened++; },
+        onReload: () => { reloads++; return new Promise<boolean>((r) => { finishReload = r; }); },
+        sync: {
+          state: { sync: syncSig, outbox: outboxSig, retryNow: () => {}, retryEntry: async () => {}, discardEntry: async () => {} },
+          serverUpdating,
+        } as unknown as NonNullable<TopbarOpts['sync']>,
+        signal: ac4.signal,
+      });
+      const right4 = root4.children[0]!.children[2]!;
+      const relBtn4 = right4.children.find((c) => c.dataset['action'] === 'reload-ui')!;
+      assert.equal(relBtn4.hidden, true, 'hidden while idle when view supplies refresh');
+      assert.equal(relBtn4.dataset['loading'], undefined);
+      assert.equal(relBtn4.getAttribute('aria-busy'), null);
+
+      updateRunning.value = true;
+      assert.equal(relBtn4.hidden, false, 'unhides while server update is running');
+      assert.equal(relBtn4.disabled, false, 'stays clickable to inspect update progress');
+      assert.equal(relBtn4.dataset['loading'], 'true');
+      assert.equal(relBtn4.getAttribute('aria-busy'), 'true');
+      assert.equal(relBtn4.getAttribute('aria-label'), 'Updating server \u2014 open Settings');
+      assert.equal(relBtn4.title, 'Updating server \u2014 open Settings');
+      relBtn4.fireClick(1);
+      assert.equal(opened, 1, 'clicking spinning update refresh opens Settings -> Updates');
+      assert.equal(reloads, 0, 'does not trigger full UI reload mid-update');
+
+      // Reconnecting signal alone also keeps reload-ui spinning until cleared.
+      serverUpdating.value = true;
+      updateRunning.value = false;
+      assert.equal(relBtn4.dataset['loading'], 'true');
+      assert.equal(relBtn4.getAttribute('aria-busy'), 'true');
+      serverUpdating.value = false;
+      assert.equal(relBtn4.dataset['loading'], undefined);
+      assert.equal(relBtn4.getAttribute('aria-busy'), null);
+      assert.equal(relBtn4.getAttribute('aria-label'), 'Refresh');
+      assert.equal(relBtn4.hidden, true);
+
+      // Overlapping manual onReload and updateRunning never drop busy state prematurely.
+      viewActions.value = [];
+      relBtn4.fireClick(1);
+      assert.equal(reloads, 1);
+      assert.equal(relBtn4.disabled, true);
+      updateRunning.value = true;
+      updateRunning.value = false;
+      assert.equal(relBtn4.dataset['loading'], 'true', 'stays busy while manual reload is still pending');
+      assert.equal(relBtn4.getAttribute('aria-busy'), 'true');
+      updateRunning.value = true;
+      finishReload!(false);
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(relBtn4.disabled, false);
+      assert.equal(relBtn4.dataset['loading'], 'true', 'stays busy while server update is still running');
+      assert.equal(relBtn4.getAttribute('aria-busy'), 'true');
+      updateRunning.value = false;
+      assert.equal(relBtn4.dataset['loading'], undefined);
+      assert.equal(relBtn4.getAttribute('aria-busy'), null);
+      ac4.abort();
+    }
 
     // Host-provided Servers descriptor starts unpinned (Available) and is pinnable on switcher.v1 hosts only.
     {

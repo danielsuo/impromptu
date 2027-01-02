@@ -642,12 +642,13 @@
     }
   }
 
-  .imp-wb-view-action-btn[data-loading='true']:not(:disabled) {
+  :is(.imp-wb-view-action-btn, .imp-wb-reload-btn)[data-loading='true']:not(:disabled) {
     color: var(--imp-fg);
     cursor: progress;
   }
 
-  .imp-wb-view-action-btn[data-loading='true'] > imp-icon {
+  :is(.imp-wb-view-action-btn, .imp-wb-reload-btn)[data-loading='true'] > imp-icon {
+    transform-origin: center;
     animation: imp-wb-spin 0.8s linear infinite;
   }
 
@@ -661,7 +662,8 @@
     transition: none;
   }
 
-  :root:is([data-motion='reduce'], [data-motion='reduced']) .imp-wb-view-action-btn[data-loading='true'] > imp-icon {
+  :root:is([data-motion='reduce'], [data-motion='reduced'], [data-motion='none']) :is(.imp-wb-view-action-btn, .imp-wb-reload-btn)[data-loading='true'] > imp-icon,
+  :root:is([data-motion='reduce'], [data-motion='reduced'], [data-motion='none']) .imp-wb-sync-chip[data-spinning='true'] > imp-icon {
     animation: none;
   }
 
@@ -672,7 +674,7 @@
       transition: none;
     }
 
-    :root:not([data-motion='full']) .imp-wb-view-action-btn[data-loading='true'] > imp-icon {
+    :root:not([data-motion='full']) :is(.imp-wb-view-action-btn, .imp-wb-reload-btn)[data-loading='true'] > imp-icon {
       animation: none;
     }
   }

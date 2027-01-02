@@ -849,6 +849,8 @@ export interface WorkbenchTopbarOptions {
   readonly updateAvailable?: ReadonlySignal<string | null>;
   /** Total pending updates when server/package updates are present (`0` when idle or UI-only). */
   readonly updateCount?: ReadonlySignal<number>;
+  /** Spins the refresh icon while a server update is actively running or reconnecting. */
+  readonly updateRunning?: ReadonlySignal<boolean>;
   readonly onOpenUpdates?: () => void;
   readonly onReload?: () => void | Promise<boolean | void>;
   readonly sync?: WorkbenchTopbarSyncOptions;
@@ -2464,25 +2466,38 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
   reloadPip.setAttribute('aria-hidden', 'true');
   reloadPip.hidden = true;
 
+  let reloadPending = false;
+  let currentUpdateRunning = false;
+  const syncReloadBusy = (): void => {
+    const busy = reloadPending || currentUpdateRunning;
+    if (busy) {
+      if (reloadBtn.getAttribute('aria-busy') !== 'true') reloadBtn.setAttribute('aria-busy', 'true');
+      if (reloadBtn.dataset['loading'] !== 'true') reloadBtn.dataset['loading'] = 'true';
+    } else {
+      reloadBtn.removeAttribute('aria-busy');
+      delete reloadBtn.dataset['loading'];
+    }
+  };
+
   reloadBtn.append(reloadIcon, reloadPip);
   reloadBtn.addEventListener('click', (ev) => {
     ev.preventDefault();
     if (reloadBtn.disabled || reloadBtn.hidden) return;
-    if ((opts.updateCount?.peek() ?? 0) > 0 && opts.onOpenUpdates) {
+    if (((opts.updateCount?.peek() ?? 0) > 0 || currentUpdateRunning) && opts.onOpenUpdates) {
       opts.onOpenUpdates();
       return;
     }
+    reloadPending = true;
     reloadBtn.disabled = true;
-    reloadBtn.setAttribute('aria-busy', 'true');
-    reloadBtn.dataset['loading'] = 'true';
+    syncReloadBusy();
     if (opts.onReload) {
       const res = opts.onReload();
       if (res && typeof res.then === 'function') {
         const reset = (): void => {
           if (!opts.signal.aborted) {
+            reloadPending = false;
             reloadBtn.disabled = false;
-            reloadBtn.removeAttribute('aria-busy');
-            delete reloadBtn.dataset['loading'];
+            syncReloadBusy();
           }
         };
         void res.then((reloaded) => {
@@ -3873,12 +3888,17 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     const hasUi = Boolean(opts.updateAvailable?.value?.trim());
     const cnt = Math.max(0, opts.updateCount?.value ?? 0);
     const hasUpdate = hasUi || cnt > 0;
-    currentHasUpdate = hasUpdate;
-    const label = cnt > 0
-      ? `${cnt} update${cnt === 1 ? '' : 's'} available \u2014 open Settings`
-      : hasUi ? 'Reload to update' : 'Refresh';
+    const isUpdating = opts.updateRunning?.value === true || opts.sync?.serverUpdating?.value === true;
+    currentHasUpdate = hasUpdate || isUpdating;
+    currentUpdateRunning = isUpdating;
+    const label = isUpdating
+      ? (opts.onOpenUpdates ? 'Updating server \u2014 open Settings' : 'Updating server\u2026')
+      : cnt > 0
+        ? `${cnt} update${cnt === 1 ? '' : 's'} available \u2014 open Settings`
+        : hasUi ? 'Reload to update' : 'Refresh';
     syncAttr(reloadBtn, 'aria-label', label);
     if (reloadBtn.title !== label) reloadBtn.title = label;
+    syncReloadBusy();
     reloadPip.hidden = !hasUpdate;
     if (hasUpdate) {
       reloadBtn.dataset['updateReady'] = 'true';

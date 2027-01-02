@@ -8650,6 +8650,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const updateAvailableBuildId = signal<string | null>(null);
   const catalogUpdateCount = signal<number>(0);
   const serverUpdatingSig = signal<boolean>(false);
+  const updateRunningSig = signal<boolean>(false);
   let unifiedUpdates: ReturnType<LazyVersionsModule['createUnifiedUpdateController']> | null = null;
   let stopUnifiedUpdates: (() => void) | null = null;
   let inUnifiedSync = false;
@@ -8736,8 +8737,10 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     stopUnifiedUpdates = effect(() => {
       const st = ctrl.state.value;
       const cnt = st.hasNonUiUpdate ? st.totalUpdates : 0;
+      const running = st.running || st.reconnecting;
       if (catalogUpdateCount.peek() !== cnt) catalogUpdateCount.value = cnt;
       if (serverUpdatingSig.peek() !== st.reconnecting) serverUpdatingSig.value = st.reconnecting;
+      if (updateRunningSig.peek() !== running) updateRunningSig.value = running;
     });
     return ctrl;
   };
@@ -11344,6 +11347,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     clearDocumentAuthorProfiles(doc);
     catalogUpdateCount.value = 0;
     serverUpdatingSig.value = false;
+    updateRunningSig.value = false;
     clearBadgeCache({ disable: true });
     pfExpire(true);
     wipeEdgeCache();
@@ -15385,6 +15389,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     signal: ac.signal,
     updateAvailable: updateAvailableBuildId,
     updateCount: catalogUpdateCount,
+    updateRunning: updateRunningSig,
     onOpenUpdates: () => { openUpdatesSettings(); },
     onReload: async () => {
       await hotReload.manualReload();
@@ -19001,6 +19006,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       clearDocumentAuthorProfiles(doc);
       catalogUpdateCount.value = 0;
       serverUpdatingSig.value = false;
+      updateRunningSig.value = false;
       clearBadgeCache({ disable: true });
       clearDraftsMemory();
       wipeComputer(true);
@@ -20344,6 +20350,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             },
             getUpdates: () => unifiedUpdates ?? (loadedVersionsModule ? initUnifiedUpdates(loadedVersionsModule) : null),
             getApprovedBy: getUpdateApprover,
+            applySignal: ac.signal,
           },
           providerModule: provMod,
           providerCache: providerAuxCache,

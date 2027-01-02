@@ -1373,4 +1373,309 @@ describe('Self-Update U5 behavioral contracts', () => {
     assert.equal(settled.at(-1)?.tone, 'warn');
     assert.equal(updates.state.peek().lastError, null);
   });
+
+  it('11. spins Check Now refresh icon across check/update lifecycle, stops on all terminals, and renders stillRunning as warn', async () => {
+    class FakeEl {
+      tagName: string;
+      ownerDocument: FakeDoc;
+      parentElement: FakeEl | null = null;
+      children: FakeEl[] = [];
+      dataset: Record<string, string> = {};
+      attrs = new Map<string, string>();
+      listeners = new Map<string, Array<(ev: unknown) => void>>();
+      className = '';
+      textContent = '';
+      title = '';
+      subtitle = '';
+      href = '';
+      target = '';
+      rel = '';
+      tone = '';
+      size = '';
+      variant = '';
+      name = '';
+      type = '';
+      dot = false;
+      hidden = false;
+      disabled = false;
+      open = false;
+      lazy = false;
+      sticky = false;
+      tabIndex = 0;
+      constructor(tag: string, doc: FakeDoc) {
+        this.tagName = tag.toUpperCase();
+        this.ownerDocument = doc;
+      }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, String(v)); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      append(...nodes: unknown[]): void {
+        for (const n of nodes) {
+          if (n instanceof FakeEl) {
+            n.parentElement = this;
+            this.children.push(n);
+          }
+        }
+      }
+      appendChild<T extends FakeEl>(n: T): T { this.append(n); return n; }
+      replaceChildren(...nodes: unknown[]): void {
+        for (const c of this.children) c.parentElement = null;
+        this.children = [];
+        this.append(...nodes);
+      }
+      remove(): void {
+        if (!this.parentElement) return;
+        this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+        this.parentElement = null;
+      }
+      addEventListener(type: string, fn: (ev: unknown) => void): void {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      dispatchEvent(): boolean { return true; }
+      find(pred: (el: FakeEl) => boolean): FakeEl | null {
+        if (pred(this)) return this;
+        for (const c of this.children) {
+          const hit = c.find(pred);
+          if (hit) return hit;
+        }
+        return null;
+      }
+    }
+    class FakeDoc {
+      body: FakeEl;
+      constructor() { this.body = new FakeEl('body', this); }
+      createElement(tag: string): FakeEl { return new FakeEl(tag, this); }
+    }
+
+    const doc = new FakeDoc();
+    const sec = doc.createElement('section');
+    const ac = new AbortController();
+    const shellAc = new AbortController();
+    let offline = false;
+    let confirmResolver: ((ok: boolean) => void) | null = null;
+    let checkResolver: (() => void) | null = null;
+    let applyHandler: (req: Parameters<NonNullable<Parameters<typeof ver.mountVersionsSection>[1]['api']['applyServerUpdate']>>[0], sig?: AbortSignal) => Promise<unknown> = async () => ({ ok: true });
+
+    const serverUpdCat = makeCatalog({
+      mode: 'source_checkout',
+      server: {
+        configured: true,
+        status: 'update_available',
+        current_version: '0.0.2755',
+        current_rev: '5e95bb6d',
+        available_version: '0.0.2756',
+        available_rev: '7fa4a79d',
+        source_kind: 'remote_behind',
+        channel: 'head',
+        summary: '1 change ready',
+        release_url: null,
+        invasiveness: 'invasive_server_restart',
+        active_turns: 0,
+        can_check: true,
+        can_apply: true,
+        disabled_reason: null,
+      },
+    });
+    const payload = {
+      build_id: 'b1',
+      server_version: '0.0.2755',
+      ui_version: '1111222233334444',
+      read_only: false,
+      plugins: [],
+      catalog: serverUpdCat,
+    };
+    const updates = ver.createUnifiedUpdateController({ loadedUiBuildId: '1111222233334444', isOffline: () => offline });
+    const noopToasts = { open: () => null, settle: () => {}, dismiss: () => {}, emit: () => null, clear: () => {} };
+    const ctrl = ver.mountVersionsSection(sec as unknown as HTMLElement, {
+      api: {
+        getVersion: async () => structuredClone(payload),
+        checkUpdates: async () => { await new Promise<void>((r) => { checkResolver = r; }); return { ok: true }; },
+        applyServerUpdate: (req, sig) => applyHandler(req, sig),
+      },
+      config: {
+        updates,
+        isOwner: () => true,
+        getApprovedBy: () => 'human:owner',
+        confirm: () => new Promise<boolean>((r) => { confirmResolver = r; }),
+        applySignal: shellAc.signal,
+      },
+      toasts: noopToasts,
+      getFilter: () => ({ query: '', modifiedOnly: false, section: '' }),
+      isOffline: () => offline,
+      isReadOnly: () => false,
+      signal: ac.signal,
+    });
+    await ctrl.refresh(true);
+
+    const checkBtn = sec.find((e) => e.dataset['action'] === 'check-updates')!;
+    const checkIcon = checkBtn.find((e) => e.dataset['part'] === 'update-refresh-icon')!;
+    const errBanner = sec.find((e) => e.dataset['part'] === 'update-error-banner')!;
+    const stepper = sec.find((e) => e.dataset['part'] === 'update-phase-stepper')!;
+    assert.equal(checkIcon.tagName, 'IMP-ICON');
+    assert.equal(checkIcon.name, 'refresh-cw');
+    assert.equal(checkIcon.size, 'sm');
+    assert.equal(checkIcon.dataset['slot'], 'leading');
+    assert.equal(checkIcon.getAttribute('aria-hidden'), 'true');
+    const assertSpin = (on: boolean, label: string) => {
+      assert.equal(checkBtn.dataset['spinning'], on ? 'true' : undefined, `${label}: data-spinning`);
+      assert.equal(checkBtn.getAttribute('aria-busy'), on ? 'true' : null, `${label}: aria-busy`);
+    };
+
+    // Idle.
+    assertSpin(false, 'idle');
+    assert.equal(checkBtn.getAttribute('aria-label'), null);
+
+    // Checking turns ON and stops on settle.
+    const checkP = ctrl.check();
+    assertSpin(true, 'checking');
+    assert.equal(checkBtn.disabled, true);
+    assert.equal(checkBtn.getAttribute('aria-label'), 'Checking for updates\u2026');
+    checkResolver!();
+    await checkP;
+    assertSpin(false, 'after check');
+    assert.equal(checkBtn.disabled, false);
+
+    // Awaiting confirm gate does NOT spin; cancelling keeps it off.
+    const cancelP = ctrl.applyServerUpdate();
+    assertSpin(false, 'awaiting confirm');
+    confirmResolver!(false);
+    assert.equal(await cancelP, false);
+    assertSpin(false, 'confirm cancelled');
+
+    // Confirmed: queued (staging) -> claimed -> running (building) -> draining -> restarting/reconnecting -> hello.
+    let resolveApply: ((v: unknown) => void) | null = null;
+    let emitProgress: ((p: { status: 'claimed' | 'running'; claimedBy?: string; elapsedMs: number }) => void) | undefined;
+    applyHandler = (req) => {
+      emitProgress = req.onProgress;
+      return new Promise((r) => { resolveApply = r; });
+    };
+    const applyP = ctrl.applyServerUpdate();
+    confirmResolver!(true);
+    await Promise.resolve();
+    assertSpin(true, 'queued/staging');
+    assert.equal(checkBtn.disabled, false, 'manual status refresh remains enabled while online');
+    assert.equal(checkBtn.getAttribute('aria-label'), 'Check Now (updating server)');
+    emitProgress?.({ status: 'claimed', claimedBy: 'agent:lead', elapsedMs: 200 });
+    assertSpin(true, 'claimed');
+    emitProgress?.({ status: 'running', claimedBy: 'agent:lead', elapsedMs: 1000 });
+    assert.equal(updates.state.peek().stage, 'building');
+    assertSpin(true, 'building');
+    // Periodic catalog poll without active_run must not clear an in-flight optimistic ui-* run.
+    updates.applyCatalog(serverUpdCat);
+    assertSpin(true, 'building after catalog poll');
+    updates.handleMaintenance({ mode: 'draining', run_id: 'r1', target_slot: 'slot-v2' });
+    assertSpin(true, 'draining');
+    resolveApply!({ ok: true, restarting: true });
+    assert.equal(await applyP, true);
+    assertSpin(true, 'restarting');
+    offline = true;
+    ctrl.sync();
+    assertSpin(true, 'reconnecting while briefly offline');
+    offline = false;
+    updates.handleReconnectHello('1111222233334444');
+    assertSpin(false, 'succeeded after reconnect hello');
+
+    // Terminal: failed -> danger banner.
+    applyHandler = async () => { throw new Error('cargo build failed'); };
+    const failP = ctrl.applyServerUpdate();
+    confirmResolver!(true);
+    assert.equal(await failP, false);
+    assertSpin(false, 'failed');
+    assert.equal(updates.state.peek().lastErrorTone, 'danger');
+    assert.equal(errBanner.hidden, false);
+    assert.equal(errBanner.tone, 'danger');
+    assert.equal(errBanner.title, 'Update failed');
+
+    // Terminal: deferred -> stops spinner & clears error.
+    applyHandler = async () => ({ ok: true, report: { deferred_busy: true, busy_agents: ['agent:w1'] } });
+    const defP = ctrl.applyServerUpdate();
+    confirmResolver!(true);
+    assert.equal(await defP, false);
+    assertSpin(false, 'deferred');
+    assert.equal(updates.state.peek().lastErrorTone, null);
+    assert.equal(errBanner.hidden, true);
+
+    // Terminal: cancelled command -> stops spinner.
+    applyHandler = async () => {
+      throw Object.assign(new Error('Command upgrade.apply cancelled'), { status: 500, code: 'E_AGENT_COMMAND_FAILED', commandStatus: 'cancelled' });
+    };
+    const cmdCancelP = ctrl.applyServerUpdate();
+    confirmResolver!(true);
+    assert.equal(await cmdCancelP, false);
+    assertSpin(false, 'command cancelled');
+
+    // Terminal: stillRunning timeout -> stops spinner, honest warn banner (not "Update failed"), clears on up_to_date.
+    applyHandler = async (req) => {
+      req.onProgress?.({ status: 'running', claimedBy: 'agent:lead', elapsedMs: 600_000 });
+      throw Object.assign(new Error('Update is still running on agent:lead after 10m 15s.'), {
+        status: 504,
+        code: 'E_COMMAND_TIMEOUT',
+        commandStatus: 'running',
+        claimedBy: 'agent:lead',
+        stillRunning: true,
+      });
+    };
+    const stillP = ctrl.applyServerUpdate();
+    confirmResolver!(true);
+    assert.equal(await stillP, false);
+    assertSpin(false, 'stillRunning timeout');
+    assert.equal(updates.state.peek().lastErrorTone, 'warn');
+    assert.equal(updates.state.peek().stage, null);
+    assert.equal(errBanner.hidden, false);
+    assert.equal(errBanner.tone, 'warning');
+    assert.equal(errBanner.title, 'Update still running');
+    ctrl.openLogs(true);
+    assert.equal(stepper.children[0]!.dataset['state'], 'active', 'stillRunning must not paint a red error step');
+    updates.applyCatalog(makeCatalog());
+    assert.equal(updates.state.peek().lastError, null);
+    assert.equal(updates.state.peek().lastErrorTone, null);
+    assert.equal(errBanner.hidden, true);
+
+    // Catalog-reported active_run spins and clears when the next catalog drops it.
+    updates.applyCatalog(makeCatalog({ active_run: { run_id: 'srv-42', stage: 'building', started_at_ms: 1000 } }));
+    assertSpin(true, 'catalog active_run');
+    updates.applyCatalog(makeCatalog());
+    assertSpin(false, 'catalog active_run cleared');
+    assert.equal(updates.state.peek().stage, 'complete');
+    updates.applyCatalog(makeCatalog({ active_run: { run_id: 'srv-43', stage: 'building', started_at_ms: 2000 } }));
+    updates.applyCatalog(serverUpdCat);
+    assertSpin(false, 'catalog active_run cleared while still update_available');
+    assert.equal(updates.state.peek().stage, null, 'must not mark stepper complete when still update_available');
+
+    // Settings abort (hibernate) after confirm keeps applySignal poll alive and settles cleanly.
+    updates.applyCatalog(serverUpdCat);
+    let resolveHib: ((v: unknown) => void) | null = null;
+    let seenSig: AbortSignal | undefined;
+    applyHandler = (_req, sig) => { seenSig = sig; return new Promise((r) => { resolveHib = r; }); };
+    const hibP = ctrl.applyServerUpdate();
+    confirmResolver!(true);
+    await Promise.resolve();
+    assert.equal(seenSig, shellAc.signal);
+    ac.abort();
+    assert.equal(updates.state.peek().running, true);
+    resolveHib!({ ok: true, restarting: false });
+    assert.equal(await hibP, true);
+    assert.equal(updates.state.peek().running, false, 'settled after Settings hibernated');
+
+    // Aborting the applySignal itself clears the optimistic ui-* run (no stuck spinner).
+    const abortAc = new AbortController();
+    let rejectAbort: ((e: unknown) => void) | null = null;
+    const abortP = ver.runConfirmedServerUpdate({
+      api: { applyServerUpdate: () => new Promise((_r, rej) => { rejectAbort = rej; }) },
+      updates,
+      mode: 'source_checkout',
+      server: { currentRev: '5e95bb6d', availableRev: '7fa4a79d' },
+      confirm: async () => true,
+      signal: abortAc.signal,
+    });
+    await Promise.resolve();
+    assert.equal(updates.state.peek().running, true);
+    abortAc.abort();
+    rejectAbort!(new Error('aborted'));
+    assert.equal(await abortP, false);
+    assert.equal(updates.state.peek().running, false, 'optimistic run cleared on abort');
+  });
 });

@@ -6,6 +6,7 @@ import { type BadgeTone, type ImpBadge, defineBadge } from '@imp/components/badg
 import { type ImpButton, defineButton } from '@imp/components/button';
 import { type ImpCallout, defineCallout } from '@imp/components/callout';
 import { type ConfirmGateTone, type ImpConfirmGate, defineConfirmGate } from '@imp/components/confirm_gate';
+import { type ImpIcon, defineIcon } from '@imp/components/icon';
 import { type ImpRow, defineRow } from '@imp/components/row';
 import { type ImpSection, defineSection } from '@imp/components/section';
 import { type ImpToast, type WorkingToastScope, createWorkingToasts, toast } from '@imp/components/toast';
@@ -267,6 +268,7 @@ export interface UnifiedUpdateState {
   readonly reconnecting: boolean;
   readonly logs: readonly UpdateLogEntry[];
   readonly lastError: string | null;
+  readonly lastErrorTone: 'warn' | 'danger' | null;
   readonly rollbackAlert: UpdateRollbackAlert | null;
   readonly currentSlot: string | null;
   readonly lkgSlot: string | null;
@@ -494,6 +496,8 @@ export interface WorkbenchVersionsOptions extends Partial<VersionsApi> {
   readonly getApprovedBy?: () => string | null;
   readonly confirm?: (req: UpdateConfirmRequest) => Promise<boolean>;
   readonly onVersionPayload?: (raw: unknown) => void;
+  /** Optional host-lifetime signal keeping a confirmed server update poll alive if Settings hibernates. */
+  readonly applySignal?: AbortSignal;
   readonly now?: () => number;
 }
 
@@ -544,6 +548,10 @@ const STYLES = `@layer widgets{
 .imp-wb-ver-head{display:flex;align-items:center;justify-content:space-between;gap:var(--imp-space-2);min-inline-size:0;min-block-size:var(--imp-control-sm)}
 .imp-wb-ver-head>.imp-wb-settings-cat-title{min-inline-size:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .imp-wb-ver-head>imp-button{flex:0 0 auto}
+.imp-wb-ver-head>imp-button[data-spinning='true']{opacity:1;cursor:progress}
+.imp-wb-ver-head>imp-button[data-spinning='true']>[data-part='update-refresh-icon']{transform-origin:center;animation:imp-wb-spin 0.8s linear infinite}
+:root:is([data-motion='reduce'],[data-motion='reduced'],[data-motion='none']) .imp-wb-ver-head>imp-button[data-spinning='true']>[data-part='update-refresh-icon']{animation:none}
+@media (prefers-reduced-motion:reduce){:root:not([data-motion='full']) .imp-wb-ver-head>imp-button[data-spinning='true']>[data-part='update-refresh-icon']{animation:none}}
 .imp-wb-ver-list{display:flex;flex-direction:column;min-inline-size:0;border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-md);background:var(--imp-surface-1);overflow:clip}
 .imp-wb-ver-list:has(.imp-wb-ver-disc[open]){overflow:visible}
 .imp-wb-ver-list:has(.imp-wb-ver-disc[open])>:first-child{border-start-start-radius:calc(var(--imp-radius-md) - var(--imp-border-width));border-start-end-radius:calc(var(--imp-radius-md) - var(--imp-border-width))}
@@ -1436,6 +1444,7 @@ export function createUnifiedUpdateController(opts: UnifiedUpdateControllerOptio
   let restartSignal = false;
   let logs: UpdateLogEntry[] = [];
   let lastError: string | null = null;
+  let lastErrorWarn = false;
   let failedServerRev: string | null = null;
   let rollbackAlert: UpdateRollbackAlert | null = null;
   let currentSlot: string | null = null;
@@ -1485,7 +1494,7 @@ export function createUnifiedUpdateController(opts: UnifiedUpdateControllerOptio
       ?? (restartSignal ? 'restarting' : null)
       ?? (draining ? 'draining' : null)
       ?? stageToUpdatePhase(effRun?.stage)
-      ?? (stage === 'failed' ? lastActivePhase : null);
+      ?? (stage === 'failed' || lastErrorWarn ? lastActivePhase : null);
     if (phase && stage !== 'failed') lastActivePhase = phase;
     const reconnecting = draining || restartSignal || (stage !== null && RECONNECTING_STAGES.has(stage));
     const revisionKey = computeUpdateRevisionKey({ uiBuildId: effUi, serverRev: srvRev, packages: updPkgs });
@@ -1514,6 +1523,7 @@ export function createUnifiedUpdateController(opts: UnifiedUpdateControllerOptio
       reconnecting,
       logs,
       lastError,
+      lastErrorTone: lastError ? (lastErrorWarn ? 'warn' : 'danger') : null,
       rollbackAlert,
       currentSlot,
       lkgSlot,
@@ -1538,6 +1548,7 @@ export function createUnifiedUpdateController(opts: UnifiedUpdateControllerOptio
   const applyCatalog = (raw: unknown): UpdateCatalogSnapshot | null => {
     const parsed = parseUpdateCatalogSnapshot(raw);
     if (!parsed) return null;
+    const prevCatRunId = catalog?.activeRun?.runId ?? null;
     catalog = parsed;
     if (parsed.activeRun) {
       activeRun = parsed.activeRun;
@@ -1545,6 +1556,16 @@ export function createUnifiedUpdateController(opts: UnifiedUpdateControllerOptio
       if (st) stage = st;
     } else if (stage === 'complete' || stage === 'failed') {
       activeRun = null;
+    } else if (prevCatRunId && activeRun?.runId === prevCatRunId && parsed.server.status !== 'updating') {
+      activeRun = null;
+      if (stage && !restartSignal && maintenance?.mode !== 'draining') {
+        stage = parsed.server.status === 'up_to_date' ? 'complete' : null;
+      }
+    }
+    if (lastErrorWarn && !parsed.activeRun && parsed.server.status === 'up_to_date') {
+      lastError = null;
+      lastErrorWarn = false;
+      failedServerRev = null;
     }
     if (parsed.ui.status === 'update_available' && parsed.ui.availableBuildId) {
       if (parsed.ui.cssOnly) {
@@ -1560,6 +1581,7 @@ export function createUnifiedUpdateController(opts: UnifiedUpdateControllerOptio
     const ev = parseUpdateStageEvent(raw, nowFn());
     if (!ev) return null;
     stage = ev.stage;
+    lastErrorWarn = false;
     pushLog(`[${ev.stage}] ${ev.message}`, ev.stage, ev.runId, ev.timestampMs);
     if (ev.stage === 'complete') {
       activeRun = null;
@@ -1686,6 +1708,7 @@ export function createUnifiedUpdateController(opts: UnifiedUpdateControllerOptio
         for (const l of payload['logs']) if (typeof l === 'string') pushLog(l, restarting ? 'restarting' : 'complete', activeRun?.runId ?? null, nowFn());
       }
       lastError = null;
+      lastErrorWarn = false;
       failedServerRev = null;
       if (restarting) {
         stage = 'restarting';
@@ -1708,20 +1731,26 @@ export function createUnifiedUpdateController(opts: UnifiedUpdateControllerOptio
       activeRun = null;
       restartSignal = false;
       lastError = null;
+      lastErrorWarn = false;
       commit();
       return;
     }
     if (kind === 'upgrade_failed') {
+      const still = isRec(payload) && payload['still_running'] === true;
+      const logStage: UpdateStageKind | null = still ? null : 'failed';
       const msg = isRec(payload) ? cleanStr(payload['error'] ?? payload['message'], 280) : null;
       if (isRec(payload) && Array.isArray(payload['logs'])) {
-        for (const l of payload['logs']) if (typeof l === 'string') pushLog(l, 'failed', activeRun?.runId ?? null, nowFn());
+        for (const l of payload['logs']) if (typeof l === 'string') pushLog(l, logStage, activeRun?.runId ?? null, nowFn());
       }
-      stage = 'failed';
+      stage = still ? null : 'failed';
       activeRun = null;
       restartSignal = false;
-      lastError = msg ?? 'Server update failed. Live processes were left untouched.';
+      lastError = msg ?? (still
+        ? 'Server update is still running. Check View Logs or refresh before retrying.'
+        : 'Server update failed. Live processes were left untouched.');
+      lastErrorWarn = still;
       failedServerRev = serverTargetRev(catalog?.server ?? null);
-      pushLog(`[failed] ${lastError}`, 'failed', null, nowFn());
+      pushLog(`[${still ? 'running' : 'failed'}] ${lastError}`, logStage, null, nowFn());
       commit();
       return;
     }
@@ -1831,6 +1860,7 @@ export function createUnifiedUpdateController(opts: UnifiedUpdateControllerOptio
     },
     setError(message) {
       lastError = message ? redactUpdateText(message, 280) : null;
+      lastErrorWarn = false;
       if (!lastError) failedServerRev = null;
       commit();
     },
@@ -2985,7 +3015,7 @@ function classifyUpdateError(
   err: unknown,
   fallback: string,
   isRollback = false,
-): { readonly status: number | null; readonly title: string; readonly detail: string; readonly tone: 'warn' | 'danger' } {
+): { readonly status: number | null; readonly title: string; readonly detail: string; readonly tone: 'warn' | 'danger'; readonly stillRunning?: boolean } {
   const st = errStatus(err);
   const code = errCode(err);
   if (st === 409 || code === 'E_UPDATE_IN_PROGRESS') {
@@ -3003,11 +3033,12 @@ function classifyUpdateError(
     const target = str(rec?.['targetActor'], 64) ?? HOST_COMMAND_TARGET;
     const claimedBy = str(rec?.['claimedBy'], 64) ?? target;
     const msg = errMessage(err, fallback);
-    if (cmdState && ACTIVE_COMMAND_STATUSES.has(cmdState)) {
+    if ((cmdState && ACTIVE_COMMAND_STATUSES.has(cmdState)) || rec?.['stillRunning'] === true) {
+      const stateWord = cmdState ?? 'running';
       const detail = GENERIC_HOST_TIMEOUT_RE.test(msg)
-        ? `Update is still ${cmdState} on ${claimedBy} (it may still be building, soaking, or restarting). Check View Logs or refresh before retrying.`
+        ? `Update is still ${stateWord} on ${claimedBy} (it may still be building, soaking, or restarting). Check View Logs or refresh before retrying.`
         : msg;
-      return { status: st ?? 504, title: 'Update still running', detail, tone: 'warn' };
+      return { status: st ?? 504, title: 'Update still running', detail, tone: 'warn', stillRunning: true };
     }
     if (cmdState === 'queued') {
       const detail = GENERIC_HOST_TIMEOUT_RE.test(msg)
@@ -3088,17 +3119,26 @@ export async function runConfirmedServerUpdate(opts: {
   readonly host?: HTMLElement;
   readonly onAuthRequired?: () => void;
   readonly signal?: AbortSignal;
+  /** Optional longer-lived signal for polling after confirmation (defaults to `signal`). */
+  readonly applySignal?: AbortSignal;
 }): Promise<boolean> {
-  if (!opts.api.applyServerUpdate || opts.signal?.aborted) return false;
+  const runSig = opts.applySignal ?? opts.signal;
+  if (!opts.api.applyServerUpdate || opts.signal?.aborted || runSig?.aborted) return false;
   const req: UpdateConfirmRequest = {
     ...buildServerUpdateConfirmRequest({ mode: opts.mode, ...opts.server }),
     ...(opts.host ? { host: opts.host } : {}),
     ...(opts.signal ? { signal: opts.signal } : {}),
   };
   const ok = await (opts.confirm ?? openUpdateConfirmGate)(req);
-  if (!ok || opts.signal?.aborted) return false;
+  if (!ok || opts.signal?.aborted || runSig?.aborted) return false;
   const targetRev = opts.server.availableRev ?? opts.server.availableVersion ?? null;
   const runId = `ui-${Date.now()}`;
+  const clearAbortedRun = (): void => {
+    const cur = opts.updates.state.peek();
+    if (cur.activeRun?.runId === runId && !cur.reconnecting) {
+      opts.updates.handleEvent('upgrade_deferred', {});
+    }
+  };
   opts.updates.setError(null);
   opts.updates.handleStageEvent({
     run_id: runId,
@@ -3114,7 +3154,7 @@ export async function runConfirmedServerUpdate(opts: {
       expectedVersion: opts.server.availableVersion ?? null,
       approvedBy: opts.approvedBy ?? null,
       onProgress: (info) => {
-        if (opts.signal?.aborted) return;
+        if (runSig?.aborted) return;
         const who = info.claimedBy ?? HOST_COMMAND_TARGET;
         const nextStage: UpdateStageKind = opts.mode === 'source_checkout' && info.status === 'running'
           ? 'building'
@@ -3126,8 +3166,8 @@ export async function runConfirmedServerUpdate(opts: {
           : `Update claimed by ${who}\u2026`;
         opts.updates.handleStageEvent({ run_id: runId, stage: nextStage, message });
       },
-    }, opts.signal);
-    if (opts.signal?.aborted) { opts.toasts?.dismiss(wt); return false; }
+    }, runSig);
+    if (runSig?.aborted) { clearAbortedRun(); opts.toasts?.dismiss(wt); return false; }
     const restarting = isRec(res) && res['restarting'] === true;
     const restartRequired = !restarting && isRec(res) && res['restart_required'] === true;
     if (isRec(res) && res['ok'] === false) {
@@ -3156,7 +3196,7 @@ export async function runConfirmedServerUpdate(opts: {
         : { title: 'Server update complete', tone: 'ok', durationMs: 3000 });
     return true;
   } catch (err) {
-    if (opts.signal?.aborted) { opts.toasts?.dismiss(wt); return false; }
+    if (runSig?.aborted) { clearAbortedRun(); opts.toasts?.dismiss(wt); return false; }
     const info = classifyUpdateError(err, 'Server update failed');
     if (info.status === 401) {
       opts.updates.handleEvent('upgrade_failed', { error: 'Authentication required.', logs: extractUpdateErrorLogs(err, 'upgrade.apply', 'Authentication required.') });
@@ -3167,7 +3207,11 @@ export async function runConfirmedServerUpdate(opts: {
     if (info.status === 409) {
       opts.updates.appendLog(`[staging] ${info.detail}`, 'staging', runId);
     } else {
-      opts.updates.handleEvent('upgrade_failed', { error: info.detail, logs: extractUpdateErrorLogs(err, 'upgrade.apply', info.detail) });
+      opts.updates.handleEvent('upgrade_failed', {
+        error: info.detail,
+        logs: extractUpdateErrorLogs(err, 'upgrade.apply', info.detail),
+        ...(info.stillRunning ? { still_running: true } : {}),
+      });
     }
     opts.toasts?.settle(wt, { title: info.title, description: info.detail, tone: info.tone, durationMs: 5000 });
     return false;
@@ -3290,6 +3334,7 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
   defineBadge();
   defineButton();
   defineCallout();
+  defineIcon();
   defineRow();
   defineSection();
   ensureStyles(doc);
@@ -3337,6 +3382,13 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
   lastCheckedEl.dataset['part'] = 'last-checked';
   lastCheckedEl.hidden = true;
   const checkBtn = mkBtn('Check Now', 'ghost', 'check-updates');
+  const checkIcon = doc.createElement('imp-icon') as ImpIcon;
+  checkIcon.name = 'refresh-cw';
+  checkIcon.size = 'sm';
+  checkIcon.dataset['slot'] = 'leading';
+  checkIcon.dataset['part'] = 'update-refresh-icon';
+  checkIcon.setAttribute('aria-hidden', 'true');
+  checkBtn.append(checkIcon);
   if (!opts.container) {
     const title = doc.createElement('h2');
     title.className = 'imp-wb-settings-cat-title';
@@ -3701,12 +3753,37 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
       lastCheckedEl.hidden = true;
     }
 
+    const srvWorking = us.running || us.reconnecting || (su?.status === 'updating' && !off);
+    const refreshBusy = checking || srvWorking;
     checkBtn.disabled = off || checking;
-    if (checking) checkBtn.setAttribute('aria-busy', 'true');
-    else checkBtn.removeAttribute('aria-busy');
-    checkBtn.title = off ? OFFLINE_MSG : view.readOnly ? 'Read-only device: refreshes live UI and cached server versions.' : '';
-    if (view.readOnly) checkBtn.setAttribute('aria-label', 'Check Now (read-only refresh)');
-    else checkBtn.removeAttribute('aria-label');
+    if (refreshBusy) {
+      if (checkBtn.dataset['spinning'] !== 'true') checkBtn.dataset['spinning'] = 'true';
+      if (checkBtn.getAttribute('aria-busy') !== 'true') checkBtn.setAttribute('aria-busy', 'true');
+    } else {
+      delete checkBtn.dataset['spinning'];
+      checkBtn.removeAttribute('aria-busy');
+    }
+    checkBtn.title = off
+      ? OFFLINE_MSG
+      : checking
+        ? 'Checking for updates\u2026'
+        : srvWorking
+          ? 'Updating server\u2026'
+          : view.readOnly
+            ? 'Read-only device: refreshes live UI and cached server versions.'
+            : '';
+    const checkLabel = checking
+      ? 'Checking for updates\u2026'
+      : srvWorking
+        ? 'Check Now (updating server)'
+        : view.readOnly
+          ? 'Check Now (read-only refresh)'
+          : '';
+    if (checkLabel) {
+      if (checkBtn.getAttribute('aria-label') !== checkLabel) checkBtn.setAttribute('aria-label', checkLabel);
+    } else {
+      checkBtn.removeAttribute('aria-label');
+    }
 
     reconnectPill.hidden = !us.reconnecting;
 
@@ -3735,10 +3812,15 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
       rbLogsBtn.hidden = false;
     }
 
-    // Failure callout (distinct from rollback banner).
+    // Failure or still-running timeout callout (distinct from rollback banner).
     const showErr = Boolean(us.lastError && !us.running && !rb);
+    const errWarn = showErr && us.lastErrorTone === 'warn';
     errBanner.hidden = !showErr;
     if (showErr && us.lastError) {
+      const wantTone = errWarn ? 'warning' : 'danger';
+      const wantTitle = errWarn ? 'Update still running' : 'Update failed';
+      if (errBanner.tone !== wantTone) errBanner.tone = wantTone;
+      if (errBanner.title !== wantTitle) errBanner.title = wantTitle;
       setTxt(errMsgEl, us.lastError);
       errRetryBtn.hidden = !canApplySrv;
       errRetryBtn.disabled = off || applyingServer;
@@ -3820,7 +3902,7 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
         const li = stepEls[i]!;
         let st: 'pending' | 'active' | 'done' | 'error' = 'pending';
         if (us.stage === 'complete') st = 'done';
-        else if (us.stage === 'failed' || showErr) st = i < activeIdx ? 'done' : (i === activeIdx || (activeIdx < 0 && i === 0)) ? 'error' : 'pending';
+        else if (us.stage === 'failed' || (showErr && !errWarn)) st = i < activeIdx ? 'done' : (i === activeIdx || (activeIdx < 0 && i === 0)) ? 'error' : 'pending';
         else if (activeIdx >= 0) st = i < activeIdx ? 'done' : i === activeIdx ? 'active' : 'pending';
         li.dataset['state'] = st;
         if (st === 'active') li.setAttribute('aria-current', 'step');
@@ -3828,7 +3910,7 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
       }
       const displayLogs = us.logs.map((l) => l.message);
       if (us.lastError && !displayLogs.some((m) => m.includes(us.lastError!))) {
-        displayLogs.push(`[failed] ${us.lastError}`);
+        displayLogs.push(`[${us.lastErrorTone === 'warn' ? 'running' : 'failed'}] ${us.lastError}`);
       } else if (!displayLogs.length && rb) {
         displayLogs.push(`[rolling_back] ${rb.title}: ${rb.reason}`);
       }
@@ -4024,6 +4106,7 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
         ...(doc.body ? { host: doc.body } : {}),
         ...(opts.config.onAuthRequired ? { onAuthRequired: opts.config.onAuthRequired } : {}),
         signal: opts.signal,
+        ...(opts.config.applySignal ? { applySignal: opts.config.applySignal } : {}),
       });
       if (ok && !updates.state.peek().reconnecting && !opts.signal.aborted) void fetchOnce(true);
       return ok;

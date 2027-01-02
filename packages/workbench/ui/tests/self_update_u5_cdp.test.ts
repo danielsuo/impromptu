@@ -309,6 +309,7 @@ describe('Self-Update U5 CDP (T-UPD-08 / T-UPD-09 / T-UPD-10)', { skip: SKIP_CDP
       const calls = { checks: 0, reloads: 0, server: [], pkg: [], rollback: [], openUpdates: 0, cssSwaps: [], patches: [], savedSecrets: [], verified: [], toggled: [], completed: [], dismissed: 0 };
       const updateAvail = signal(null);
       const updateCount = signal(0);
+      const updateRunning = signal(false);
       const serverUpdating = signal(false);
       const syncSig = signal({ phase: 'live', storeId: 'default', lastSeq: 1, pendingCount: 0, conflictCount: 0, unknownCount: 0, failedCount: 0, authRequired: false });
       const outboxSig = signal([]);
@@ -369,6 +370,7 @@ describe('Self-Update U5 CDP (T-UPD-08 / T-UPD-09 / T-UPD-10)', { skip: SKIP_CDP
         const st = c.state.value;
         updateAvail.value = st.uiBuildId;
         updateCount.value = st.hasNonUiUpdate ? st.totalUpdates : 0;
+        updateRunning.value = st.running || st.reconnecting;
         serverUpdating.value = st.reconnecting;
       });
       let stopBind = bindSignals(updates);
@@ -381,6 +383,7 @@ describe('Self-Update U5 CDP (T-UPD-08 / T-UPD-09 / T-UPD-10)', { skip: SKIP_CDP
         signal: ac.signal,
         updateAvailable: updateAvail,
         updateCount,
+        updateRunning,
         onOpenUpdates: () => { calls.openUpdates++; sec.value = 'updates'; },
         onReload: async () => { calls.reloads++; return false; },
         sync: {
@@ -1724,5 +1727,328 @@ describe('Self-Update U5 CDP (T-UPD-08 / T-UPD-09 / T-UPD-10)', { skip: SKIP_CDP
     assert.deepEqual(await cdp.evalJs<string[]>('window.__cspViolations'), []);
     assert.deepEqual(pageErrors, []);
     assert.deepEqual(consoleErrors, []);
+  });
+
+  it('spins topbar and Settings > Updates refresh icons during check/update/reconnect and honors reduced motion (1440x900 & 390x844)', { timeout: 60_000 }, async () => {
+    await setVp(1440, 900, false);
+    await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
+    await cdp.send('Page.navigate', { url: origin });
+    for (let i = 0; i < 100; i++) {
+      const ok = await cdp.evalJs<boolean>('Boolean(window.__ready)').catch(() => false);
+      if (ok) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(await cdp.evalJs<boolean>('Boolean(window.__ready)'), true);
+
+    try {
+      await cdp.evalJs(`(async () => {
+        const { signal, effect, versionsMod, topbarMod } = window.__mod;
+        const ac = new AbortController();
+        const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const updateAvail = signal(null);
+        const updateCount = signal(0);
+        const updateRunning = signal(false);
+        const serverUpdating = signal(false);
+        const syncSig = signal({ phase: 'live', storeId: 'default', lastSeq: 1, pendingCount: 0, conflictCount: 0, unknownCount: 0, failedCount: 0, authRequired: false });
+        const outboxSig = signal([]);
+        const updates = versionsMod.createUnifiedUpdateController({ loadedUiBuildId: '1111222233334444', isOwner: () => true });
+        effect(() => {
+          const st = updates.state.value;
+          updateAvail.value = st.uiBuildId;
+          updateCount.value = st.hasNonUiUpdate ? st.totalUpdates : 0;
+          updateRunning.value = st.running || st.reconnecting;
+          serverUpdating.value = st.reconnecting;
+        }, { signal: ac.signal });
+        let openUpdates = 0;
+        topbarMod.mountWorkbenchTopbar(document.getElementById('pane-topbar'), {
+          view: signal('settings'),
+          breadcrumbs: signal([{ label: 'Settings' }, { label: 'Updates' }]),
+          slots: signal([]),
+          navigateView: () => {},
+          dispatcher: { dispatch: async () => ({ ok: true }) },
+          signal: ac.signal,
+          updateAvailable: updateAvail,
+          updateCount,
+          updateRunning,
+          onOpenUpdates: () => { openUpdates++; },
+          onReload: async () => false,
+          sync: {
+            state: { sync: syncSig, outbox: outboxSig, retryNow: () => {}, retryEntry: async () => {}, discardEntry: async () => {} },
+            serverUpdating,
+          },
+        });
+        const host = document.getElementById('host');
+        const scroller = document.createElement('div');
+        scroller.className = 'u5-fail-scroll';
+        const sec = document.createElement('section');
+        sec.dataset.discLevel = '1';
+        const heading = document.createElement('h2');
+        heading.className = 'imp-wb-settings-cat-title';
+        heading.textContent = 'Versions & Updates';
+        const panel = document.createElement('div');
+        panel.className = 'imp-wb-disc-panel';
+        sec.append(heading, panel);
+        scroller.append(sec);
+        host.replaceChildren(scroller);
+        const payload = {
+          build_id: 'b1',
+          server_version: '0.0.2755',
+          ui_version: '1111222233334444',
+          read_only: false,
+          plugins: [],
+          catalog: {
+            schema_version: 1,
+            checked_at_ms: Date.now() - 120_000,
+            mode: 'source_checkout',
+            read_only: false,
+            build_info: { version: '0.0.2755', git_sha: '5e95bb6d', schema_version: 2, ui_bundle_digest: '1111222233334444' },
+            highest_tier: 'invasive_server_restart',
+            active_run: null,
+            ui: { status: 'up_to_date', loaded_build_id: '1111222233334444', available_build_id: '1111222233334444', css_only: false, staged: false, can_apply: false, invasiveness: 'seamless_ui_reload' },
+            server: {
+              configured: true, status: 'update_available', current_version: '0.0.2755', current_rev: '5e95bb6d',
+              available_version: '0.0.2756', available_rev: '7fa4a79d', source_kind: 'remote_behind', channel: 'head',
+              summary: '2 changes ready to deploy', release_url: null, invasiveness: 'invasive_server_restart',
+              active_turns: 0, can_check: true, can_apply: true, disabled_reason: null,
+            },
+            packages: [],
+          },
+        };
+        let checkGate = null;
+        let applyGate = null;
+        let applyMode = 'restart';
+        const ctrl = versionsMod.mountVersionsSection(sec, {
+          api: {
+            getVersion: async () => structuredClone(payload),
+            checkUpdates: async () => { await new Promise((r) => { checkGate = r; }); return { ok: true }; },
+            applyServerUpdate: async (req) => {
+              req.onProgress?.({ status: 'running', claimedBy: 'agent:lead', elapsedMs: 500 });
+              await new Promise((r) => { applyGate = r; });
+              if (applyMode === 'stillRunning') {
+                throw Object.assign(new Error('Update is still running on agent:lead after 10m 15s. Check View Logs or refresh before retrying.'), {
+                  status: 504, code: 'E_COMMAND_TIMEOUT', commandStatus: 'running', claimedBy: 'agent:lead', stillRunning: true,
+                });
+              }
+              return { ok: true, restarting: true };
+            },
+          },
+          config: { updates, isOwner: () => true, getApprovedBy: () => 'human:owner', confirm: async () => true },
+          container: panel,
+          getFilter: () => ({ query: '', modifiedOnly: false, section: '' }),
+          isOffline: () => false,
+          isReadOnly: () => false,
+          signal: ac.signal,
+        });
+        await ctrl.refresh(true);
+        await raf2();
+        const readSpin = () => {
+          const reloadBtn = document.querySelector('#pane-topbar button[data-action="reload-ui"]');
+          const reloadIcon = reloadBtn.querySelector('imp-icon');
+          const pip = reloadBtn.querySelector('[data-part="update-indicator"]');
+          const checkBtn = sec.querySelector('[data-action="check-updates"]');
+          const checkIcon = checkBtn.querySelector('[data-part="update-refresh-icon"]');
+          const syncIcon = document.querySelector('#pane-topbar .imp-wb-sync-chip > imp-icon');
+          const errBanner = sec.querySelector('[data-part="update-error-banner"]');
+          const rr = reloadBtn.getBoundingClientRect();
+          const cr = checkBtn.getBoundingClientRect();
+          const ir = checkIcon.getBoundingClientRect();
+          const de = document.documentElement;
+          return {
+            reloadAnim: getComputedStyle(reloadIcon).animationName,
+            reloadCount: reloadIcon.getAnimations().length,
+            reloadBusy: reloadBtn.getAttribute('aria-busy'),
+            reloadLoading: reloadBtn.dataset.loading ?? null,
+            reloadLabel: reloadBtn.getAttribute('aria-label'),
+            reloadTransform: getComputedStyle(reloadIcon).transform,
+            pipAnim: getComputedStyle(pip).animationName,
+            checkAnim: getComputedStyle(checkIcon).animationName,
+            checkCount: checkIcon.getAnimations().length,
+            checkBusy: checkBtn.getAttribute('aria-busy'),
+            checkSpinning: checkBtn.dataset.spinning ?? null,
+            checkText: checkBtn.textContent?.trim() ?? '',
+            checkTransform: getComputedStyle(checkIcon).transform,
+            checkIconLeftOfMid: ir.left + ir.width / 2 < cr.left + cr.width / 2,
+            syncAnim: syncIcon ? getComputedStyle(syncIcon).animationName : null,
+            syncCount: syncIcon ? syncIcon.getAnimations().length : 0,
+            badge: sec.querySelector('[data-part="version-server-badge"]')?.textContent?.trim() ?? '',
+            reloadSize: [Math.round(rr.width * 10) / 10, Math.round(rr.height * 10) / 10],
+            checkSize: [Math.round(cr.width * 10) / 10, Math.round(cr.height * 10) / 10],
+            errHidden: errBanner.hidden,
+            errTone: errBanner.tone,
+            errTitle: errBanner.title,
+            overflow: Math.max(de.scrollWidth - de.clientWidth, sec.scrollWidth - sec.clientWidth),
+            openUpdates,
+          };
+        };
+        window.__u5Spin = {
+          ac, ctrl, updates, raf2, readSpin,
+          setApplyMode(m) { applyMode = m; },
+          releaseCheck() { const f = checkGate; checkGate = null; f?.(); },
+          hasCheckGate() { return typeof checkGate === 'function'; },
+          releaseApply() { const f = applyGate; applyGate = null; f?.(); },
+          hasApplyGate() { return typeof applyGate === 'function'; },
+          seekMidSpin(ms) {
+            for (const sel of ['#pane-topbar button[data-action="reload-ui"] > imp-icon', '[data-part="update-refresh-icon"]']) {
+              for (const a of document.querySelector(sel).getAnimations()) a.currentTime = ms;
+            }
+          },
+        };
+      })()`);
+
+      for (const vp of [
+        { name: '1440x900', w: 1440, h: 900, mobile: false },
+        { name: '390x844', w: 390, h: 844, mobile: true },
+      ]) {
+        await setVp(vp.w, vp.h, vp.mobile);
+        await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
+        const idle = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+          const s = window.__u5Spin;
+          s.updates.setError(null);
+          await s.raf2();
+          return s.readSpin();
+        })()`);
+        assert.equal(idle['reloadAnim'], 'none', `${vp.name}: idle topbar refresh`);
+        assert.equal(idle['reloadCount'], 0);
+        assert.equal(idle['reloadBusy'], null);
+        assert.equal(idle['checkAnim'], 'none', `${vp.name}: idle Check Now refresh`);
+        assert.equal(idle['checkCount'], 0);
+        assert.equal(idle['checkBusy'], null);
+        assert.equal(idle['checkText'], 'Check Now');
+        assert.equal(idle['checkIconLeftOfMid'], true, `${vp.name}: leading icon sits inline-start`);
+
+        // Checking: Check Now spins with 0px size shift; topbar stays calm; stops on settle.
+        const checking = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+          const s = window.__u5Spin;
+          window.__checkP = s.ctrl.check();
+          for (let i = 0; i < 40 && !s.hasCheckGate(); i++) await new Promise((r) => setTimeout(r, 15));
+          await s.raf2();
+          return s.readSpin();
+        })()`);
+        assert.equal(checking['checkAnim'], 'imp-wb-spin', `${vp.name}: checking spins Check Now`);
+        assert.equal(checking['checkCount'], 1, `${vp.name}: checking resolves @keyframes imp-wb-spin`);
+        assert.equal(checking['checkBusy'], 'true', `${vp.name}: checking aria-busy survives raf2`);
+        assert.equal(checking['checkSpinning'], 'true');
+        assert.equal(checking['reloadAnim'], 'none', `${vp.name}: checking keeps topbar refresh calm`);
+        assert.deepEqual(checking['checkSize'], idle['checkSize'], `${vp.name}: 0px Check Now layout shift while checking`);
+        const afterCheck = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+          const s = window.__u5Spin;
+          s.releaseCheck();
+          await window.__checkP;
+          await s.raf2();
+          return s.readSpin();
+        })()`);
+        assert.equal(afterCheck['checkAnim'], 'none', `${vp.name}: stops after check`);
+        assert.equal(afterCheck['checkBusy'], null);
+
+        // Active server update (building): BOTH topbar reload-ui and Check Now spin, pip stays stationary, 0px shift.
+        const building = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+          const s = window.__u5Spin;
+          s.setApplyMode('restart');
+          window.__applyP = s.ctrl.applyServerUpdate();
+          for (let i = 0; i < 40 && !s.hasApplyGate(); i++) await new Promise((r) => setTimeout(r, 15));
+          await s.raf2();
+          s.seekMidSpin(150);
+          return s.readSpin();
+        })()`);
+        assert.equal(building['reloadAnim'], 'imp-wb-spin', `${vp.name}: building spins topbar refresh`);
+        assert.equal(building['reloadCount'], 1, `${vp.name}: topbar resolves @keyframes imp-wb-spin`);
+        assert.equal(building['reloadBusy'], 'true');
+        assert.equal(building['reloadLoading'], 'true');
+        assert.equal(building['reloadLabel'], 'Updating server \u2014 open Settings');
+        assert.notEqual(building['reloadTransform'], 'none', `${vp.name}: topbar icon actively rotates`);
+        assert.equal(building['pipAnim'], 'none', `${vp.name}: update pip stays stationary`);
+        assert.equal(building['checkAnim'], 'imp-wb-spin', `${vp.name}: building spins Check Now`);
+        assert.equal(building['checkCount'], 1);
+        assert.equal(building['checkBusy'], 'true');
+        assert.notEqual(building['checkTransform'], 'none', `${vp.name}: Check Now icon actively rotates`);
+        assert.equal(building['badge'], 'Updating');
+        assert.deepEqual(building['reloadSize'], idle['reloadSize'], `${vp.name}: 0px topbar button layout shift`);
+        assert.deepEqual(building['checkSize'], idle['checkSize'], `${vp.name}: 0px Check Now layout shift while building`);
+        assert.ok((building['overflow'] as number) <= 1, `${vp.name}: overflow ${building['overflow']}`);
+        await shot(`u5_spin_building_${vp.name}`);
+
+        // Restarting / reconnecting: topbar, Check Now, and sync chip all spin.
+        const reconnecting = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+          const s = window.__u5Spin;
+          s.releaseApply();
+          await window.__applyP;
+          await s.raf2();
+          return s.readSpin();
+        })()`);
+        assert.equal(reconnecting['reloadAnim'], 'imp-wb-spin', `${vp.name}: reconnecting spins topbar refresh`);
+        assert.equal(reconnecting['checkAnim'], 'imp-wb-spin', `${vp.name}: reconnecting spins Check Now`);
+        assert.equal(reconnecting['syncAnim'], 'imp-wb-spin', `${vp.name}: reconnecting spins sync chip`);
+        if (vp.mobile) await shot(`u5_spin_reconnecting_${vp.name}`);
+
+        // prefers-reduced-motion: reduce stops all rotation while preserving aria-busy & Updating text.
+        await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+        const reduced = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+          const s = window.__u5Spin;
+          await s.raf2();
+          return s.readSpin();
+        })()`);
+        assert.equal(reduced['reloadAnim'], 'none', `${vp.name}: reduced-motion stops topbar spin`);
+        assert.equal(reduced['reloadCount'], 0);
+        assert.equal(reduced['reloadBusy'], 'true');
+        assert.equal(reduced['checkAnim'], 'none', `${vp.name}: reduced-motion stops Check Now spin`);
+        assert.equal(reduced['checkCount'], 0);
+        assert.equal(reduced['checkBusy'], 'true');
+        assert.equal(reduced['syncAnim'], 'none', `${vp.name}: reduced-motion stops sync chip spin`);
+        assert.equal(reduced['badge'], 'Updating');
+
+        // In-app data-motion="reduce" also stops all rotation under no-preference.
+        await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
+        const attrReduced = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+          const s = window.__u5Spin;
+          document.documentElement.dataset.motion = 'reduce';
+          await s.raf2();
+          const snap = s.readSpin();
+          delete document.documentElement.dataset.motion;
+          await s.raf2();
+          return snap;
+        })()`);
+        assert.equal(attrReduced['reloadAnim'], 'none', `${vp.name}: data-motion=reduce stops topbar spin`);
+        assert.equal(attrReduced['checkAnim'], 'none', `${vp.name}: data-motion=reduce stops Check Now spin`);
+        assert.equal(attrReduced['syncAnim'], 'none', `${vp.name}: data-motion=reduce stops sync chip spin`);
+
+        // Reconnect hello stops spinning immediately.
+        const settled = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+          const s = window.__u5Spin;
+          s.updates.handleReconnectHello('1111222233334444');
+          await s.raf2();
+          return s.readSpin();
+        })()`);
+        assert.equal(settled['reloadAnim'], 'none', `${vp.name}: settled topbar refresh`);
+        assert.equal(settled['reloadBusy'], null);
+        assert.equal(settled['checkAnim'], 'none', `${vp.name}: settled Check Now refresh`);
+        assert.equal(settled['checkBusy'], null);
+      }
+
+      // stillRunning timeout stops spinning and renders a warn "Update still running" banner.
+      const still = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+        const s = window.__u5Spin;
+        s.setApplyMode('stillRunning');
+        const p = s.ctrl.applyServerUpdate();
+        for (let i = 0; i < 40 && !s.hasApplyGate(); i++) await new Promise((r) => setTimeout(r, 15));
+        s.releaseApply();
+        await p;
+        await s.raf2();
+        return s.readSpin();
+      })()`);
+      assert.equal(still['reloadAnim'], 'none');
+      assert.equal(still['checkAnim'], 'none');
+      assert.equal(still['errHidden'], false);
+      assert.equal(still['errTone'], 'warning');
+      assert.equal(still['errTitle'], 'Update still running');
+      await shot('u5_still_running_390x844');
+
+      await cdp.evalJs(`window.__u5Spin.ac.abort()`);
+      assert.deepEqual(await cdp.evalJs<string[]>('window.__cspViolations'), []);
+      assert.deepEqual(pageErrors, []);
+      assert.deepEqual(consoleErrors, []);
+    } finally {
+      await cdp.send('Emulation.setEmulatedMedia', { features: [] }).catch(() => undefined);
+      await cdp.evalJs(`delete document.documentElement.dataset.motion`).catch(() => undefined);
+    }
   });
 });
