@@ -92,9 +92,9 @@ pub use builtins::run_agent_cli_with;
 pub use cli::{
     apply_global_output_format, apply_subcommand_store, augment_non_ui_global_store, is_headless,
     parse_output_schema, read_cli_token_from_env, validate_cli_env_var_name,
-    AgentCli, AgentCliWith, EngineCommand, EngineOpts, GlobalOpts, InspectArgs, InspectCommand,
-    OutputFormat, PkgCommand, RunOpts, ServeSubcommand, ServeUiArgs, StatusArgs, UiCommand,
-    VersionArgs,
+    AgentCli, AgentCliWith, DoctorArgs, EngineCommand, EngineOpts, GlobalOpts, InspectArgs,
+    InspectCommand, MapArgs, MapCommand, OutputFormat, PkgCommand, RunOpts, ServeSubcommand,
+    ServeUiArgs, StatusArgs, TestArgs, UiCommand, VersionArgs,
 };
 #[cfg(feature = "pkg-automations")]
 pub use cli::{AutomationArgs, AutomationCommand};
@@ -746,6 +746,26 @@ impl Agent {
         }
     }
 
+    /// Runs the configured [`Agent`], preserving exact process exit codes for CLI subcommands
+    /// (`doctor`, `map`, `test`) that emit their own output and diagnostics.
+    pub async fn run_with_exit_code(mut self) -> Result<std::process::ExitCode, String> {
+        if impromptu_core::plugin::maybe_handle_build_info_flag(
+            env!("CARGO_PKG_NAME"),
+            build_version(),
+        ) {
+            return Ok(std::process::ExitCode::SUCCESS);
+        }
+        let cli = self.cli.take().unwrap_or_else(AgentCli::parse);
+        if matches!(cli.command, Some(EngineCommand::Doctor(_))) {
+            register_oss_builtins();
+        }
+        if let Some(code) = cli::dispatch_cli_command_exit(&cli, self.ui.as_deref()).await {
+            return Ok(std::process::ExitCode::from(code));
+        }
+        self.cli = Some(cli);
+        self.run().await.map(|()| std::process::ExitCode::SUCCESS)
+    }
+
     pub async fn run(mut self) -> Result<(), String> {
         if impromptu_core::plugin::maybe_handle_build_info_flag(
             env!("CARGO_PKG_NAME"),
@@ -766,6 +786,8 @@ impl Agent {
                 | EngineCommand::Pkg { .. }
                 | EngineCommand::Status(_)
                 | EngineCommand::Version(_)
+                | EngineCommand::Map(_)
+                | EngineCommand::Test(_)
         ) && !is_serve_subsystem
         {
             register_oss_builtins();
@@ -1145,6 +1167,31 @@ pub async fn execute_engine_command(
                 opts.cfg_path,
                 opts.output_format,
                 false,
+            );
+        }
+        EngineCommand::Doctor(args) => {
+            return cli::exit_code_to_result(
+                "doctor",
+                cli::doctor::run_doctor_command_exit(
+                    &args,
+                    opts.cfg_path,
+                    None,
+                    opts.output_format,
+                    None,
+                )
+                .await,
+            );
+        }
+        EngineCommand::Map(args) => {
+            return cli::exit_code_to_result(
+                "map",
+                cli::verify::run_map_command_exit(&args, opts.output_format).await,
+            );
+        }
+        EngineCommand::Test(args) => {
+            return cli::exit_code_to_result(
+                "test",
+                cli::verify::run_test_command_exit(&args, opts.cfg_path, opts.output_format).await,
             );
         }
         _ => {}

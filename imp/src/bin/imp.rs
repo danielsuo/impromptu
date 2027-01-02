@@ -61,5 +61,5 @@ async fn run() -> Result<ExitCode, String> {
         .with_builtin_plugin_roots(impromptu::default_config::default_oss_plugin_roots());
     #[cfg(feature = "ui")]
     let agent = agent.with_detached_ui(ui_bridge::oss_embedded_ui());
-    agent.run().await.map(|()| ExitCode::SUCCESS)
+    agent.run_with_exit_code().await
 }

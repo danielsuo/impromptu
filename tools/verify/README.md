@@ -15,6 +15,34 @@ subdirectory using its path to `tools/verify/<stage>.sh`):
 ./tools/verify/mutants.sh           # Stage 3: strict boundary assertions + mutation testing
 ```
 
+### Top-level `imp` CLI entrypoints
+
+`imp` exposes three top-level verbs that separate live-instance diagnostics from
+project mapping and verification (pass `--repo <DIR>` to `imp map` / `imp test`
+when running outside a checkout):
+
+```bash
+imp doctor [--json] [--strict] [--state <PATH>] [--url <URL>]  # Live instance only (never runs tools/verify/)
+imp map [extract|coverage] [--holes] [--affected [REF]] [--live] [--screenshots --out <DIR>] [--checklist]
+imp test [TARGET] [--fast] [--checks] [--compile] [--ui|--full-ui] [--all] [--affected [REF]] [--dry-run]
+imp test --agentic --out <DIR> [--affected [REF]] [--visual] [--rubric <PATH>] [--prepare-only|--judge-cmd <CMD>]
+```
+
+-   `imp doctor` inspects the live instance (config, Store, HTTP `/readyz`,
+    auth, secrets, OS sandbox, providers, and active leases/agents) and emits
+    `imp.doctor@v1` under `--json`. Use `imp test --checks` (or
+    `./tools/verify/doctor.sh --strict`) for repository hygiene checks.
+-   `imp map` delegates directly to `tools/verify/map.sh` with inherited stdio
+    and exact child exit codes (`--` forwards trailing args verbatim).
+-   `imp test` delegates to `tools/verify/{map,doctor,compile,test,mutants,visual_checks}.sh`
+    in fail-fast deterministic-to-agentic order. `--affected` runs
+    `map.sh coverage --affected` and feeds `coverage.json`'s `affected_files`
+    into scoped stages. `--agentic` generates the map checklist, optional
+    screenshots, and `agentic-{plan,schema}.json` + `agentic-prompt.md` under
+    `--out <DIR>` (default rubric: `skills/review/references/ui-rubric.md`),
+    then runs `imp run --output-schema`, a `shlex`-split `--judge-cmd` (no
+    shell), or stops cleanly with `--prepare-only`.
+
 ## Verification Stages
 
 1. **Stage 0 — `tools/verify/doctor.sh` (`--strict`, `--changed-only|--diff`, `--files <LIST>`, `--ui-only`, `--skip-build-fe`, `--verbose|-v`, `--root <DIR>`)**:

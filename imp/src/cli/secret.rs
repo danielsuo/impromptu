@@ -246,7 +246,7 @@ fn confirm_one_way_tty(prompt: &str, yes: bool, as_json: bool) -> Result<bool, S
     Ok(ans.eq_ignore_ascii_case("y") || ans.eq_ignore_ascii_case("yes"))
 }
 
-fn backend_label(b: SecretBackend) -> &'static str {
+pub(super) fn backend_label(b: SecretBackend) -> &'static str {
     match b {
         SecretBackend::Keychain => "keychain",
         SecretBackend::Vault => "vault",

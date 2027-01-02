@@ -1986,7 +1986,7 @@ pub struct DownReport {
     feature = "pkg-services",
     feature = "pkg-swarm",
 ))]
-async fn probe_supervisor_status(sock: &Path) -> Option<crate::supervise::SuperviseResponse> {
+pub(super) async fn probe_supervisor_status(sock: &Path) -> Option<crate::supervise::SuperviseResponse> {
     if !sock.exists() {
         return None;
     }
@@ -2004,7 +2004,7 @@ async fn probe_supervisor_status(sock: &Path) -> Option<crate::supervise::Superv
     feature = "pkg-services",
     feature = "pkg-swarm",
 ))]
-async fn probe_supervisor_ps(sock: &Path) -> Option<Vec<ManagedProcSnapshot>> {
+pub(super) async fn probe_supervisor_ps(sock: &Path) -> Option<Vec<ManagedProcSnapshot>> {
     tokio::time::timeout(IPC_PROBE_TIMEOUT, send_supervise_request(sock, &SuperviseRequest::Ps))
         .await
         .ok()

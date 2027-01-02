@@ -1072,6 +1072,7 @@ const ROOT_HELP_GROUPS: &[(&str, &str)] = &[
     ("up", "Lifecycle"),
     ("state", "Services"),
     ("pair", "Configure"),
+    ("map", "Verify"),
 ];
 
 /// Decorates rendered `clap` help text with the brand glyph on the header line,

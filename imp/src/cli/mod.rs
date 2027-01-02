@@ -2,6 +2,7 @@
 
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
 pub mod agent;
+pub mod doctor;
 pub mod inspect;
 #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 mod inspect_graph;
@@ -35,8 +36,10 @@ pub mod style;
 pub mod ui;
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
 pub mod upgrade;
+pub mod verify;
 pub mod version;
 
+pub use doctor::{CheckStatus, DoctorArgs, DoctorCheck, DoctorReport, DoctorSummary};
 pub use inspect::{InspectArgs, InspectCommand};
 pub use lifecycle::{ServeSubcommand, ServeUiArgs, StatusArgs};
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
@@ -66,6 +69,10 @@ pub use crate::agent_cli::AgentArgs;
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
 pub use crate::supervise::{UpArgs, UpTarget};
 pub use ui::UiCommand;
+pub use verify::{
+    MapArgs, MapCommand, MapFormat, MapLiveMode, MapScheme, PlannedStage, TestArgs, TestPlan,
+    VerifyCliError, VisualTier,
+};
 pub use version::VersionArgs;
 
 use crate::widgets::UiCliArgs;
@@ -843,6 +850,9 @@ pub enum EngineCommand {
     /// Show running processes, URLs, version, and health.
     #[command(display_order = 12)]
     Status(StatusArgs),
+    /// Diagnose live instance health, config, auth, and agents.
+    #[command(display_order = 13)]
+    Doctor(DoctorArgs),
     /// Inspect plugins, hooks, tools, config, and traces.
     #[command(hide = true)]
     Inspect(InspectArgs),
@@ -867,15 +877,21 @@ pub enum EngineCommand {
     Secret(DisabledCommandArgs),
     /// Update Impromptu and reload if running.
     #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
-    #[command(display_order = 13)]
+    #[command(display_order = 14)]
     Upgrade(Box<UpgradeArgs>),
     /// Update Impromptu or roll back (needs state).
     #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
-    #[command(display_order = 13)]
+    #[command(display_order = 14)]
     Upgrade(DisabledCommandArgs),
     /// Show detailed version, commit, and build info.
-    #[command(display_order = 14)]
+    #[command(display_order = 15)]
     Version(VersionArgs),
+    /// Extract code/DOM map, coverage holes, and diff impact.
+    #[command(display_order = 40)]
+    Map(Box<MapArgs>),
+    /// Run programmatic and agentic project verification.
+    #[command(display_order = 41)]
+    Test(Box<TestArgs>),
 }
 
 impl std::fmt::Debug for EngineCommand {
@@ -906,6 +922,7 @@ impl std::fmt::Debug for EngineCommand {
             Self::Pkg { command } => f.debug_struct("Pkg").field("command", command).finish(),
             Self::Automation(args) => f.debug_tuple("Automation").field(args).finish(),
             Self::Status(args) => f.debug_tuple("Status").field(args).finish(),
+            Self::Doctor(args) => f.debug_tuple("Doctor").field(args).finish(),
             Self::Inspect(args) => f.debug_tuple("Inspect").field(args).finish(),
             Self::Pair(args) => f.debug_tuple("Pair").field(args).finish(),
             #[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
@@ -914,6 +931,8 @@ impl std::fmt::Debug for EngineCommand {
             Self::Secret(args) => f.debug_tuple("Secret").field(args).finish(),
             Self::Upgrade(args) => f.debug_tuple("Upgrade").field(args).finish(),
             Self::Version(args) => f.debug_tuple("Version").field(args).finish(),
+            Self::Map(args) => f.debug_tuple("Map").field(args).finish(),
+            Self::Test(args) => f.debug_tuple("Test").field(args).finish(),
         }
     }
 }
@@ -995,7 +1014,7 @@ const SUBCOMMAND_HELP_TEMPLATE: &str =
 const ROOT_AFTER_HELP: &str = "Run `imp <command> --help` for details.";
 
 const STORE_VISIBLE_SUBCOMMANDS: &[&str] = &[
-    "up", "status", "pair", "run", "state", "inspect", "agent", "mcp", "automation",
+    "up", "status", "doctor", "pair", "run", "state", "inspect", "agent", "mcp", "automation",
 ];
 
 const SCOPE_RUNTIME_ARG_IDS: &[&str] = &["principal", "scope_id", "scope_token_env"];
@@ -1412,11 +1431,53 @@ pub fn is_headless(cmd: &EngineCommand, fmt: OutputFormat) -> bool {
             | EngineCommand::Pkg { .. }
             | EngineCommand::Automation(_)
             | EngineCommand::Status(_)
+            | EngineCommand::Doctor(_)
             | EngineCommand::Pair(_)
             | EngineCommand::Secret { .. }
             | EngineCommand::Upgrade(_)
             | EngineCommand::Version(_)
+            | EngineCommand::Map(_)
+            | EngineCommand::Test(_)
     )
+}
+
+/// Executes non-agent CLI commands that return an exact process exit code (having already
+/// emitted their own output or formatted error diagnostics).
+pub async fn dispatch_cli_command_exit(
+    cli: &AgentCli,
+    ui: Option<&dyn crate::UiBackend>,
+) -> Option<u8> {
+    if cli.opts.agent {
+        style::set_agent_mode(true);
+    }
+    match cli.command.as_ref()? {
+        EngineCommand::Doctor(args) => Some(
+            doctor::run_doctor_command_exit(
+                args,
+                cli.opts.config.as_deref(),
+                cli.opts.store.as_deref(),
+                cli.opts.output_format,
+                ui,
+            )
+            .await,
+        ),
+        EngineCommand::Map(args) => {
+            Some(verify::run_map_command_exit(args, cli.opts.output_format).await)
+        }
+        EngineCommand::Test(args) => Some(
+            verify::run_test_command_exit(args, cli.opts.config.as_deref(), cli.opts.output_format)
+                .await,
+        ),
+        _ => None,
+    }
+}
+
+pub(crate) fn exit_code_to_result(cmd: &str, code: u8) -> Result<(), String> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("`imp {cmd}` exited with status {code}"))
+    }
 }
 
 /// Executes non-agent CLI commands before any `AgentServices`, `Store`, or `Context` setup.
@@ -1509,6 +1570,26 @@ pub async fn dispatch_cli_command(
             cli.opts.config.as_deref(),
             cli.opts.output_format,
             ui.is_some(),
+        )),
+        EngineCommand::Doctor(args) => Some(exit_code_to_result(
+            "doctor",
+            doctor::run_doctor_command_exit(
+                args,
+                cli.opts.config.as_deref(),
+                cli.opts.store.as_deref(),
+                cli.opts.output_format,
+                ui,
+            )
+            .await,
+        )),
+        EngineCommand::Map(args) => Some(exit_code_to_result(
+            "map",
+            verify::run_map_command_exit(args, cli.opts.output_format).await,
+        )),
+        EngineCommand::Test(args) => Some(exit_code_to_result(
+            "test",
+            verify::run_test_command_exit(args, cli.opts.config.as_deref(), cli.opts.output_format)
+                .await,
         )),
         #[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
         EngineCommand::Pair(args) => Some(

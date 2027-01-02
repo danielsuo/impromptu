@@ -809,11 +809,11 @@ fn cli_parses_state_store_pkg_install_uninstall_init_status_and_end_to_end() {
     assert!(root.find_subcommand("pkg").is_some(), "new imp pkg present");
     for removed in [
         "install", "uninstall", "init", "repl", "flywheel",
-        "store", "setup", "doctor", "scope", "emit", "internal",
+        "store", "setup", "scope", "emit", "internal",
     ] {
         assert!(root.find_subcommand(removed).is_none(), "removed top-level `imp {removed}` still present");
     }
-    for present in ["status", "state", "ui", "agent"] {
+    for present in ["status", "doctor", "state", "ui", "agent", "map", "test"] {
         let sub = root.find_subcommand(present).unwrap_or_else(|| panic!("imp {present} missing"));
         assert!(!sub.is_hide_set(), "imp {present} must be visible");
     }

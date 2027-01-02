@@ -1,6 +1,7 @@
 use agent_test_common as common;
 use impromptu_turn::{ContextTurnExt, FuncToolExt};
 mod cli_serve_test;
+mod cli_verbs_test;
 
 use clap::{CommandFactory, Parser};
 use common::{hook_model, write_file};
@@ -206,7 +207,6 @@ fn cli_parses_flags_subcommands_schema_and_rejects_legacy() {
         "serve ui --auth-token raw",
         "store --listen /s.sock",
         "setup",
-        "doctor",
         "scope list",
         "emit --stdio",
         "internal",
@@ -2118,15 +2118,16 @@ fn cli_help_is_commands_first_concise_and_preserves_runtime_flags() {
         let cmd_pos = text.find("Lifecycle:").expect("missing Lifecycle: heading");
         let svc_pos = text.find("Services:").expect("missing Services: heading");
         let cfg_pos = text.find("Configure:").expect("missing Configure: heading");
+        let ver_pos = text.find("Verify:").expect("missing Verify: heading");
         let opt_pos = text.find("Options:").expect("missing Options: heading");
         assert!(
-            cmd_pos < svc_pos && svc_pos < cfg_pos && cfg_pos < opt_pos,
-            "expected Lifecycle: < Services: < Configure: < Options:\n{text}"
+            cmd_pos < svc_pos && svc_pos < cfg_pos && cfg_pos < ver_pos && ver_pos < opt_pos,
+            "expected Lifecycle: < Services: < Configure: < Verify: < Options:\n{text}"
         );
         let line_count = text.lines().count();
         assert!(
-            line_count <= 31,
-            "imp --help at COLUMNS={cols} should fit in <= 31 lines, got {line_count}:\n{text}"
+            line_count <= 36,
+            "imp --help at COLUMNS={cols} should fit in <= 36 lines, got {line_count}:\n{text}"
         );
         if cols == "80" {
             for (idx, line) in text.lines().enumerate() {
@@ -2140,7 +2141,7 @@ fn cli_help_is_commands_first_concise_and_preserves_runtime_flags() {
             .collect();
         assert_eq!(
             headings,
-            vec!["Lifecycle:", "Services:", "Configure:"],
+            vec!["Lifecycle:", "Services:", "Configure:", "Verify:"],
             "unexpected command headings in imp --help:\n{text}"
         );
         for retired in ["Workspace:", "Connect & Extend:", "Commands:"] {
@@ -2155,13 +2156,14 @@ fn cli_help_is_commands_first_concise_and_preserves_runtime_flags() {
         }
         assert_eq!(
             section_cmds(&text[cmd_pos..svc_pos]),
-            vec!["up", "down", "status", "upgrade", "version"]
+            vec!["up", "down", "status", "doctor", "upgrade", "version"]
         );
         assert_eq!(section_cmds(&text[svc_pos..cfg_pos]), vec!["state", "ui", "agent", "mcp"]);
         assert_eq!(
-            section_cmds(&text[cfg_pos..opt_pos]),
+            section_cmds(&text[cfg_pos..ver_pos]),
             vec!["pair", "secret", "pkg", "automation"]
         );
+        assert_eq!(section_cmds(&text[ver_pos..opt_pos]), vec!["map", "test"]);
         let visible_cmds = section_cmds(&text[cmd_pos..opt_pos]);
         assert_eq!(
             visible_cmds,
@@ -2169,6 +2171,7 @@ fn cli_help_is_commands_first_concise_and_preserves_runtime_flags() {
                 "up",
                 "down",
                 "status",
+                "doctor",
                 "upgrade",
                 "version",
                 "state",
@@ -2179,6 +2182,8 @@ fn cli_help_is_commands_first_concise_and_preserves_runtime_flags() {
                 "secret",
                 "pkg",
                 "automation",
+                "map",
+                "test",
             ],
             "unexpected visible commands in imp --help:\n{text}"
         );
@@ -2578,13 +2583,16 @@ fn cli_cl3_help_has_zero_store_flags_or_deleted_commands_and_redacts_debug() {
         [
             "agent",
             "automation",
+            "doctor",
             "down",
+            "map",
             "mcp",
             "pair",
             "pkg",
             "secret",
             "state",
             "status",
+            "test",
             "ui",
             "up",
             "upgrade",
@@ -2610,7 +2618,6 @@ fn cli_cl3_help_has_zero_store_flags_or_deleted_commands_and_redacts_debug() {
                 "--secondary-store",
                 "imp store",
                 "imp setup",
-                "imp doctor",
                 "imp scope",
                 "imp emit",
                 "imp internal",
