@@ -323,51 +323,6 @@
   }
 }
 
-/* Adaptive backdrop-filter reduction on low-power, reduced-transparency, and
-   software-composited / slow-update hosts (specs/instant-local-ui.md M2.4).
-   Scoped to @layer widgets (no !important); forced-colors stays intact. */
-@layer widgets {
-  @supports (backdrop-filter: none) or (-webkit-backdrop-filter: none) {
-    html:is(
-      [data-low-power]:not([data-low-power='false']),
-      [data-compositor='software'],
-      [data-reduced-transparency]:not([data-reduced-transparency='false'])
-    ) [data-imp-glass] {
-      -webkit-backdrop-filter: none;
-      backdrop-filter: none;
-    }
-
-    @media (prefers-reduced-transparency: reduce), (update: slow) {
-      html:root [data-imp-glass] {
-        -webkit-backdrop-filter: none;
-        backdrop-filter: none;
-      }
-    }
-  }
-
-  @media not (forced-colors: active) {
-    html:is(
-      [data-low-power]:not([data-low-power='false']),
-      [data-compositor='software'],
-      [data-reduced-transparency]:not([data-reduced-transparency='false'])
-    ) [data-imp-glass] {
-      background: var(--imp-surface-1);
-    }
-
-    @supports not ((backdrop-filter: none) or (-webkit-backdrop-filter: none)) {
-      html:root [data-imp-glass] {
-        background: var(--imp-surface-1);
-      }
-    }
-
-    @media (prefers-reduced-transparency: reduce), (update: slow) {
-      html:root [data-imp-glass] {
-        background: var(--imp-surface-1);
-      }
-    }
-  }
-}
-
 /* Unlayered so [hidden] beats normal display rules in @layer components and @layer widgets,
    preserving browser content-visibility for hidden="until-found". */
 [hidden]:not([hidden='until-found']) {

@@ -650,8 +650,6 @@ export interface DiffConnectionLike {
 export interface DiffNavigatorLike {
   readonly onLine?: boolean;
   readonly connection?: DiffConnectionLike | null;
-  readonly mozConnection?: DiffConnectionLike | null;
-  readonly webkitConnection?: DiffConnectionLike | null;
 }
 
 export interface DiffPrefetchGateInput {
@@ -666,7 +664,7 @@ export interface DiffPrefetchGateInput {
 
 const HEX16_RE = /^[0-9a-f]{16}$/;
 const getConn = (nav?: DiffNavigatorLike | null): DiffConnectionLike | null =>
-  nav?.connection ?? nav?.mozConnection ?? nav?.webkitConnection ?? null;
+  nav?.connection ?? null;
 const unrefTimer = (t: unknown): void => { (t as { unref?: () => void } | null)?.unref?.(); };
 
 export function canDiffPrefetch(g: DiffPrefetchGateInput): boolean {

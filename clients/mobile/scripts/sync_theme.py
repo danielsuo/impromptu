@@ -52,6 +52,26 @@ CSS_TYPOGRAPHY_DECL_RE = re.compile(
 OMNIBOX_RULE_RE = re.compile(
     r"([^{}]*\.imp-omnibox-(?:input|placeholder)\b[^{}]*)\{([^{}]*)\}"
 )
+RAW_SAFE_AREA_RE = re.compile(
+    r"(?<![-\w])env\(\s*safe-area-inset-", re.IGNORECASE
+)
+OVERSCROLL_NONE_RE = re.compile(
+    r"(?<![-\w])overscroll-behavior(?:-[xy]|-block|-inline)?\s*:\s*none\b",
+    re.IGNORECASE,
+)
+# Mirrors tools/verify/_path_guards.py IOS_HOOK_ALLOWLIST (kept stdlib-only and
+# self-contained for hermetic sync_theme_test runfiles).
+IOS_SUPPORTS_CSS_ALLOWLIST: dict[str, str] = {
+    "packages/workbench/ui/shell.css": (
+        "keeps iOS WebKit root box at 100dvh while preserving base.css 100lvb"
+        " for Android dynamic URL bar (layout-only; typography forbidden)"
+    ),
+}
+ZONE_A_MESSAGE_HANDLERS_ALLOWLIST: dict[str, str] = {
+    "clients/mobile/src/host_bridge.ts": (
+        "trusted Zone A <-> native iOS WKWebView impZoneA bridge"
+    ),
+}
 REM_BASE_PT = 16.0
 
 
@@ -916,6 +936,20 @@ def audit_parity(root: pathlib.Path, check_bundle: bool = False) -> list[str]:
               f"{rel}:{idx}: non-token border-radius `{rv}` (use"
               " `var(--imp-radius-*)`)"
           )
+      if RAW_SAFE_AREA_RE.search(line):
+        findings.append(
+            f"{rel}:{idx}: raw `env(safe-area-inset-*)` forbidden (use"
+            " canonical `var(--imp-inset-*)` tokens / `<imp-shell>`)"
+        )
+      if OVERSCROLL_NONE_RE.search(line):
+        findings.append(
+            f"{rel}:{idx}: `overscroll-behavior: none` forbidden in Zone A"
+            " (use `contain` to match PWA)"
+        )
+      if "data-imp-host" in line.lower():
+        findings.append(
+            f"{rel}:{idx}: `data-imp-host` host-layout fork forbidden"
+        )
     for om in OMNIBOX_RULE_RE.finditer(raw_css):
       if re.search(r"(?<![-\w])font(?:-size)?\s*:", om.group(2), re.I):
         sel_offset = len(om.group(1)) - len(om.group(1).lstrip())
@@ -925,6 +959,13 @@ def audit_parity(root: pathlib.Path, check_bundle: bool = False) -> list[str]:
             " canonical `var(--imp-fs-base)` from"
             " `clients/web/components/omnibox.css`)"
         )
+    cleaned_za_css = _strip_css_comments_keep_lines(raw_css)
+    for ms in IOS_SUPPORTS_RE.finditer(cleaned_za_css):
+      ln = cleaned_za_css.count("\n", 0, ms.start()) + 1
+      findings.append(
+          f"{rel}:{ln}: unapproved `@supports (-webkit-touch-callout)` fork"
+          " forbidden in Zone A CSS"
+      )
     for ln, prop in _find_ios_supports_typography(raw_css):
       findings.append(
           f"{rel}:{ln}: iOS-only `{prop}` override inside"
@@ -960,6 +1001,15 @@ def audit_parity(root: pathlib.Path, check_bundle: bool = False) -> list[str]:
         findings.append(
             f"{rel}:{idx}: hardcoded hex color forbidden (derive from"
             " `@imp/theme` / `sync_theme.py`)"
+        )
+      if (
+          src_path.suffix == ".ts"
+          and rel not in ZONE_A_MESSAGE_HANDLERS_ALLOWLIST
+          and re.search(r"\bmessageHandlers\b", line)
+      ):
+        findings.append(
+            f"{rel}:{idx}: unapproved `webkit.messageHandlers` outside"
+            " `clients/mobile/src/host_bridge.ts`"
         )
 
   app_ts = root / "clients/mobile/src/app.ts"
@@ -1050,16 +1100,46 @@ def audit_parity(root: pathlib.Path, check_bundle: bool = False) -> list[str]:
         )
 
   # 5b. iOS <-> PWA typography parity & focus-zoom/pinch-zoom contract.
-  base_css = root / "clients/web/theme/base.css"
-  if base_css.is_file():
-    for ln, prop in _find_ios_supports_typography(
-        base_css.read_text(encoding="utf-8")
-    ):
-      findings.append(
-          f"clients/web/theme/base.css:{ln}: iOS-only `{prop}` override inside"
-          " `@supports (-webkit-touch-callout)` forbidden (keep canonical PWA"
-          " `--imp-fs-*` tokens)"
-      )
+  css_roots = [
+      root / "clients/web/theme",
+      root / "clients/web/components",
+      root / "agent/ui",
+  ]
+  pkg_dir = root / "packages"
+  if pkg_dir.is_dir():
+    css_roots.extend(
+        p
+        for p in sorted(pkg_dir.rglob("ui"))
+        if p.is_dir()
+        and not {"dist", "tests", "Tests"}.intersection(
+            p.relative_to(pkg_dir).parts
+        )
+    )
+  for css_root in css_roots:
+    if not css_root.is_dir():
+      continue
+    for css_file in sorted(css_root.rglob("*.css")):
+      rel_parts = css_file.relative_to(css_root).parts
+      if "dist" in rel_parts or "tests" in rel_parts:
+        continue
+      css_rel = css_file.relative_to(root).as_posix()
+      css_text = css_file.read_text(encoding="utf-8")
+      if "-webkit-touch-callout" not in css_text.lower():
+        continue
+      cleaned_css = _strip_css_comments_keep_lines(css_text)
+      if css_rel not in IOS_SUPPORTS_CSS_ALLOWLIST:
+        for ms in IOS_SUPPORTS_RE.finditer(cleaned_css):
+          ln = cleaned_css.count("\n", 0, ms.start()) + 1
+          findings.append(
+              f"{css_rel}:{ln}: unapproved `@supports (-webkit-touch-callout)`"
+              " fork outside IOS_SUPPORTS_CSS_ALLOWLIST"
+          )
+      for ln, prop in _find_ios_supports_typography(css_text):
+        findings.append(
+            f"{css_rel}:{ln}: iOS-only `{prop}` override inside"
+            " `@supports (-webkit-touch-callout)` forbidden (keep canonical PWA"
+            " `--imp-fs-*` tokens)"
+        )
 
   omnibox_css = root / "clients/web/components/omnibox.css"
   if omnibox_css.is_file():

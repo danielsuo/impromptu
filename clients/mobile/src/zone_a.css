@@ -13,14 +13,10 @@
     color: var(--imp-fg);
     font-family: var(--imp-font-sans);
     overflow: clip;
-    overscroll-behavior: none;
+    overscroll-behavior: contain;
   }
 
   .imp-za {
-    --imp-za-safe-top: max(var(--imp-inset-top, 0px), env(safe-area-inset-top, 0px));
-    --imp-za-safe-bottom: max(var(--imp-inset-bottom, 0px), env(safe-area-inset-bottom, 0px));
-    --imp-za-safe-start: max(var(--imp-inset-left, 0px), env(safe-area-inset-left, 0px));
-    --imp-za-safe-end: max(var(--imp-inset-right, 0px), env(safe-area-inset-right, 0px));
     box-sizing: border-box;
     display: block;
     inline-size: 100%;
@@ -34,50 +30,17 @@
     overflow: clip;
   }
 
-  .imp-za:dir(rtl) {
-    --imp-za-safe-start: max(var(--imp-inset-right, 0px), env(safe-area-inset-right, 0px));
-    --imp-za-safe-end: max(var(--imp-inset-left, 0px), env(safe-area-inset-left, 0px));
-  }
-
-  .imp-za [hidden]:not([hidden='until-found']) {
-    display: none;
-  }
-
   .imp-za-shell {
     inline-size: 100%;
     block-size: 100%;
     background: var(--imp-surface-1);
   }
 
-  /* Pinned opaque topbar, vertical rail (>= 600px), and bottombar absorb OS safe-area insets once. */
+  /* Pinned opaque topbar and bottombar; <imp-shell> owns --imp-inset-* and keyboard padding. */
   .imp-za-shell > [data-slot='topbar'] {
     background: var(--imp-surface-1);
     border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
-    padding-block-start: var(--imp-za-safe-top);
-    padding-inline-start: var(--imp-za-safe-start);
-    padding-inline-end: var(--imp-za-safe-end);
     overflow: visible;
-  }
-
-  .imp-za-shell > [data-slot='rail'] {
-    position: relative;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    grid-row: 2 / 4;
-    grid-column: 1;
-    min-block-size: 0;
-    background: var(--imp-surface-1);
-    border-inline-end: var(--imp-border-width) solid var(--imp-border-subtle);
-    padding-inline-start: var(--imp-za-safe-start);
-    padding-block-end: var(--imp-za-safe-bottom);
-    box-sizing: border-box;
-    overflow: visible;
-  }
-
-  .imp-za-shell > [data-slot='rail'][hidden],
-  .imp-za-shell > [data-slot='bottombar'][hidden] {
-    display: none;
   }
 
   .imp-za-shell > [data-slot='main'] {
@@ -88,40 +51,14 @@
     min-inline-size: 0;
     min-block-size: 0;
     background: var(--imp-surface-2);
-    padding-inline-end: var(--imp-za-safe-end);
     overflow: clip;
     box-sizing: border-box;
-  }
-
-  .imp-za-shell:not(:has(> [data-slot='rail']:not([hidden]))) > [data-slot='main'] {
-    padding-inline-start: var(--imp-za-safe-start);
   }
 
   .imp-za-shell > [data-slot='bottombar'] {
     background: var(--imp-surface-1);
     border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
-    padding-block-end: var(--imp-za-safe-bottom);
-    padding-inline-start: var(--imp-za-safe-start);
-    padding-inline-end: var(--imp-za-safe-end);
     overflow: visible;
-  }
-
-  .imp-za-shell:has(> [data-slot='rail']:not([hidden])) > [data-slot='bottombar'] {
-    grid-column: 2 / -1;
-    padding-inline-start: 0;
-  }
-
-  .imp-za-shell[data-kb-open] > [data-slot='bottombar'],
-  .imp-za-shell[data-kb-open] > [data-slot='rail'] {
-    padding-block-end: 0;
-  }
-
-  .imp-za-shell[data-kb-open] > [data-slot='bottombar'] [data-hide-on-kb] {
-    display: none;
-  }
-
-  .imp-za-shell[data-kb-open] > [data-slot='bottombar']:has(> .imp-za-dock[data-hide-on-kb]) {
-    border-block-start: 0;
   }
 
   .imp-za-pane {
@@ -134,14 +71,6 @@
     min-block-size: 0;
     background: var(--imp-surface-2);
     overflow: clip;
-  }
-
-  .imp-za-pane-split {
-    flex: 0 0 24rem;
-    inline-size: 24rem;
-    max-inline-size: 46%;
-    background: var(--imp-surface-1);
-    border-inline-start: var(--imp-border-width) solid var(--imp-border-subtle);
   }
 
   .imp-za-scroll {
@@ -180,7 +109,7 @@
 
   /* Views without a docked bottombar clear the home indicator inside the scroll container once. */
   .imp-za-shell:has(> [data-slot='bottombar'][hidden]):not([data-kb-open]) .imp-za-body {
-    padding-block-end: calc(var(--imp-space-6) + var(--imp-za-safe-bottom));
+    padding-block-end: calc(var(--imp-space-6) + var(--imp-inset-bottom, 0px));
   }
 
   /* Enforce >= 44px touch targets across every interactive Zone A control. */
@@ -194,10 +123,6 @@
   .imp-za imp-button[aria-expanded='true'] {
     background-color: var(--imp-state-selected);
     color: var(--imp-fg);
-  }
-
-  .imp-za imp-icon[name='more-horizontal'] svg {
-    stroke-width: 2.25;
   }
 
   .imp-za imp-field {
@@ -247,26 +172,12 @@
     gap: var(--imp-space-3);
   }
 
-  .imp-za imp-chip,
-  .imp-za imp-chip button {
-    min-block-size: var(--imp-touch-min);
-    min-inline-size: var(--imp-touch-min);
-  }
-
   .imp-za imp-callout .imp-callout-dismiss,
   .imp-za imp-dialog button,
   .imp-za imp-confirm-gate button,
-  .imp-za imp-drawer .imp-drawer-close,
-  .imp-za imp-menu .imp-menu-item,
-  .imp-za imp-popover button,
-  .imp-za imp-omnibox .imp-omnibox-send {
+  .imp-za imp-menu .imp-menu-item {
     min-block-size: var(--imp-touch-min);
     min-inline-size: var(--imp-touch-min);
-  }
-
-  .imp-za imp-drawer {
-    padding-block-start: calc(var(--imp-space-4) + var(--imp-za-safe-top));
-    padding-block-end: calc(var(--imp-space-4) + var(--imp-za-safe-bottom));
   }
 
   /* Workbench-matched topbar, Concept B5 brand mark & breadcrumb strip. */
@@ -276,8 +187,8 @@
     justify-content: space-between;
     gap: var(--imp-space-1);
     inline-size: 100%;
-    min-block-size: calc(var(--imp-touch-min) + var(--imp-space-1));
-    padding-block: var(--imp-space-0h);
+    min-block-size: max(var(--imp-control-md), var(--imp-touch-min));
+    padding-block: 0;
     padding-inline: var(--imp-space-3);
     box-sizing: border-box;
     min-inline-size: 0;
@@ -542,74 +453,6 @@
 
   .imp-za-dock > .imp-za-icon-btn:last-child {
     margin-inline-end: calc(0px - var(--imp-space-1));
-  }
-
-  .imp-za-bottombar {
-    display: flex;
-    flex-direction: column;
-    align-items: stretch;
-    justify-content: center;
-    gap: var(--imp-space-1);
-    inline-size: 100%;
-    min-block-size: 48px;
-    padding-block-start: var(--imp-space-2);
-    padding-block-end: var(--imp-space-1);
-    padding-inline: var(--imp-space-2);
-    box-sizing: border-box;
-    min-inline-size: 0;
-  }
-
-  .imp-za-bottombar[data-nav-mode='rail'] {
-    padding-block: var(--imp-space-2);
-    padding-inline: var(--imp-space-4);
-  }
-
-  .imp-za-omnibox-host {
-    display: flex;
-    justify-content: center;
-    inline-size: 100%;
-    min-inline-size: 0;
-    box-sizing: border-box;
-  }
-
-  .imp-za-omnibox-host > imp-omnibox {
-    inline-size: 100%;
-    max-inline-size: var(--imp-measure);
-    min-inline-size: 0;
-  }
-
-  .imp-za-nav {
-    display: flex;
-    align-items: center;
-    box-sizing: border-box;
-    min-inline-size: 0;
-  }
-
-  .imp-za-nav[data-orientation='horizontal'] {
-    display: grid;
-    grid-auto-flow: column;
-    grid-auto-columns: minmax(0, 1fr);
-    column-gap: 0;
-    inline-size: 100%;
-  }
-
-  .imp-za-nav[data-orientation='horizontal'] > .imp-za-icon-btn {
-    justify-self: stretch;
-    inline-size: 100%;
-  }
-
-  .imp-za-nav[data-orientation='vertical'] {
-    flex-direction: column;
-    gap: var(--imp-space-1);
-    padding-block: var(--imp-space-2);
-    padding-inline: var(--imp-space-1);
-    max-block-size: 100%;
-    overflow-y: auto;
-    overflow-x: clip;
-  }
-
-  .imp-za-nav[data-orientation='vertical'] > .imp-za-icon-btn[data-active='true'] {
-    box-shadow: inset 2px 0 0 var(--imp-accent);
   }
 
   .imp-za-icon-wrap {
@@ -918,8 +761,7 @@
     padding: var(--imp-space-2);
   }
 
-  .imp-za-server-row > [data-part='body'],
-  .imp-za-agent-row > [data-part='body'] {
+  .imp-za-server-row > [data-part='body'] {
     display: none;
   }
 
@@ -1055,13 +897,6 @@
     justify-content: flex-end;
   }
 
-  .imp-za-dialog-body {
-    display: flex;
-    flex-direction: column;
-    gap: var(--imp-space-3);
-    min-inline-size: 0;
-  }
-
   /* Canonical top-right feedback bug icon & structured Send Feedback modal (matches Workbench). */
   .imp-za-feedback-btn .imp-wb-fb-bug-svg {
     display: block;
@@ -1072,8 +907,8 @@
   }
 
   .imp-za imp-dialog[data-widget='zone-a.feedback'] .imp-dialog-surface {
-    inline-size: min(26rem, calc(100vi - 2 * (var(--imp-space-3) + max(var(--imp-za-safe-start), var(--imp-za-safe-end)))));
-    max-inline-size: calc(100vi - 2 * (var(--imp-space-3) + max(var(--imp-za-safe-start), var(--imp-za-safe-end))));
+    inline-size: min(26rem, calc(100vi - 2 * (var(--imp-space-3) + max(var(--imp-inset-left, 0px), var(--imp-inset-right, 0px)))));
+    max-inline-size: calc(100vi - 2 * (var(--imp-space-3) + max(var(--imp-inset-left, 0px), var(--imp-inset-right, 0px))));
     padding: var(--imp-space-0);
     gap: var(--imp-space-0);
     border-radius: var(--imp-radius-lg);
@@ -1229,11 +1064,6 @@
   }
 
   @media (min-width: 600px) and (max-height: 500px) {
-    .imp-za-topbar {
-      min-block-size: var(--imp-touch-min);
-      padding-block: 0;
-    }
-
     .imp-za-body {
       gap: var(--imp-space-2);
       padding-block: var(--imp-space-2) var(--imp-space-3);
@@ -1301,9 +1131,7 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .imp-za-icon-btn,
-    .imp-za-task-item,
-    .imp-za-entry-reply {
+    .imp-za-icon-btn {
       transition: none;
     }
   }

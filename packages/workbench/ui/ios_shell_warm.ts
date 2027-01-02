@@ -78,8 +78,6 @@ const CODE_EXT_RE = /\.(?:js|mjs|css|json)$/i;
 const LAZY_UI_RE = /^components\/(?:canvas_annotator|diff_view)\.(?:css|js)$/;
 const PAGE_ID_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 const MOBILE_THUMB_KEY_RE = /^thumb:(320|640):([0-9a-f]{64})$/;
-const SOFTWARE_RENDERER_RE =
-  /\b(?:swiftshader|llvmpipe|softpipe|microsoft basic render|mesa offscreen|apple software|software renderer|software webgl|software rasterizer)\b/i;
 const UTF8_DEC = new TextDecoder('utf-8');
 
 export type WarmAssetTier = 1 | 2 | 3;
@@ -1152,7 +1150,7 @@ function normalizeMimeType(raw: string | undefined): string {
   return (semi >= 0 ? raw.slice(0, semi) : raw).trim().toLowerCase();
 }
 
-/** Minimal `:root` element surface for toggling adaptive blur and constraint attributes. */
+/** Minimal `:root` element surface for toggling host-constraint attributes. */
 export interface RootAttributeTarget {
   getAttribute(name: string): string | null;
   setAttribute(name: string, value: string): void;
@@ -1230,65 +1228,6 @@ export function getHostConstraintHint(scope: Record<symbol, unknown> = defaultGl
   return normalizeHostConstraints(scope[PREFETCH_HINT_SYMBOL]);
 }
 
-/** Flags controlling `:root` adaptive backdrop-filter reduction attributes. */
-export interface AdaptiveBlurState {
-  readonly lowPower?: boolean;
-  readonly lowData?: boolean;
-  readonly softwareCompositor?: boolean;
-  readonly reducedTransparency?: boolean;
-}
-
-/** Applies adaptive-blur and host-constraint `data-*` attributes to `:root` (omitted keys stay untouched). */
-export function applyAdaptiveBlurAttrs(
-  root: RootAttributeTarget | null | undefined,
-  state: AdaptiveBlurState,
-): void {
-  if (!root) return;
-  if (state.lowPower !== undefined) setRootAttr(root, 'data-low-power', state.lowPower ? 'true' : null);
-  if (state.lowData !== undefined) setRootAttr(root, 'data-low-data', state.lowData ? 'true' : null);
-  if (state.softwareCompositor !== undefined) {
-    setRootAttr(root, 'data-compositor', state.softwareCompositor ? 'software' : null);
-  }
-  if (state.reducedTransparency !== undefined) {
-    setRootAttr(root, 'data-reduced-transparency', state.reducedTransparency ? 'true' : null);
-  }
-}
-
-/** Returns `true` when a GPU renderer string identifies a known software rasterizer. */
-export function isSoftwareCompositorRenderer(renderer: string | null | undefined): boolean {
-  return typeof renderer === 'string' && renderer.length > 0 && SOFTWARE_RENDERER_RE.test(renderer);
-}
-
-/** Minimal `MediaQueryList` surface for observing `(update: slow)` without a full DOM. */
-export interface MediaQueryListLike {
-  readonly matches: boolean;
-  addEventListener?(type: 'change', listener: () => void): void;
-  removeEventListener?(type: 'change', listener: () => void): void;
-}
-
-/**
- * Detects software-composited / slow-update rendering without eagerly creating a WebGL context
- * (avoids burning mobile GPU/Jetsam memory during `WKWebView` boot).
- */
-export function detectSoftwareCompositor(opts: {
-  readonly softwareCompositor?: boolean;
-  readonly renderer?: string | null;
-  readonly probeRenderer?: () => string | null | undefined;
-  readonly matchMedia?: ((query: string) => MediaQueryListLike) | null;
-} = {}): boolean {
-  if (typeof opts.softwareCompositor === 'boolean') return opts.softwareCompositor;
-  const mm = opts.matchMedia === undefined
-    ? (typeof globalThis.matchMedia === 'function' ? globalThis.matchMedia.bind(globalThis) : null)
-    : opts.matchMedia;
-  if (mm) {
-    try {
-      if (mm('(update: slow)').matches === true) return true;
-    } catch { /* ignore unsupported media query */ }
-  }
-  const renderer = opts.renderer !== undefined ? opts.renderer : opts.probeRenderer?.();
-  return isSoftwareCompositorRenderer(renderer);
-}
-
 /**
  * Caches a frozen `{ lowData, lowPower }` hint on `Symbol.for('imp.prefetch.hint.v1')`,
  * updates `:root` attributes, and pushes it to `opts.prefetch` and `Symbol.for('imp.prefetch.v1')`.
@@ -1303,7 +1242,10 @@ export function publishHostConstraintHint(
 ): ResolvedHostConstraints {
   const frozen = normalizeHostConstraints(hint);
   const root = opts.rootElement === undefined ? defaultRootElement() : opts.rootElement;
-  applyAdaptiveBlurAttrs(root, { lowData: frozen.lowData, lowPower: frozen.lowPower });
+  if (root) {
+    setRootAttr(root, 'data-low-power', frozen.lowPower ? 'true' : null);
+    setRootAttr(root, 'data-low-data', frozen.lowData ? 'true' : null);
+  }
   const scope = opts.globalScope === undefined ? defaultGlobalScope() : opts.globalScope;
   if (scope) {
     try { scope[PREFETCH_HINT_SYMBOL] = frozen; } catch { /* read-only scope */ }
@@ -1882,8 +1824,6 @@ export interface NativePlatformBridgeOptions {
   readonly prefetch?: (PrefetchConstraintTarget & Partial<Pick<PrefetchScheduler, 'intent'>>) | null;
   readonly globalScope?: Record<symbol, unknown> | null;
   readonly hostWindow?: unknown;
-  readonly softwareCompositor?: boolean;
-  readonly matchMedia?: ((query: string) => MediaQueryListLike) | null;
   readonly touchTarget?: TouchEventTargetLike | null;
   readonly resolveTouchIntent?: (event: TouchEventLike) => TouchPrefetchCandidate | null | undefined;
   readonly cancelPrefetchOnScrollSlop?: boolean;
@@ -1904,7 +1844,7 @@ export interface NativePlatformBridge {
   dispose(): void;
 }
 
-/** Wires native Zone B insets, constraints, touch-slop, heap/blob budgets, lifecycle, and buffered deep links. */
+/** Wires native Zone B constraints, touch-slop, heap/blob budgets, lifecycle, and buffered deep links. */
 export function attachNativePlatformBridge(opts: NativePlatformBridgeOptions): NativePlatformBridge {
   const { platform, warmer } = opts;
   const maxHeapBytes = clampBudget(opts.maxHeapBytes, MAX_MOBILE_JS_HEAP_BYTES);
@@ -1971,29 +1911,6 @@ export function attachNativePlatformBridge(opts: NativePlatformBridgeOptions): N
       };
       win.addEventListener('pageshow', onPageShow, { passive: true });
       unsubs.push(() => win.removeEventListener?.('pageshow', onPageShow));
-    }
-  }
-
-  if (rootElement) {
-    if (typeof opts.softwareCompositor === 'boolean') {
-      applyAdaptiveBlurAttrs(rootElement, { softwareCompositor: detectSoftwareCompositor({ softwareCompositor: opts.softwareCompositor }) });
-    } else {
-      const mm = opts.matchMedia === undefined
-        ? (typeof globalThis.matchMedia === 'function' ? globalThis.matchMedia.bind(globalThis) : null)
-        : opts.matchMedia;
-      const syncSlow = (): void => {
-        if (!disposed) applyAdaptiveBlurAttrs(rootElement, { softwareCompositor: detectSoftwareCompositor({ matchMedia: mm }) });
-      };
-      if (detectSoftwareCompositor({ matchMedia: mm })) syncSlow();
-      if (mm) {
-        try {
-          const slowMq = mm('(update: slow)');
-          if (typeof slowMq.addEventListener === 'function' && typeof slowMq.removeEventListener === 'function') {
-            slowMq.addEventListener('change', syncSlow);
-            unsubs.push(() => slowMq.removeEventListener?.('change', syncSlow));
-          }
-        } catch { /* ignore unsupported media query */ }
-      }
     }
   }
 

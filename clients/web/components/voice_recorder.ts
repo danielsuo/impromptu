@@ -418,9 +418,8 @@ function createWebAudioMeter(win: Window | null, stream: RecorderStreamLike): Re
   if (!win) return null;
   const w = win as unknown as {
     readonly AudioContext?: typeof AudioContext;
-    readonly webkitAudioContext?: typeof AudioContext;
   };
-  const Ctor = w.AudioContext ?? w.webkitAudioContext;
+  const Ctor = w.AudioContext;
   if (typeof Ctor !== 'function') return null;
   let ctx: AudioContext | null = null;
   try {

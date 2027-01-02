@@ -5146,8 +5146,9 @@ _PLATFORM_BINARY_EXTS = frozenset({
     ".woff2",
     ".zip",
 })
-_PKG_SAFE_AREA_EXTS = frozenset({".css", ".ts", ".js"})
-_IOS_TYPOGRAPHY_EXTS = frozenset({".css", ".ts", ".js", ".html"})
+_IOS_TYPOGRAPHY_EXTS = frozenset({".css", ".ts", ".js", ".mjs", ".html"})
+_IOS_SCRIPT_EXTS = frozenset({".ts", ".js", ".mjs", ".html"})
+_IOS_CODE_EXTS = frozenset({".ts", ".js", ".mjs"})
 _DATA_IMP_HOST_RE = re.compile(r"data-imp-host", re.IGNORECASE)
 _DATASET_IMP_HOST_RE = re.compile(
     r"(?<![A-Za-z0-9_])dataset"
@@ -5155,6 +5156,7 @@ _DATASET_IMP_HOST_RE = re.compile(
 )
 _RAW_SAFE_AREA_RE = re.compile(r"(?<![-\w])env\(\s*safe-area-inset-", re.I)
 _CSS_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _IOS_SUPPORTS_RE = re.compile(
     r"@supports\b[^{;]*-webkit-touch-callout[^{;]*\{", re.I
 )
@@ -5163,6 +5165,276 @@ _CSS_TYPOGRAPHY_DECL_RE = re.compile(
     r"|-size-adjust)?|line-height|letter-spacing|word-spacing"
     r"|--imp-(?:fs|font|lh)-[a-z0-9-]+|--imp-text-scale)\s*:",
     re.I,
+)
+
+# Minimal, exact-file allowlist of remaining iOS/WebKit/native-host hooks in
+# non-test source files under clients/web/**, agent/ui/**, packages/**/ui/**,
+# and clients/mobile/src/**. Every entry maps repo-relative path -> concrete
+# OS/WebKit/Apple reason; any unapproved new hook fails doctor.sh --strict.
+IOS_HOOK_ALLOWLIST: dict[str, dict[str, str]] = {
+    "raw-safe-area-inset": {
+        "clients/web/theme/tokens.css": (
+            "canonical --imp-inset-{top,right,bottom,left} token definitions"
+        ),
+    },
+    "ios-supports-touch-callout": {
+        "packages/workbench/ui/shell.css": (
+            "keeps iOS WebKit root box at 100dvh while preserving base.css"
+            " 100lvb for Android dynamic URL bar (layout-only; typography"
+            " forbidden)"
+        ),
+    },
+    "webkit-touch-callout": {
+        "clients/web/components/shell.ts": (
+            "CSS.supports probe for iOS WebKit-only maximum-scale=1 focus-zoom"
+            " suppression"
+        ),
+        "packages/workbench/ui/shell.css": (
+            "layout-only 100dvh root box @supports guard"
+        ),
+        "clients/web/components/sheet.css": (
+            "suppresses native long-press callout on explicit sheet drag handle"
+        ),
+        "packages/workbench/ui/bottombar.css": (
+            "suppresses native long-press callout on nav reorder handles"
+        ),
+        "packages/views/ui/views.css": (
+            "suppresses native long-press callout on draggable view rows"
+        ),
+        "packages/swarm/ui/reactions.css": (
+            "suppresses native long-press callout during reaction press while"
+            " keeping imp-markdown selectable"
+        ),
+    },
+    "webkit-message-handlers": {
+        "clients/mobile/src/host_bridge.ts": (
+            "trusted Zone A <-> native iOS WKWebView impZoneA bridge"
+        ),
+    },
+    "ios-ua-sniff": {
+        "clients/web/core/host/platform.ts": (
+            "canonical shared isIosNavigator/isWebViewNavigator/"
+            "isMobileNavigator helpers and NavigatorUaLike type"
+        ),
+        "clients/web/core/idb.ts": (
+            "leaf-module mobile/iPadOS IndexedDB maxRecords cap (cannot import"
+            " core/host/platform)"
+        ),
+        "clients/web/core/key.ts": (
+            "Apple hardware keyboard modifier display (Cmd vs Ctrl)"
+        ),
+    },
+    "navigator-standalone": {
+        "clients/web/core/host/platform.ts": (
+            "PWA standalone detection for iOS Safari Add-to-Home-Screen Web"
+            " Push requirement"
+        ),
+    },
+    "display-mode-standalone": {
+        "clients/web/core/host/platform.ts": (
+            "PWA display-mode detection for iOS Safari Add-to-Home-Screen Web"
+            " Push requirement"
+        ),
+    },
+    "raw-imp-host-global": {
+        "clients/web/core/host/platform.ts": (
+            "canonical PlatformAdapter binding over window.ImpHost"
+        ),
+        "clients/web/shell/shell_boot.ts": (
+            "pre-boot offline shell handshake before platform.ts loads"
+        ),
+    },
+    "raw-imp-native-intake-global": {
+        "clients/web/components/native_intake.ts": (
+            "shared Share Extension and Quick Actions ImpNativeIntake adapter"
+        ),
+        "packages/workbench/ui/boot.ts": (
+            "lazy boot trigger and early-action queue for ImpNativeIntake"
+        ),
+    },
+    "viewport-scale-cap": {
+        "clients/web/components/shell.ts": (
+            "runtime iOS WebKit-only maximum-scale=1 paired with"
+            " ignoresViewportScaleLimits (never in static HTML)"
+        ),
+    },
+    "platform-kind-ios-branch": {
+        "clients/web/core/host/platform.ts": (
+            "validates inbound window.ImpHost.kind during PlatformAdapter"
+            " construction"
+        ),
+    },
+    "max-1rem-font-floor": {},
+    "legacy-webkit-shim": {},
+}
+
+# Built dist/ outputs permitted for the subset of hooks also enforced on dist/.
+_IOS_DIST_HOOK_ALLOWLIST: dict[str, frozenset[str]] = {
+    "raw-safe-area-inset": frozenset({"clients/web/dist/theme.css"}),
+    "ios-supports-touch-callout": frozenset(),
+    "webkit-message-handlers": frozenset(),
+    "viewport-scale-cap": frozenset({"clients/web/components/dist/shell.js"}),
+    "max-1rem-font-floor": frozenset(),
+    "legacy-webkit-shim": frozenset(),
+}
+
+# (hook_id, extensions, pattern, check_dist, message)
+_IOS_HOOK_RULES: tuple[
+    tuple[str, frozenset[str], re.Pattern[str], bool, str], ...
+] = (
+    (
+        "raw-safe-area-inset",
+        _IOS_TYPOGRAPHY_EXTS,
+        _RAW_SAFE_AREA_RE,
+        True,
+        (
+            "forbidden raw `env(safe-area-inset-*)` outside"
+            " IOS_HOOK_ALLOWLIST (use canonical `var(--imp-inset-*)` tokens)"
+        ),
+    ),
+    (
+        "ios-supports-touch-callout",
+        _IOS_TYPOGRAPHY_EXTS,
+        re.compile(r"@supports\b[^{;]*-webkit-touch-callout", re.I),
+        True,
+        (
+            "unapproved `@supports (-webkit-touch-callout)` iOS fork outside"
+            " IOS_HOOK_ALLOWLIST (keep iOS and PWA layout/styles unified)"
+        ),
+    ),
+    (
+        "webkit-touch-callout",
+        _IOS_TYPOGRAPHY_EXTS,
+        re.compile(r"-webkit-touch-callout", re.I),
+        False,
+        (
+            "unapproved `-webkit-touch-callout` hook outside"
+            " IOS_HOOK_ALLOWLIST (scope strictly to explicit drag/long-press"
+            " handles or <imp-shell>)"
+        ),
+    ),
+    (
+        "webkit-message-handlers",
+        _IOS_SCRIPT_EXTS,
+        re.compile(r"\bmessageHandlers\b"),
+        True,
+        (
+            "unapproved `webkit.messageHandlers` reference outside"
+            " IOS_HOOK_ALLOWLIST (use @imp/core/host/platform or Zone A"
+            " host_bridge.ts)"
+        ),
+    ),
+    (
+        "ios-ua-sniff",
+        _IOS_SCRIPT_EXTS,
+        re.compile(
+            r"\b(?:isIos(?:Navigator)?|isAppleWebKit|isSafari|isWebKit"
+            r"|AppleWebKit|MacIntel|Macintosh)\b"
+            r"|iP\(\?:hone\|ad\|od\)"
+            r"|/[^/\n]*(?:iphone|ipad|ipod|applewebkit)[^/\n]*/[gimsuvy]*"
+            r"|\buserAgent\b|\bmaxTouchPoints\b"
+            r"|\bnavigator\s*(?:\?\.|\.)\s*platform\b",
+            re.I,
+        ),
+        False,
+        (
+            "unapproved iOS/UA sniffing or `userAgent`/`maxTouchPoints` hook"
+            " outside IOS_HOOK_ALLOWLIST (reuse @imp/core/host/platform"
+            " helpers and NavigatorUaLike)"
+        ),
+    ),
+    (
+        "navigator-standalone",
+        _IOS_SCRIPT_EXTS,
+        re.compile(r"(?:\?\.|\.)\s*standalone\b"),
+        False,
+        (
+            "unapproved standalone probe outside IOS_HOOK_ALLOWLIST (reuse"
+            " @imp/core/host/platform)"
+        ),
+    ),
+    (
+        "display-mode-standalone",
+        _IOS_TYPOGRAPHY_EXTS,
+        re.compile(r"display-mode\s*:\s*(?:standalone|minimal-ui|\$)", re.I),
+        False,
+        (
+            "unapproved display-mode standalone/minimal-ui probe outside"
+            " IOS_HOOK_ALLOWLIST (reuse @imp/core/host/platform)"
+        ),
+    ),
+    (
+        "raw-imp-host-global",
+        _IOS_SCRIPT_EXTS,
+        re.compile(r"(?:\?\.|\.)\s*ImpHost\b|\[\s*['\"`]ImpHost['\"`]\s*\]"),
+        False,
+        (
+            "unapproved raw `window.ImpHost` access outside IOS_HOOK_ALLOWLIST"
+            " (use @imp/core/host/platform)"
+        ),
+    ),
+    (
+        "raw-imp-native-intake-global",
+        _IOS_SCRIPT_EXTS,
+        re.compile(r"\bImpNativeIntake\b"),
+        False,
+        (
+            "unapproved raw `ImpNativeIntake` access outside"
+            " IOS_HOOK_ALLOWLIST (use @imp/components/native_intake)"
+        ),
+    ),
+    (
+        "viewport-scale-cap",
+        _IOS_SCRIPT_EXTS,
+        re.compile(r"\b(?:maximum-scale|user-scalable)\b", re.I),
+        True,
+        (
+            "unapproved `maximum-scale`/`user-scalable` viewport cap outside"
+            " IOS_HOOK_ALLOWLIST (keep static HTML uncapped; <imp-shell> owns"
+            " iOS focus-zoom suppression)"
+        ),
+    ),
+    (
+        "platform-kind-ios-branch",
+        _IOS_CODE_EXTS,
+        re.compile(r"\.kind\s*[!=]==?\s*['\"`](?:ios|android)['\"`]"),
+        False,
+        (
+            "unapproved `.kind === 'ios'|'android'` branch outside"
+            " IOS_HOOK_ALLOWLIST (gate on PlatformAdapter.capabilities or"
+            " `kind !== 'web'`)"
+        ),
+    ),
+    (
+        "max-1rem-font-floor",
+        _IOS_TYPOGRAPHY_EXTS,
+        re.compile(
+            r"(?<![-\w])font-size\s*:\s*(?:max|clamp)\("
+            r"[^;{}]*\b(?:1rem|16px)\b",
+            re.I,
+        ),
+        True,
+        (
+            "forbidden `max/clamp(1rem|16px)` font-size floor (max = 0; use"
+            " canonical `var(--imp-fs-*)` tokens — <imp-shell> suppresses iOS"
+            " focus auto-zoom)"
+        ),
+    ),
+    (
+        "legacy-webkit-shim",
+        _IOS_TYPOGRAPHY_EXTS,
+        re.compile(
+            r"-webkit-fill-available"
+            r"|\b(?:webkitAudioContext|webkitConnection|mozConnection)\b"
+            r"|data-imp-glass",
+            re.I,
+        ),
+        True,
+        (
+            "forbidden legacy WebKit/glass shim (max = 0; use standard APIs,"
+            " 100dvh, and canonical opaque PWA surfaces)"
+        ),
+    ),
 )
 
 _IMP_HOST_CONSTANTS_REL = (
@@ -5306,17 +5578,32 @@ def _find_ios_supports_typography_forks(text: str) -> list[tuple[int, str]]:
   return hits
 
 
+def _strip_hook_comments(text: str, suffix: str) -> str:
+  """Strips comments while preserving line numbers for iOS hook scanning."""
+  if suffix in _IOS_CODE_EXTS:
+    return mask_ts(text)[0]
+  cleaned = _CSS_BLOCK_COMMENT_RE.sub(
+      lambda m: "\n" * m.group(0).count("\n"), text
+  )
+  if suffix == ".html":
+    cleaned = _HTML_COMMENT_RE.sub(
+        lambda m: "\n" * m.group(0).count("\n"), cleaned
+    )
+  return cleaned
+
+
 def scan_pwa_layout_locks(
     root: pathlib.Path,
 ) -> tuple[list[tuple[str, str, str]], int]:
-  """Enforces zero host layout/typography forks and zero raw safe-area insets.
+  """Enforces zero host layout/typography forks and the minimal iOS allowlist.
 
-  Scans non-test files (including ``dist/``) under ``clients/web/**`` and
-  ``packages/*/ui/**`` for ``data-imp-host`` and ``dataset.impHost`` (dot,
-  optional-chain, or bracket form), bans typography declarations inside
-  ``@supports (... -webkit-touch-callout ...)`` blocks in
-  ``*.{css,ts,js,html}``, and bans raw ``env(safe-area-inset-*)`` in non-test
-  ``packages/*/ui/**/*.{css,ts,js}``.
+  Scans non-test files (including ``dist/``) under ``clients/web/**``,
+  ``agent/ui/**``, ``packages/**/ui/**``, and ``clients/mobile/src/**`` for
+  ``data-imp-host`` and ``dataset.impHost`` (dot, optional-chain, or bracket
+  form), bans typography declarations inside
+  ``@supports (... -webkit-touch-callout ...)`` blocks, and enforces
+  ``IOS_HOOK_ALLOWLIST`` (exact file -> reason) across every remaining
+  iOS/WebKit/native-host hook and raw ``env(safe-area-inset-*)`` usage.
 
   Args:
     root: Repository root directory to scan.
@@ -5326,13 +5613,22 @@ def scan_pwa_layout_locks(
   """
   findings: list[tuple[str, str, str]] = []
   scanned = 0
-  tops: list[tuple[pathlib.Path, bool]] = [(root / "clients" / "web", False)]
+  tops: list[pathlib.Path] = [
+      root / "clients" / "web",
+      root / "agent" / "ui",
+      root / "clients" / "mobile" / "src",
+  ]
   pkg_root = root / "packages"
   if pkg_root.is_dir():
-    for pkg_ui in sorted(pkg_root.glob("*/ui")):
-      tops.append((pkg_ui, True))
+    for dp_s, dns, _ in os.walk(pkg_root):
+      dns[:] = sorted(
+          d for d in dns if d not in SKIP_DIRS and d not in ("tests", "Tests")
+      )
+      if "ui" in dns:
+        tops.append(pathlib.Path(dp_s) / "ui")
+        dns.remove("ui")
 
-  for top, is_pkg_ui in tops:
+  for top in sorted(tops):
     if not top.is_dir():
       continue
     for dirpath, dirnames, filenames in os.walk(top):
@@ -5340,6 +5636,7 @@ def scan_pwa_layout_locks(
           d for d in dirnames if d not in SKIP_DIRS and d != "tests"
       )
       dp = pathlib.Path(dirpath)
+      in_dist = "dist" in dp.relative_to(top).parts
       for fn in sorted(filenames):
         if ".test." in fn:
           continue
@@ -5381,21 +5678,6 @@ def scan_pwa_layout_locks(
                     " render the canonical PWA layout)"
                 ),
             ))
-        if is_pkg_ui and suffix in _PKG_SAFE_AREA_EXTS and (
-            "safe-area-inset-" in low
-        ):
-          for ms in _RAW_SAFE_AREA_RE.finditer(text):
-            if rel is None:
-              rel = fp.relative_to(root).as_posix()
-            ln = text.count("\n", 0, ms.start()) + 1
-            findings.append((
-                PLATFORM_PARITY_CAT,
-                f"{rel}:{ln}",
-                (
-                    "forbidden raw `env(safe-area-inset-*)` in package UI"
-                    " (max = 0; use canonical `var(--imp-inset-*)` tokens)"
-                ),
-            ))
         if (
             suffix in _IOS_TYPOGRAPHY_EXTS
             and "-webkit-touch-callout" in low
@@ -5415,6 +5697,27 @@ def scan_pwa_layout_locks(
                     " `ignoresViewportScaleLimits`)"
                 ),
             ))
+        if suffix in _IOS_TYPOGRAPHY_EXTS:
+          no_comments: str | None = None
+          for hook_id, exts, pat, check_dist, msg in _IOS_HOOK_RULES:
+            if suffix not in exts or (in_dist and not check_dist):
+              continue
+            if pat.search(text) is None:
+              continue
+            if rel is None:
+              rel = fp.relative_to(root).as_posix()
+            allowed = (
+                _IOS_DIST_HOOK_ALLOWLIST[hook_id]
+                if in_dist
+                else IOS_HOOK_ALLOWLIST[hook_id]
+            )
+            if rel in allowed:
+              continue
+            if no_comments is None:
+              no_comments = _strip_hook_comments(text, suffix)
+            for mk in pat.finditer(no_comments):
+              ln = no_comments.count("\n", 0, mk.start()) + 1
+              findings.append((PLATFORM_PARITY_CAT, f"{rel}:{ln}", msg))
   return findings, scanned
 
 
@@ -6240,9 +6543,9 @@ def scan_ios_purity(
   Forbids ``data-imp-host-kb``, ``data-imp-host-height``,
   ``obscuredContentInsets``, and ``UIResponder.keyboard*`` observers across
   non-test files in ``clients/web/**``, ``packages/**/ui/**``, ``agent/ui/**``,
-  ``clients/mobile/ios/App/**``, and ``clients/mobile/ios/Sources/**``, plus any
-  Swift-to-JS ``--imp-inset-*`` CSS writes/references inside
-  ``clients/mobile/ios/{App,Sources}/**``.
+  ``clients/mobile/src/**``, ``clients/mobile/ios/App/**``, and
+  ``clients/mobile/ios/Sources/**``, plus any Swift-to-JS ``--imp-inset-*`` CSS
+  writes/references inside ``clients/mobile/ios/{App,Sources}/**``.
 
   Args:
     root: Repository root directory to inspect.
@@ -6256,6 +6559,7 @@ def scan_ios_purity(
   web_roots: list[pathlib.Path] = [
       root_res / "clients" / "web",
       root_res / "agent" / "ui",
+      root_res / "clients" / "mobile" / "src",
   ]
   pkgs_dir = root_res / "packages"
   if pkgs_dir.is_dir():

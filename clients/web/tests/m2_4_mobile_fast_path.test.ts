@@ -6,8 +6,8 @@
 //   (initial seed, spoof-token rejection, early-hint Symbol.for('imp.prefetch.hint.v1') handoff,
 //   configurable setter hook across destroy/remount, live mid-session toggles, hot-reload re-push)
 // - Frozen capability-gated platform.constraints adapter in clients/web/core/host/platform.ts
-// - Adaptive backdrop-filter fallback (low-power, reduced-transparency, software-composited,
-//   update: slow, forced-colors, wide bottombar, untouched desktop)
+// - Canonical opaque PWA chrome (zero backdrop-filter / [data-imp-glass] fork,
+//   live data-low-power toggle, forced-colors, wide bottombar, untouched desktop)
 // - <= 32 MiB thumbnail-only blob ceiling (strict LRU, no passive multi-MB originals) & <= 35 MiB heap
 // - Single-RTT GET /api/boot (200 + warm 304 + single-flight reconnect) under 40 ms / 120 ms
 //   tailnet RTT + 4x CPU throttling (Node + live Chromium CDP)
@@ -30,7 +30,6 @@ import type {
   BootResponsePayload,
 } from '../../../packages/workbench/ui/offline_cache.ts';
 import type {
-  MediaQueryListLike,
   RootAttributeTarget,
   TouchEventLike,
   TouchEventName,
@@ -879,7 +878,6 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
       hostWindow: vm1.win,
       globalScope: vm1.win,
       touchTarget: null,
-      matchMedia: null,
       getHeapUsedBytes: () => null,
       getQueuedCount: () => 0,
       isOnline: () => true,
@@ -1125,130 +1123,28 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
     assert.equal(listeners.size, 0);
   });
 
-  it('5. detects software compositors without WebGL boot and enforces clean adaptive backdrop-filter CSS', () => {
-    for (const sw of [
-      'ANGLE (Vulkan 1.3.0 (SwiftShader Device))',
-      'llvmpipe (LLVM 17.0.6, 256 bits)',
-      'softpipe',
-      'Microsoft Basic Render Driver',
-      'Mesa Offscreen',
-      'Apple Software Renderer',
-      'Software WebGL',
-    ]) {
-      assert.equal(warmMod.isSoftwareCompositorRenderer(sw), true, sw);
-    }
-    for (const hw of [
-      'Apple GPU',
-      'Apple M3 Pro',
-      'NVIDIA GeForce RTX 4090',
-      'Intel Iris Xe Graphics',
-      '',
-      null,
-      undefined,
-    ]) {
-      assert.equal(warmMod.isSoftwareCompositorRenderer(hw), false, String(hw));
-    }
-
-    let probeCalls = 0;
-    assert.equal(
-      warmMod.detectSoftwareCompositor({
-        softwareCompositor: false,
-        matchMedia: () => ({matches: true}),
-        probeRenderer: () => {
-          probeCalls += 1;
-          return 'llvmpipe';
-        },
-      }),
-      false,
-    );
-    assert.equal(probeCalls, 0);
-    assert.equal(
-      warmMod.detectSoftwareCompositor({
-        matchMedia: (q) => ({matches: q === '(update: slow)'}),
-      }),
-      true,
-    );
-    assert.equal(
-      warmMod.detectSoftwareCompositor({
-        matchMedia: () => ({matches: false}),
-        probeRenderer: () => 'SwiftShader',
-      }),
-      true,
-    );
+  it('5. keeps base.css/boot.css free of backdrop-filter and dead [data-imp-glass] blur helpers', () => {
+    assert.equal('applyAdaptiveBlurAttrs' in warmMod, false);
+    assert.equal('detectSoftwareCompositor' in warmMod, false);
+    assert.equal('isSoftwareCompositorRenderer' in warmMod, false);
 
     const root = createFakeRoot();
-    warmMod.applyAdaptiveBlurAttrs(root, {
-      lowPower: true,
-      softwareCompositor: true,
-      reducedTransparency: true,
-    });
+    const scope: Record<symbol, unknown> = {};
+    warmMod.publishHostConstraintHint({lowPower: true, lowData: false}, {rootElement: root, globalScope: scope});
     assert.equal(root.getAttribute('data-low-power'), 'true');
-    assert.equal(root.getAttribute('data-compositor'), 'software');
-    assert.equal(root.getAttribute('data-reduced-transparency'), 'true');
-    warmMod.applyAdaptiveBlurAttrs(root, {softwareCompositor: false});
+    assert.equal(root.getAttribute('data-low-data'), null);
     assert.equal(root.getAttribute('data-compositor'), null);
-    assert.equal(root.getAttribute('data-low-power'), 'true');
+    assert.equal(root.getAttribute('data-reduced-transparency'), null);
+    warmMod.publishHostConstraintHint({lowPower: false, lowData: true}, {rootElement: root, globalScope: scope});
+    assert.equal(root.getAttribute('data-low-power'), null);
+    assert.equal(root.getAttribute('data-low-data'), 'true');
 
-    // Dynamic (update: slow) listener in attachNativePlatformBridge.
-    const vmEnv = runBootstrapInVm();
-    const platform = platformMod.createPlatformAdapter({
-      host: vmEnv.win['ImpHost'],
-      window: vmEnv.win as unknown as Window,
-      document: vmEnv.doc as unknown as Document,
-    });
-    let slowMatches = false;
-    const mqListeners = new Set<() => void>();
-    const mq: MediaQueryListLike = {
-      get matches() {
-        return slowMatches;
-      },
-      addEventListener: (_t, fn) => mqListeners.add(fn),
-      removeEventListener: (_t, fn) => mqListeners.delete(fn),
-    };
-    const bridge = warmMod.attachNativePlatformBridge({
-      platform,
-      warmer: makeNoopWarmer([]),
-      rootElement: vmEnv.root,
-      hostWindow: vmEnv.win,
-      globalScope: vmEnv.win,
-      touchTarget: null,
-      matchMedia: () => mq,
-      getHeapUsedBytes: () => null,
-      getQueuedCount: () => 0,
-      isOnline: () => true,
-      onNetworkState: () => {},
-      onReopenSse: () => {},
-      onDrainOutbox: () => {},
-      onResumeWarm: () => {},
-      onDeepLink: () => {},
-    });
-    assert.equal(vmEnv.root.getAttribute('data-compositor'), null);
-    slowMatches = true;
-    for (const fn of mqListeners) fn();
-    assert.equal(vmEnv.root.getAttribute('data-compositor'), 'software');
-    slowMatches = false;
-    for (const fn of mqListeners) fn();
-    assert.equal(vmEnv.root.getAttribute('data-compositor'), null);
-    bridge.dispose();
-    assert.equal(mqListeners.size, 0);
-
-    // Static CSS gate on ui/theme/base.css and packed clients/web/dist/boot.css.
+    // Static CSS gate on clients/web/theme/base.css and packed clients/web/dist/boot.css.
     const baseCss = readFileSync(resolve(REPO_ROOT, 'clients/web/theme/base.css'), 'utf8');
-    const widgetsIdx = baseCss.indexOf('@layer widgets {');
-    assert.ok(widgetsIdx >= 0, 'base.css must contain @layer widgets fallback');
-    const block = baseCss.slice(widgetsIdx);
-    assert.doesNotMatch(block, /!important/);
-    assert.doesNotMatch(baseCss, /(?<![-\w])(?:-webkit-)?backdrop-filter\s*:(?!\s*none\b)/);
     const bootCss = readFileSync(resolve(REPO_ROOT, 'clients/web/dist/boot.css'), 'utf8');
-    for (const needle of [
-      'data-low-power',
-      'data-compositor',
-      'data-reduced-transparency',
-      'prefers-reduced-transparency',
-      'update:slow',
-    ]) {
-      const normalized = bootCss.replace(/\s+/g, '');
-      assert.ok(normalized.includes(needle), `boot.css missing ${needle}`);
+    for (const [label, css] of [['base.css', baseCss], ['boot.css', bootCss]] as const) {
+      assert.doesNotMatch(css, /(?<![-\w])(?:-webkit-)?backdrop-filter\s*:/, `${label} must omit backdrop-filter`);
+      assert.doesNotMatch(css, /data-imp-glass|data-compositor|data-reduced-transparency/, `${label} must omit dead glass fallback`);
     }
   });
 
@@ -1527,7 +1423,7 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
   });
 
   it(
-    '8. live Chromium CDP: adaptive backdrop-filter, real TouchEvent slop, hot-reload, 1-RTT /api/boot @ 40/120 ms + 4x CPU, <= 35 MiB heap',
+    '8. live Chromium CDP: opaque PWA chrome, real TouchEvent slop, hot-reload, 1-RTT /api/boot @ 40/120 ms + 4x CPU, <= 35 MiB heap',
     {skip: !CHROME_BIN && !REQUIRE_CDP},
     async (t) => {
       assert.ok(CHROME_BIN, 'IMP_REQUIRE_CDP=1 requires a Chromium binary');
@@ -1553,11 +1449,6 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
   <link rel="stylesheet" href="/packages/workbench/ui/bottombar.css">
   <style>
     @layer widgets {
-      .glass-probe {
-        background: color-mix(in oklab, var(--imp-surface-1) 50%, transparent);
-        -webkit-backdrop-filter: blur(8px);
-        backdrop-filter: blur(8px);
-      }
       #surface-ref { background: var(--imp-surface-1); }
     }
   </style>
@@ -1567,7 +1458,7 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
   <div id="surface-ref"></div>
   <div id="shell" data-widget="workbench.shell" data-has-rail-start="true">
     <header id="pane-topbar">Top</header>
-    <main><button id="row-btn" type="button">Row</button><div id="glass" class="glass-probe" data-imp-glass>Glass</div></main>
+    <main><button id="row-btn" type="button">Row</button></main>
     <footer id="pane-bottombar">Bottom</footer>
   </div>
 </body>
@@ -1750,8 +1641,6 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
             tbBg: string;
             bbBf: string;
             bbBg: string;
-            glBf: string;
-            glBg: string;
             lowPowerAttr: string | null;
           }>(`
             const cs = (id) => getComputedStyle(document.getElementById(id));
@@ -1761,22 +1650,19 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
               tbBg: cs('pane-topbar').backgroundColor,
               bbBf: cs('pane-bottombar').backdropFilter,
               bbBg: cs('pane-bottombar').backgroundColor,
-              glBf: cs('glass').backdropFilter,
-              glBg: cs('glass').backgroundColor,
               lowPowerAttr: document.documentElement.getAttribute('data-low-power'),
             };
           `);
 
-        // Normal iOS 443x862: canonical opaque PWA chrome (no frosted fork); [data-imp-glass] still blurs.
+        // Normal iOS 443x862: canonical opaque PWA chrome (no frosted fork).
         const normal = await readChrome();
         assert.equal(normal.tbBf, 'none');
         assert.equal(normal.bbBf, 'none');
-        assert.match(normal.glBf, /blur\(/);
         assert.notEqual(normal.refBg, 'rgba(0, 0, 0, 0)');
         assert.equal(normal.tbBg, normal.refBg);
         assert.equal(normal.bbBg, normal.refBg);
 
-        // Live native Low Power Mode toggle -> [data-imp-glass] blur stripped + opaque --imp-surface-1.
+        // Live native Low Power Mode toggle updates data-low-power while chrome stays opaque.
         await evalAsync(`
           window.dispatchEvent(new CustomEvent(${JSON.stringify(ch)}, {
             detail: { token: ${JSON.stringify(tok)}, kind: 'constraints', payload: { lowData: false, lowPower: true } },
@@ -1786,48 +1672,16 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
         assert.equal(lowPower.lowPowerAttr, 'true');
         assert.equal(lowPower.tbBf, 'none');
         assert.equal(lowPower.bbBf, 'none');
-        assert.equal(lowPower.glBf, 'none');
         assert.equal(lowPower.tbBg, lowPower.refBg);
         assert.equal(lowPower.bbBg, lowPower.refBg);
-        assert.equal(lowPower.glBg, lowPower.refBg);
 
-        // Restore via native event -> [data-imp-glass] blur returns; explicit data-low-power="false" keeps blur.
+        // Restore via native event clears data-low-power.
         await evalAsync(`
           window.dispatchEvent(new CustomEvent(${JSON.stringify(ch)}, {
             detail: { token: ${JSON.stringify(tok)}, kind: 'constraints', payload: { lowData: false, lowPower: false } },
           }));
         `);
-        assert.match((await readChrome()).glBf, /blur\(/);
-        await evalAsync(`document.documentElement.setAttribute('data-low-power', 'false');`);
-        assert.match((await readChrome()).glBf, /blur\(/);
-        await evalAsync(`document.documentElement.removeAttribute('data-low-power');`);
-
-        // Software compositor & reduced-transparency attributes.
-        for (const [attr, val] of [
-          ['data-compositor', 'software'],
-          ['data-reduced-transparency', 'true'],
-        ] as const) {
-          await evalAsync(`document.documentElement.setAttribute(${JSON.stringify(attr)}, ${JSON.stringify(val)});`);
-          const s = await readChrome();
-          assert.equal(s.tbBf, 'none', attr);
-          assert.equal(s.bbBf, 'none', attr);
-          assert.equal(s.glBf, 'none', attr);
-          assert.equal(s.tbBg, s.refBg, attr);
-          assert.equal(s.bbBg, s.refBg, attr);
-          assert.equal(s.glBg, s.refBg, attr);
-          await evalAsync(`document.documentElement.removeAttribute(${JSON.stringify(attr)});`);
-        }
-
-        // prefers-reduced-transparency: reduce media feature.
-        await cdp.send('Emulation.setEmulatedMedia', {
-          features: [{name: 'prefers-reduced-transparency', value: 'reduce'}],
-        });
-        const prt = await readChrome();
-        assert.equal(prt.tbBf, 'none');
-        assert.equal(prt.bbBf, 'none');
-        assert.equal(prt.glBf, 'none');
-        assert.equal(prt.tbBg, prt.refBg);
-        assert.equal(prt.glBg, prt.refBg);
+        assert.equal((await readChrome()).lowPowerAttr, null);
 
         // forced-colors: active preserves system Canvas/CanvasText (not clobbered by low-power rule).
         await cdp.send('Emulation.setEmulatedMedia', {

@@ -127,7 +127,7 @@ const AUDIT_EXPR = `(() => {
   const cs = getComputedStyle(de);
   const root = document.getElementById('imp-root');
   let overflowPx = Math.max(0, de.scrollWidth - de.clientWidth, document.body.scrollWidth - de.clientWidth);
-  for (const box of document.querySelectorAll('.imp-za-shell, .imp-za-topbar, .imp-za-scroll, .imp-za-bottombar, .imp-za-dock')) {
+  for (const box of document.querySelectorAll('.imp-za-shell, .imp-za-topbar, .imp-za-scroll, .imp-za-dock')) {
     const r = box.getBoundingClientRect();
     if (r.width === 0) continue;
     overflowPx = Math.max(overflowPx, box.scrollWidth - box.clientWidth);
@@ -1571,33 +1571,56 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
       await applyInsets(vp.insetTop, vp.insetBottom, 0);
       await settle();
 
-      // 1. Legacy OTA path (no data-imp-host-kb): resize-before-kb and kb-before-resize must never double-shrink.
+      // 1. Canonical <imp-shell> parity: 44px topbar, partial-kb bottombar inset subtraction,
+      // and resizes-content keyboard shrink/dismiss with zero Zone A --imp-inset-kb tracker.
+      const shellParity = await cdp.eval<{ tbInnerH: number; bbPbPartial: number; hasRail: boolean; overscroll: string }>(`(() => {
+        const docEl = document.documentElement;
+        const sh = document.querySelector('.imp-za-shell');
+        const bb = document.querySelector('.imp-za-shell > [data-slot="bottombar"]');
+        const prevHidden = bb.hidden;
+        bb.hidden = false;
+        docEl.style.setProperty('--imp-inset-kb', '20px');
+        sh.measure();
+        const bbPbPartial = Math.round(parseFloat(getComputedStyle(bb).paddingBottom) || 0);
+        docEl.style.setProperty('--imp-inset-kb', '0px');
+        sh.measure();
+        bb.hidden = prevHidden;
+        return {
+          tbInnerH: Math.round(document.querySelector('.imp-za-topbar').getBoundingClientRect().height),
+          bbPbPartial,
+          hasRail: Boolean(document.querySelector('.imp-za-shell > [data-slot="rail"]')),
+          overscroll: getComputedStyle(docEl).overscrollBehaviorY,
+        };
+      })()`);
+      assert.equal(shellParity.tbInnerH, 44, `Zone A topbar matches canonical 44px PWA topbar @ ${vp.width}`);
+      assert.equal(shellParity.bbPbPartial, Math.max(0, vp.insetBottom - 20), `Zone A bottombar inherits <imp-shell> partial-kb subtraction @ ${vp.width}`);
+      assert.equal(shellParity.hasRail, false, `Zone A omits dead [data-slot="rail"] @ ${vp.width}`);
+      assert.equal(shellParity.overscroll, 'contain', `Zone A matches PWA overscroll-behavior: contain @ ${vp.width}`);
+
       await cdp.eval(`document.querySelector('[data-testid="server-url-input"] input').focus()`);
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: vp.width, height: vp.height - kb, deviceScaleFactor: 2, mobile: true });
-      await applyInsets(vp.insetTop, vp.insetBottom, kb);
       await settle();
-      const legacyUrl = await readFormState();
-      assert.equal(legacyUrl.view, 'onboarding');
-      assert.equal(legacyUrl.openDialogs, 0);
-      assert.equal(legacyUrl.shPb, 0, `legacy resize-before-kb double-shrank @ ${vp.width}: ${JSON.stringify(legacyUrl)}`);
-      assert.ok(legacyUrl.mainH >= vp.height - kb - legacyUrl.tbH - 2, `legacy main collapsed @ ${vp.width}: ${JSON.stringify(legacyUrl)}`);
-      assert.equal(legacyUrl.kbOpen, true, `shell should stay data-kb-open @ ${vp.width}`);
-      assert.equal(legacyUrl.scTop, 0, `tapping already-visible Server URL must not jump scroll @ ${vp.width}`);
-      assert.equal(legacyUrl.activeFs, '14px', `Zone A input must match canonical PWA --imp-fs-base (14px) @ ${vp.width}`);
+      const shrunkUrl = await readFormState();
+      assert.equal(shrunkUrl.view, 'onboarding');
+      assert.equal(shrunkUrl.openDialogs, 0);
+      assert.equal(shrunkUrl.shPb, 0, `resizes-content shrink must not add padding @ ${vp.width}: ${JSON.stringify(shrunkUrl)}`);
+      assert.ok(shrunkUrl.mainH >= vp.height - kb - shrunkUrl.tbH - 2, `resizes-content main collapsed @ ${vp.width}: ${JSON.stringify(shrunkUrl)}`);
+      assert.equal(shrunkUrl.kbOpen, true, `shell should stay data-kb-open @ ${vp.width}`);
+      assert.equal(shrunkUrl.scTop, 0, `tapping already-visible Server URL must not jump scroll @ ${vp.width}`);
+      assert.equal(shrunkUrl.activeFs, '14px', `Zone A input must match canonical PWA --imp-fs-base (14px) @ ${vp.width}`);
       assert.doesNotMatch(
         await cdp.eval<string>(`document.querySelector('meta[name="viewport"]')?.getAttribute('content') ?? ''`),
         /maximum-scale/i,
         `non-iOS Chromium viewport must stay uncapped @ ${vp.width}`,
       );
 
-      // Dismiss with host writing 0px BEFORE viewport restores: must not resurrect 336px padding.
-      await applyInsets(vp.insetTop, vp.insetBottom, 0);
+      // Dismiss restores viewport cleanly with zero lingering padding or data-kb-open.
       await cdp.eval(`document.activeElement?.blur()`);
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: vp.width, height: vp.height, deviceScaleFactor: 2, mobile: true });
       await settle();
-      const legacyDismiss = await readFormState();
-      assert.equal(legacyDismiss.shPb, 0, `legacy dismiss resurrected padding @ ${vp.width}: ${JSON.stringify(legacyDismiss)}`);
-      assert.equal(legacyDismiss.kbOpen, false);
+      const dismissed = await readFormState();
+      assert.equal(dismissed.shPb, 0, `dismiss left padding @ ${vp.width}: ${JSON.stringify(dismissed)}`);
+      assert.equal(dismissed.kbOpen, false);
 
       // 2. Thin-PWA path: zero native inset JS injection; CSS safe-area insets stay constant
       // and <imp-shell> owns keyboard sizing via visualViewport + 100dvh.

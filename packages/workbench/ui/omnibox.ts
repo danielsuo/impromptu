@@ -2,7 +2,7 @@
 import { type Dispatcher, mintClientOpId } from '@imp/core/dispatch';
 import { resolveSafeWorkRect } from '@imp/core/floating';
 import { announce, attachRovingFocus, isEditableElement } from '@imp/core/focus';
-import { isMobileNavigator } from '@imp/core/host/platform';
+import { isMobileNavigator, type NavigatorUaLike } from '@imp/core/host/platform';
 import { extractMentions, isValidSourceView, parseOptionalSourceView, recoverFilterFocus } from '@imp/components/omnibox_search';
 import type { KeyEngine } from '@imp/core/key';
 import { tierDurationMs } from '@imp/core/motion';
@@ -5421,10 +5421,7 @@ export function mergeRecentAttachments(
 /** Minimal view shape inspected by `shouldUseMobileCapture`. */
 export interface CaptureViewLike {
   readonly matchMedia?: (query: string) => { readonly matches: boolean };
-  readonly navigator?: {
-    readonly userAgent?: string;
-    readonly maxTouchPoints?: number;
-  };
+  readonly navigator?: NavigatorUaLike;
 }
 
 /** Returns `true` on mobile/tablet touch devices where `capture="environment"` should be set. */

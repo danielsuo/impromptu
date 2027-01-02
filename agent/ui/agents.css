@@ -1,23 +1,4 @@
 @layer widgets {
-  html[data-imp-host='ios'] [data-slot='main'] imp-agents-view {
-    padding-block-start: 0;
-    > .ag-scroll {
-      --_sticky-base: var(--imp-reserve-top, 0px);
-      scroll-padding-block-start: calc(var(--imp-reserve-top, 0px) + var(--_sticky-stack-h, 0px) + var(--imp-space-1));
-    }
-    > .ag-scroll .imp-section-sticky-head[data-imp-sticky-stuck='true'][data-imp-sticky-level='1']:not([data-imp-sticky-trail])::before,
-    > .ag-scroll .imp-section-sticky-head[data-imp-sticky-stuck='true'][data-imp-sticky-level='1'][data-imp-sticky-trail]::after {
-      content: '';
-      position: absolute;
-      inset-block-end: 100%;
-      inset-inline: calc(-1 * var(--imp-space-5));
-      block-size: var(--imp-reserve-top, 0px);
-      background-color: var(--_sticky-bg, var(--imp-surface-1));
-      pointer-events: none;
-    }
-    .ag-wrap { padding-block-start: calc(var(--imp-space-5) + var(--imp-reserve-top, 0px)); }
-  }
-
   @scope (imp-agents-view) {
     :scope {
       display: flex;

@@ -300,5 +300,38 @@ p.write_text(p.read_text().replace(".systemFont(ofSize: 13, weight: .medium)", "
 PY
 assert_fails_with "rejects RootViewController banner font drifting from --_scale-fs-sm" "${FX}" "uiBundleBannerLabel font size (16pt)"
 
+FX="$(make_fixture)"
+"${PYTHON_BIN}" - "${FX}" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1]) / "clients/mobile/src/zone_a.css"
+p.write_text(p.read_text() + "\n.imp-za-bad { padding-top: env(safe-area-inset-top, 0px); }\n")
+PY
+assert_fails_with "rejects raw env(safe-area-inset-*) in zone_a.css" "${FX}" "env(safe-area-inset-*)"
+
+FX="$(make_fixture)"
+"${PYTHON_BIN}" - "${FX}" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1]) / "clients/mobile/src/zone_a.css"
+p.write_text(p.read_text().replace("overscroll-behavior: contain;", "overscroll-behavior: none;", 1))
+PY
+assert_fails_with "rejects overscroll-behavior: none in zone_a.css" "${FX}" "overscroll-behavior: none"
+
+FX="$(make_fixture)"
+"${PYTHON_BIN}" - "${FX}" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1]) / "clients/web/theme/base.css"
+p.write_text(p.read_text() + "\n@supports (-webkit-touch-callout: none) { :root { --imp-font-sans: system-ui; --imp-lh-base: 1.8; } }\n")
+PY
+assert_fails_with "rejects --imp-font-* override inside iOS @supports" "${FX}" 'iOS-only `--imp-font-sans` override'
+assert_fails_with "rejects --imp-lh-* override inside iOS @supports" "${FX}" 'iOS-only `--imp-lh-base` override'
+
+FX="$(make_fixture)"
+"${PYTHON_BIN}" - "${FX}" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1]) / "clients/mobile/src/zone_a.css"
+p.write_text(p.read_text() + "\n@supports (-webkit-touch-callout: none) { .imp-za-bad { display: block; } }\n")
+PY
+assert_fails_with "rejects @supports (-webkit-touch-callout) in zone_a.css" "${FX}" 'unapproved `@supports (-webkit-touch-callout)` fork'
+
 printf '=== [theme_parity_test] %d passed, %d failed ===\n' "${PASS}" "${FAIL}"
 [[ "${FAIL}" -eq 0 ]]

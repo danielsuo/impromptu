@@ -3,7 +3,7 @@
 
 import { createImpClient, type ImpClient } from '@imp/core/host/client';
 import type { ConnectionState, WireDomainRevDelta } from '@imp/core/host/store';
-import { createPlatformAdapter, isMobileNavigator } from '@imp/core/host/platform';
+import { createPlatformAdapter, isMobileNavigator, type NavigatorUaLike } from '@imp/core/host/platform';
 import type {
   BootSnapshot,
   CachedBlobRecord,
@@ -205,29 +205,23 @@ const isQuotaError = (err: unknown): boolean =>
   (err instanceof Error || isObj(err)) && isStr((err as { name?: unknown }).name)
   && /quota/i.test((err as { name: string }).name);
 
-export interface MobileBlobBudgetNavigatorLike {
-  readonly userAgent?: string;
-  readonly maxTouchPoints?: number;
-  readonly userAgentData?: { readonly mobile?: boolean };
-}
-
 export interface MobileBlobBudgetWindowLike {
   readonly top?: unknown;
   readonly matchMedia?: (query: string) => { readonly matches: boolean };
-  readonly navigator?: MobileBlobBudgetNavigatorLike;
+  readonly navigator?: NavigatorUaLike;
 }
 
 export interface MobileBlobBudgetEnv {
   readonly host?: unknown;
   readonly window?: MobileBlobBudgetWindowLike | null;
-  readonly navigator?: MobileBlobBudgetNavigatorLike | null;
+  readonly navigator?: NavigatorUaLike | null;
 }
 
 /** Returns `true` for native mobile `PlatformAdapter` shells and mobile/tablet browser environments. */
 export function isMobileBlobEnvironment(env: MobileBlobBudgetEnv = {}): boolean {
   const hasWin = 'window' in env, w = hasWin ? (env.window ?? null) : ((globalThis as { readonly window?: MobileBlobBudgetWindowLike }).window ?? null);
   if (createPlatformAdapter('host' in env ? { host: env.host, window: null, document: null, navigator: null } : { window: isObj(w) ? (w as unknown as Window) : null, document: null, navigator: null }).kind !== 'web') return true;
-  const nav = 'navigator' in env ? (env.navigator ?? null) : (w?.navigator ?? (hasWin ? null : ((globalThis as { readonly navigator?: MobileBlobBudgetNavigatorLike }).navigator ?? null)));
+  const nav = 'navigator' in env ? (env.navigator ?? null) : (w?.navigator ?? (hasWin ? null : ((globalThis as { readonly navigator?: NavigatorUaLike }).navigator ?? null)));
   if (isMobileNavigator(nav)) return true;
   try { return w?.matchMedia?.('(pointer: coarse)').matches === true; } catch { return false; }
 }

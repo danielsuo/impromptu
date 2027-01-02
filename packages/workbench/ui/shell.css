@@ -624,10 +624,6 @@
     .imp-wb-approval-amend-summary {
       align-content: center;
     }
-
-    .imp-wb-approval-amend-input {
-      font-size: max(1rem, var(--imp-fs-sm));
-    }
   }
 
   /* Live sandboxed ui_construct surface. */

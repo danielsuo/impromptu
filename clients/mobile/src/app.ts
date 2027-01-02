@@ -68,7 +68,6 @@ import {
 } from './discovery.js';
 import {
   ZONE_A_BRIDGE_VERSION,
-  createZoneAKeyboardInsetTracker,
   parseNonNegativePx,
 } from './host_bridge';
 import { formatShortCodeInput, isPairingUriCandidate } from './pairing';
@@ -132,7 +131,6 @@ interface BreadcrumbItem {
 interface ViewFrame {
   readonly topbar: HTMLElement;
   readonly main: readonly HTMLElement[];
-  readonly rail?: HTMLElement | null;
   readonly bottombar?: HTMLElement | null;
 }
 
@@ -511,10 +509,6 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
   const topbarSlot = el(doc, 'header', 'imp-za-topbar-slot');
   topbarSlot.dataset['slot'] = 'topbar';
 
-  const railSlot = el(doc, 'aside', 'imp-za-rail-slot');
-  railSlot.dataset['slot'] = 'rail';
-  railSlot.hidden = true;
-
   const mainSlot = el(doc, 'main', 'imp-za-main-slot');
   mainSlot.dataset['slot'] = 'main';
 
@@ -522,7 +516,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
   bottombarSlot.dataset['slot'] = 'bottombar';
   bottombarSlot.hidden = true;
 
-  shell.append(topbarSlot, railSlot, mainSlot, bottombarSlot);
+  shell.append(topbarSlot, mainSlot, bottombarSlot);
   const overlayHost = el(doc, 'div', 'imp-za-overlays');
   root.replaceChildren(shell, overlayHost);
   // Prevent modal/menu close focus-restore from jumping into an editable input (e.g. Server URL)
@@ -2175,13 +2169,6 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     }
 
     topbarSlot.replaceChildren(frame.topbar);
-    if (frame.rail) {
-      railSlot.hidden = false;
-      railSlot.replaceChildren(frame.rail);
-    } else {
-      railSlot.hidden = true;
-      railSlot.replaceChildren();
-    }
     mainSlot.replaceChildren(...frame.main);
     if (frame.bottombar) {
       bottombarSlot.hidden = false;
@@ -2224,48 +2211,10 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     { signal: ac.signal },
   );
 
-  // Deduplicate native --imp-inset-kb against interactive-widget=resizes-content layout shrink
-  // (before <imp-shell>'s bubble resize listener, avoiding even a 1-frame collapse) and keep the
-  // outer pinned viewport at (0, 0) while unzoomed.
-  // No-op on v0.0.2672+ iOS hosts; kept solely for pre-v0.0.2672 TestFlight builds receiving Zone A via OTA.
-  const kbTracker = createZoneAKeyboardInsetTracker();
-  let kbMo: MutationObserver | null = null;
-  const syncKeyboardInset = (): boolean => {
-    const docEl = doc.documentElement;
-    if (!win || !docEl || ac.signal.aborted) return false;
-    const vh = win.innerHeight || docEl.clientHeight || 0;
-    const rootH = root.getBoundingClientRect().height;
-    const layoutHeight = rootH > 0 && vh > 0 ? Math.min(vh, rootH) : (vh || rootH);
-    const next = kbTracker.step({
-      viewportWidth: win.innerWidth,
-      layoutHeight,
-      zoomScale: win.visualViewport?.scale ?? null,
-      editableFocused: isEditableElement(doc.activeElement),
-      inlineInsetKb: docEl.style.getPropertyValue('--imp-inset-kb'),
-      hostKbAttr: docEl.getAttribute('data-imp-host-kb'),
-      hostHeightAttr: docEl.getAttribute('data-imp-host-height'),
-    });
-    const changed = next !== null;
-    if (changed) {
-      docEl.style.setProperty('--imp-inset-kb', next);
-      kbMo?.takeRecords();
-      if (typeof shell.measure === 'function') shell.measure();
-    }
-    resetWindowScroll();
-    return changed;
-  };
-  win?.addEventListener('resize', syncKeyboardInset, { capture: true, passive: true, signal: ac.signal });
-  win?.addEventListener('orientationchange', syncKeyboardInset, { capture: true, passive: true, signal: ac.signal });
+  // Keep the outer pinned viewport at (0, 0) while unzoomed; <imp-shell> owns keyboard sizing.
+  win?.addEventListener('resize', resetWindowScroll, { passive: true, signal: ac.signal });
+  win?.addEventListener('orientationchange', resetWindowScroll, { passive: true, signal: ac.signal });
   win?.addEventListener('scroll', resetWindowScroll, { passive: true, signal: ac.signal });
-  const MutObs = win?.MutationObserver ?? (typeof MutationObserver === 'function' ? MutationObserver : null);
-  if (MutObs && doc.documentElement) {
-    kbMo = new MutObs(syncKeyboardInset);
-    kbMo.observe(doc.documentElement, {
-      attributes: true,
-      attributeFilter: ['style', 'data-imp-host-kb', 'data-imp-host-height'],
-    });
-    ac.signal.addEventListener('abort', () => kbMo?.disconnect(), { once: true });
-  }
   mainSlot.addEventListener(
     'focusin',
     (ev) => {
@@ -2279,10 +2228,8 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
   const ResizeObs = win?.ResizeObserver ?? (typeof ResizeObserver === 'function' ? ResizeObserver : null);
   const mainResizeObs = ResizeObs
     ? new ResizeObs((entries) => {
-        const changed = syncKeyboardInset();
-        const nextH = changed
-          ? mainSlot.getBoundingClientRect().height
-          : (entries[0]?.contentRect.height ?? mainSlot.getBoundingClientRect().height);
+        resetWindowScroll();
+        const nextH = entries[0]?.contentRect.height ?? mainSlot.getBoundingClientRect().height;
         if (lastMainHeight > 0 && nextH > 0 && nextH < lastMainHeight - 1) {
           revealFocusedInScroll();
         }
@@ -2296,7 +2243,6 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
 
   const unsub = controller.subscribe(render);
   render(controller.state);
-  syncKeyboardInset();
 
   return () => {
     unsub();

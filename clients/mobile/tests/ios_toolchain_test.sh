@@ -3680,7 +3680,7 @@ assert _vm_sum.get("active") and not _vm_hits, (
 
 app_ts = (root / "clients/mobile/src/app.ts").read_text(encoding="utf-8")
 assert "scrollIntoView(" not in app_ts, "Zone A must scroll only .imp-za-scroll instead of calling scrollIntoView()"
-assert "createZoneAKeyboardInsetTracker" in app_ts
+assert "createZoneAKeyboardInsetTracker" not in app_ts, "Zone A must delegate keyboard sizing to <imp-shell>"
 
 scanner = (ios_app / "QRScannerViewController.swift").read_text(encoding="utf-8")
 server_url = (root / "clients/mobile/ios/Sources/ImpromptuIOSCore/ServerURL.swift").read_text(encoding="utf-8")

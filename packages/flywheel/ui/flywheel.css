@@ -2866,7 +2866,7 @@
     }
 
     .fw-search {
-      font-size: max(1rem, var(--imp-fs-base));
+      font-size: var(--imp-fs-base);
     }
 
     .fw-row-actions {

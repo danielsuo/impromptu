@@ -485,6 +485,161 @@ class PlatformContractParityTest(unittest.TestCase):
         findings,
     )
 
+  def test_rejects_unapproved_ios_hooks_and_new_roots(self) -> None:
+    cases = [
+        (
+            "agent/ui/agents.css",
+            "html[data-imp-host='ios'] .x { padding: 0; }\n",
+            "data-imp-host",
+        ),
+        (
+            "clients/mobile/src/zone_a.css",
+            ".x { padding-top: env(safe-area-inset-top, 0px); }\n",
+            "env(safe-area-inset-*)",
+        ),
+        (
+            "clients/mobile/src/app.ts",
+            "const kb = el.getAttribute('data-imp-host-kb');\n",
+            "data-imp-host",
+        ),
+        (
+            "packages/demo/ui/a.css",
+            ".x { font-size: max(1rem, var(--imp-fs-sm)); }\n",
+            "max/clamp(1rem|16px)",
+        ),
+        (
+            "packages/demo/ui/b.css",
+            "[data-imp-glass] { background: var(--imp-surface-1); }\n",
+            "legacy WebKit/glass shim",
+        ),
+        (
+            "packages/demo/ui/c.css",
+            ".x { -webkit-touch-callout: none; }\n",
+            "-webkit-touch-callout",
+        ),
+        (
+            "packages/demo/ui/d.ts",
+            "const ok = /iPhone|iPad/.test(navigator.userAgent);\n",
+            "IOS_HOOK_ALLOWLIST",
+        ),
+        (
+            "packages/demo/ui/e.ts",
+            "const C = (window as any).webkitAudioContext;\n",
+            "legacy WebKit/glass shim",
+        ),
+        (
+            "packages/demo/ui/f.ts",
+            "const m = 'width=device-width, maximum-scale=1';\n",
+            "maximum-scale",
+        ),
+        (
+            "packages/demo/ui/g.css",
+            "@supports (-webkit-touch-callout: none) { .x { color: red; } }\n",
+            "-webkit-touch-callout",
+        ),
+        (
+            "packages/demo/ui/h.css",
+            ".x { height: -webkit-fill-available; }\n",
+            "legacy WebKit/glass shim",
+        ),
+        (
+            "packages/demo/ui/i.ts",
+            "const s = (navigator as any).standalone;\n",
+            "standalone",
+        ),
+        (
+            "packages/demo/ui/i2.css",
+            "@media (display-mode: standalone) { .x { padding: 0; } }\n",
+            "display-mode",
+        ),
+        (
+            "packages/demo/ui/j.ts",
+            "const h = (window as any).ImpHost;\n",
+            "window.ImpHost",
+        ),
+        (
+            "packages/demo/ui/k.ts",
+            "const n = (window as any).ImpNativeIntake;\n",
+            "ImpNativeIntake",
+        ),
+        (
+            "packages/demo/ui/l.ts",
+            "const m = (window as any).webkit.messageHandlers.foo;\n",
+            "messageHandlers",
+        ),
+        (
+            "packages/demo/ui/m.ts",
+            "if (platform.kind === 'ios') {}\n",
+            ".kind === 'ios'",
+        ),
+        (
+            "packages/workbench/ui/shell.css",
+            (
+                "@supports (-webkit-touch-callout: none) {"
+                " :root { --imp-font-sans: system-ui; } }\n"
+            ),
+            "--imp-font-sans",
+        ),
+        (
+            "packages/workbench/ui/shell.css",
+            (
+                "@supports (-webkit-touch-callout: none) {"
+                " :root { --imp-lh-base: 1.8; } }\n"
+            ),
+            "--imp-lh-base",
+        ),
+    ]
+    for rel, body, needle in cases:
+      with self.subTest(rel=rel), tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+        findings, _ = PG.scan_pwa_layout_locks(root)
+        self.assertTrue(
+            any(needle in msg for _, _, msg in findings),
+            f"expected {needle!r} finding for {rel}, got {findings}",
+        )
+
+  def test_ios_hook_allowlist_has_no_stale_or_unjustified_entries(self) -> None:
+    rules = {
+        hook_id: (exts, pat)
+        for hook_id, exts, pat, _, _ in PG._IOS_HOOK_RULES  # pylint: disable=protected-access
+    }
+    self.assertEqual(set(PG.IOS_HOOK_ALLOWLIST), set(rules))
+    full_checkout = (REPO_ROOT / "Cargo.toml").is_file()
+    for hook_id, entries in PG.IOS_HOOK_ALLOWLIST.items():
+      exts, pat = rules[hook_id]
+      for rel, reason in entries.items():
+        self.assertTrue(reason.strip(), f"empty reason for {(hook_id, rel)}")
+        path = REPO_ROOT / rel
+        self.assertIn(path.suffix.lower(), exts, (hook_id, rel))
+        if not path.is_file():
+          # Hermetic test runfiles stage only the 6 contract files; full
+          # checkouts verify every allowlisted path exists and still matches.
+          self.assertFalse(
+              full_checkout, f"stale IOS_HOOK_ALLOWLIST path: {rel}"
+          )
+          continue
+        cleaned = PG._strip_hook_comments(  # pylint: disable=protected-access
+            path.read_text(encoding="utf-8"), path.suffix.lower()
+        )
+        self.assertRegex(
+            cleaned, pat, f"stale IOS_HOOK_ALLOWLIST entry: {(hook_id, rel)}"
+        )
+
+  def test_ios_purity_scans_mobile_src(self) -> None:
+    with tempfile.TemporaryDirectory() as td:
+      root = pathlib.Path(td)
+      p = root / "clients/mobile/src/app.ts"
+      p.parent.mkdir(parents=True, exist_ok=True)
+      p.write_text("el.getAttribute('data-imp-host-kb');\n", encoding="utf-8")
+      findings = PG.scan_ios_purity(root)
+      self.assertTrue(
+          any("data-imp-host-kb" in msg for _, _, msg in findings),
+          f"expected ios-purity finding for clients/mobile/src, got {findings}",
+      )
+
 
 if __name__ == "__main__":
   unittest.main()

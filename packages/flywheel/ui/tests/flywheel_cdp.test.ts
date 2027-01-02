@@ -3188,7 +3188,8 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
     await evalJs(cdp!, `document.querySelector('imp-flywheel-view').focusInlineSearch()`);
     await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view imp-sheet[open] input[data-fw-search="true"]'))`);
     const mobileSearchFs = await evalJs<number>(cdp!, `return parseFloat(getComputedStyle(document.querySelector('imp-flywheel-view imp-sheet[open] input[data-fw-search="true"]')).fontSize);`);
-    assert.ok(mobileSearchFs >= 16, `mobile 443 search input >= 16px, got ${mobileSearchFs}`);
+    const bodyFs = await evalJs<number>(cdp!, `return parseFloat(getComputedStyle(document.body).fontSize);`);
+    assert.ok(Math.abs(mobileSearchFs - bodyFs) < 0.1, `mobile 443 search input matches canonical --imp-fs-base (${bodyFs}px), got ${mobileSearchFs}`);
     await evalJs(cdp!, `document.querySelector('imp-flywheel-view imp-sheet[open] .imp-sheet-close').click()`);
     await waitFor(cdp!, `!document.querySelector('imp-flywheel-view imp-sheet[open]')`);
 

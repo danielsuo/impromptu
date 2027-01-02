@@ -99,11 +99,10 @@ const {
   ZONE_A_MAX_ENVELOPE_BYTES,
   ZONE_A_REGISTRY_STORAGE_KEY,
   ZoneABridgeError,
-  computeEffectiveKeyboardInset,
+  parseNonNegativePx,
   createUnavailableZoneABridge,
   createWebKitZoneABridge,
   createZoneAHostBridge,
-  createZoneAKeyboardInsetTracker,
   parseZoneANativeEvent,
   validateBridgeJson,
 } = await import('../src/host_bridge.ts');
@@ -2622,8 +2621,13 @@ describe('sync_web.sh determinism & clients/mobile/src token/primitive purity', 
     assert.equal(/\b(?:rgba?|hsla?|oklch|oklab)\s*\(/i.test(css), false, 'no raw color functions in zone_a.css');
     assert.equal(/!important/.test(css), false, 'no !important in zone_a.css');
     assert.equal(/--_scale-/.test(css), false, 'no private --_scale-* tokens in zone_a.css');
+    assert.doesNotMatch(css, /env\(\s*safe-area-inset-/i, 'zone_a.css must use canonical --imp-inset-* tokens, not raw env()');
+    for (const side of ['bottom', 'left', 'right']) {
+      assert.match(css, new RegExp(`var\\(--imp-inset-${side}`));
+    }
+    const tokensCss = readFileSync(resolve(MOBILE_DIR, '../web/theme/tokens.css'), 'utf8');
     for (const side of ['top', 'right', 'bottom', 'left']) {
-      assert.match(css, new RegExp(`env\\(safe-area-inset-${side}`));
+      assert.match(tokensCss, new RegExp(`--imp-inset-${side}:\\s*env\\(safe-area-inset-${side}`));
     }
     const varRefs = [...css.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)/g)].map((m) => m[1]!);
     assert.ok(varRefs.length > 10);
@@ -4009,57 +4013,30 @@ describe('instance.wipeSpacePartition and isValidWorkbenchSpaceId', () => {
     assert.equal(parsePairingUri('https://a.ts.net').ok, false);
   });
 
-  it('deduplicates iOS keyboard inset against layout-viewport shrink and keeps /pair#code= short-code QR scan parity', async () => {
-    // Pure helper: full shrink, partial shrink, <=2px subpixel tolerance, unshrunk, pinch-zoom, invalid inputs.
-    assert.equal(computeEffectiveKeyboardInset({ rawKeyboardPx: 336, referenceHeightPx: 874, layoutHeightPx: 538 }), 0);
-    assert.equal(computeEffectiveKeyboardInset({ rawKeyboardPx: 336, referenceHeightPx: 874, layoutHeightPx: 638 }), 100);
-    assert.equal(computeEffectiveKeyboardInset({ rawKeyboardPx: 336, referenceHeightPx: 874, layoutHeightPx: 872 }), 336);
-    assert.equal(computeEffectiveKeyboardInset({ rawKeyboardPx: 336, referenceHeightPx: 874, layoutHeightPx: 874 }), 336);
-    assert.equal(computeEffectiveKeyboardInset({ rawKeyboardPx: 336, referenceHeightPx: 874, layoutHeightPx: 538, zoomScale: 1.5 }), 336);
-    assert.equal(computeEffectiveKeyboardInset({ rawKeyboardPx: 0, referenceHeightPx: 874, layoutHeightPx: 538 }), 0);
-    assert.equal(computeEffectiveKeyboardInset({ rawKeyboardPx: Number.NaN, referenceHeightPx: 874, layoutHeightPx: 538 }), 0);
-    assert.equal(computeEffectiveKeyboardInset({ rawKeyboardPx: 336, referenceHeightPx: 0, layoutHeightPx: 538 }), 336);
+  it('keeps thin-PWA Zone A free of legacy keyboard-inset trackers and preserves /pair#code= short-code QR scan parity', async () => {
+    // Pure pixel parser retained for Zone A scroll-reveal padding math.
+    assert.equal(parseNonNegativePx('24px'), 24);
+    assert.equal(parseNonNegativePx(' 12.5 '), 12.5);
+    assert.equal(parseNonNegativePx('0px'), 0);
+    assert.equal(parseNonNegativePx('-8px'), 0);
+    assert.equal(parseNonNegativePx(''), 0);
+    assert.equal(parseNonNegativePx('NaN'), 0);
+    assert.equal(parseNonNegativePx(null), 0);
 
-    // Legacy OTA tracker (no data-imp-host-kb): kb-before-resize, emoji swap, 0px-before-restore dismiss, rotation.
-    const legacy = createZoneAKeyboardInsetTracker();
-    assert.equal(legacy.step({ viewportWidth: 402, layoutHeight: 874, editableFocused: false, inlineInsetKb: '0px' }), null);
-    assert.equal(legacy.step({ viewportWidth: 402, layoutHeight: 874, editableFocused: true, inlineInsetKb: '336px' }), null);
-    assert.equal(legacy.step({ viewportWidth: 402, layoutHeight: 538, editableFocused: true, inlineInsetKb: '336px' }), '0px');
-    // Emoji keyboard swap (336 -> 360) before and after layout finishes shrinking.
-    assert.equal(legacy.step({ viewportWidth: 402, layoutHeight: 538, editableFocused: true, inlineInsetKb: '360px' }), '24px');
-    assert.equal(legacy.step({ viewportWidth: 402, layoutHeight: 514, editableFocused: true, inlineInsetKb: '24px' }), '0px');
-    // Host writes 0px (identical to lastWrittenKb) while still shrunk, then viewport animates back 514 -> 700 -> 874.
-    assert.equal(legacy.step({ viewportWidth: 402, layoutHeight: 514, editableFocused: false, inlineInsetKb: '0px' }), null);
-    assert.equal(legacy.step({ viewportWidth: 402, layoutHeight: 700, editableFocused: false, inlineInsetKb: '0px' }), null);
-    assert.equal(legacy.step({ viewportWidth: 402, layoutHeight: 874, editableFocused: false, inlineInsetKb: '0px' }), null);
-    // Subsequent unshrunk keyboard open still applies full inset; rotation resets baseline.
-    assert.equal(legacy.step({ viewportWidth: 402, layoutHeight: 874, editableFocused: true, inlineInsetKb: '336px' }), null);
-    assert.equal(legacy.step({ viewportWidth: 874, layoutHeight: 402, editableFocused: false, inlineInsetKb: '0px' }), null);
-    assert.equal(legacy.step({ viewportWidth: 874, layoutHeight: 402, editableFocused: true, inlineInsetKb: '220px' }), null);
-    // Rotation directly from a shrunk legacy viewport with clamped '0px' must not resurrect '336px'.
-    const legacyRotate = createZoneAKeyboardInsetTracker();
-    assert.equal(legacyRotate.step({ viewportWidth: 402, layoutHeight: 874, editableFocused: false, inlineInsetKb: '0px' }), null);
-    assert.equal(legacyRotate.step({ viewportWidth: 402, layoutHeight: 538, editableFocused: true, inlineInsetKb: '336px' }), '0px');
-    assert.equal(legacyRotate.step({ viewportWidth: 874, layoutHeight: 402, editableFocused: false, inlineInsetKb: '0px' }), null);
-
-    // Authoritative native tracker (data-imp-host-kb / data-imp-host-height): zero double-subtraction on partial shrink.
-    const nativeTracker = createZoneAKeyboardInsetTracker();
-    assert.equal(nativeTracker.step({
-      viewportWidth: 402, layoutHeight: 638, editableFocused: true,
-      inlineInsetKb: '100px', hostKbAttr: '336', hostHeightAttr: '874',
-    }), null);
-    assert.equal(nativeTracker.step({
-      viewportWidth: 402, layoutHeight: 538, editableFocused: true,
-      inlineInsetKb: '100px', hostKbAttr: '336', hostHeightAttr: '874',
-    }), '0px');
-    assert.equal(nativeTracker.step({
-      viewportWidth: 402, layoutHeight: 874, editableFocused: true,
-      inlineInsetKb: '0px', hostKbAttr: '336', hostHeightAttr: '874',
-    }), '336px');
-    assert.equal(nativeTracker.step({
-      viewportWidth: 402, layoutHeight: 874, editableFocused: false,
-      inlineInsetKb: '336px', hostKbAttr: '0', hostHeightAttr: '874',
-    }), '0px');
+    // Legacy pre-v0.0.2672 keyboard-inset tracker is deleted; <imp-shell> owns keyboard sizing.
+    const hostBridgeSrc = readFileSync(resolve(MOBILE_DIR, 'src/host_bridge.ts'), 'utf8');
+    const appSrc = readFileSync(resolve(MOBILE_DIR, 'src/app.ts'), 'utf8');
+    for (const removed of [
+      'createZoneAKeyboardInsetTracker',
+      'computeEffectiveKeyboardInset',
+      'KEYBOARD_LAYOUT_SHRINK_TOLERANCE_PX',
+      'isViewportUnzoomed',
+      'data-imp-host-kb',
+      'data-imp-host-height',
+    ]) {
+      assert.equal(hostBridgeSrc.includes(removed), false, `host_bridge.ts must omit ${removed}`);
+      assert.equal(appSrc.includes(removed), false, `app.ts must omit ${removed}`);
+    }
 
     // Verify the thin-PWA BridgeEnvelope.swift never injects inset CSS, host keyboard attributes,
     // outer window.scrollTo, or synthetic resize events into Zone A or Zone B.

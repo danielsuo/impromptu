@@ -18820,7 +18820,6 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         const sp = t && isNavPrefetchAllowed() ? buildNavIntent(t) : null;
         return sp ? { key: sp[0], loader: sp[1], ...(sp[2] ? { opts: { domain: sp[2] } } : {}) } : null;
       },
-      ...(win?.matchMedia ? { matchMedia: win.matchMedia.bind(win) } : {}),
       ...(offlineCache ? { offlineCache } : {}),
       getQueuedCount: () => readQueuedCount(false),
       isOnline: () => (win?.navigator ? win.navigator.onLine !== false : true),

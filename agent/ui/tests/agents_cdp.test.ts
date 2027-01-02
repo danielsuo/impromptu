@@ -1977,7 +1977,7 @@ describe('agents.runtimes headless Chrome CDP suite', { skip: !CHROME && !REQUIR
     await evalJs("document.querySelector('[data-testid=\"runtime-setup-toggle\"]').click();");
     await waitFor("Boolean(document.querySelector('.ag-setup-group > .ag-group-title'))", 'agents ios setup group');
     const iosRes = await evalJs<{
-      grpStuck: string; grpTrail: string; beforeContent: string; beforePos: string; afterH: string;
+      grpStuck: string; grpTrail: string; beforeContent: string; beforePos: string; afterPos: string; afterContent: string;
       grpBg: string; setupBg: string; scrOv: number; hasSeg: boolean;
     }>(`(async () => {
       const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
@@ -1997,12 +1997,14 @@ describe('agents.runtimes headless Chrome CDP suite', { skip: !CHROME && !REQUIR
       sc.scrollTop = Math.max(40, relTop(grp) + 20);
       await raf2();
       const bf = getComputedStyle(grpHead, '::before');
+      const af = getComputedStyle(grpHead, '::after');
       const out = {
         grpStuck: grpHead.dataset.impStickyStuck || '',
         grpTrail: grpHead.dataset.impStickyTrail || '',
         beforeContent: bf.content,
         beforePos: bf.position,
-        afterH: getComputedStyle(grpHead, '::after').height,
+        afterPos: af.position,
+        afterContent: af.content,
         grpBg: getComputedStyle(grpHead).backgroundColor,
         setupBg: getComputedStyle(setup).backgroundColor,
         scrOv: sc.scrollWidth - sc.clientWidth,
@@ -2022,9 +2024,10 @@ describe('agents.runtimes headless Chrome CDP suite', { skip: !CHROME && !REQUIR
     })()`);
     assert.equal(iosRes.grpStuck, 'true', `iOS .ag-group-title pins (${JSON.stringify(iosRes)})`);
     assert.equal(iosRes.grpTrail, 'Launch Session');
-    assert.ok(iosRes.beforeContent.includes('\u203a'), `iOS .ag-group-title ::before breadcrumb preserved (got ${iosRes.beforeContent})`);
-    assert.equal(iosRes.beforePos, 'static', 'iOS mask must not override folded .ag-group-title ::before position');
-    assert.equal(iosRes.afterH, '24px', 'iOS folded .ag-group-title keeps 24px reserve mask via ::after');
+    assert.ok(iosRes.beforeContent.includes('\u203a'), `.ag-group-title ::before breadcrumb preserved (got ${iosRes.beforeContent})`);
+    assert.equal(iosRes.beforePos, 'static', 'folded .ag-group-title ::before position stays static');
+    assert.notEqual(iosRes.afterPos, 'absolute', 'agents has no iOS-only ::after reserve mask');
+    assert.equal(iosRes.afterContent, 'none', 'agents has no iOS-only ::after reserve mask content');
     assert.equal(iosRes.grpBg, iosRes.setupBg, '.ag-group-title sticky bg matches .ag-setup (--imp-surface-2)');
     assert.equal(iosRes.scrOv, 0, 'iOS agents 0px scroller overflow');
     assert.equal(iosRes.hasSeg, true, 'Launch Session has enabled .ag-seg-btn');
