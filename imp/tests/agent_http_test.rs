@@ -1576,6 +1576,44 @@ async fn run_agent_backend_conformance<F>(
         .unwrap_or_else(|e| panic!("{label}: non-protected write should succeed: {e:?}"));
 }
 
+#[cfg(unix)]
+#[test] // allow_core_test
+fn agent_sigterm_immediately_after_ready_shuts_down_gracefully() {
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
+
+    // Signal from the reading thread itself and run agents concurrently: both widen the gap
+    // between printing `ready` and the agent's next statement.
+    let tmp = tempfile::tempdir().unwrap();
+    std::thread::scope(|scope| {
+        for i in 0..48 {
+            let dir = tmp.path().join(format!("agent-{i}"));
+            scope.spawn(move || {
+                let [home, state] = ["home", "state"].map(|d| dir.join(d));
+                fs::create_dir_all(&home).unwrap();
+                fs::create_dir_all(&state).unwrap();
+                let uri = format!("sqlite://{}", dir.join("store.db").display());
+                let mut child = isolated_imp_cmd(&home, &state)
+                    .args(["agent", "--name", "worker", "--state-url", &uri])
+                    .args(["--output-format", "jsonl"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn imp agent");
+                let mut stdout = BufReader::new(child.stdout.take().unwrap());
+                let mut line = String::new();
+                stdout.read_line(&mut line).expect("read ready line");
+                kill(Pid::from_raw(child.id() as i32), Signal::SIGTERM).expect("send SIGTERM");
+                let out = child.wait_with_output().expect("wait imp agent");
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(line.contains("\"ready\""), "agent {i}: {line:?}: {stderr}");
+                assert!(out.status.success(), "agent {i}: {:?}: {stderr}", out.status);
+            });
+        }
+    });
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)] // allow_core_test
 async fn multi_backend_agent_conformance_sqlite_http_and_plugin() {
     use impromptu::{
