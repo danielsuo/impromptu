@@ -8,7 +8,24 @@ mod ui_bridge;
 
 const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
 
+/// Ends `imp ... | head` quietly once the reader closes the pipe, instead of panicking.
+///
+/// Only the main thread's own output counts, so a server never exits because of a worker thread.
+fn exit_quietly_when_stdout_closes() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let closed = info.payload().downcast_ref::<String>().is_some_and(|m| {
+            m.starts_with("failed printing to stdout") && m.contains("Broken pipe")
+        });
+        if closed && std::thread::current().name() == Some("main") {
+            std::process::exit(0);
+        }
+        default_hook(info);
+    }));
+}
+
 fn main() -> ExitCode {
+    exit_quietly_when_stdout_closes();
     impromptu::cli::style::init_from_env_args();
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)

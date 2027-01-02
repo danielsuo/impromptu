@@ -33,6 +33,7 @@ import {
   toPosix,
 } from './map_extract.ts';
 
+import type {CliBaseline, CliMap, CliReport} from './map_cli.ts';
 import type {ExploreBaseline} from './map_explore.ts';
 
 export * from './map_extract.ts';
@@ -63,6 +64,7 @@ export interface CliOptions {
   readonly screenshots: boolean;
   readonly explore: boolean;
   readonly check: boolean;
+  readonly cli: boolean;
   readonly updateBaseline: boolean;
   readonly jobs?: number;
   readonly maxDepth?: number;
@@ -117,12 +119,17 @@ Options:
   --check                 Run --explore, then fail on lost reach, on rendered
                           controls the map does not list, and on findings that
                           are not accepted in tools/verify/map_baseline.json
+  --cli                   Run every 'imp' command and option in throwaway homes
+                          and report what was not run or went wrong; writes
+                          cli.json and cli.md with --out. With --check and
+                          without --explore, checks only the command line
   --update-baseline       Run --explore, then raise or lower the reach baseline
                           for these viewports (accepted findings are edited by hand)
   --jobs <n>              Parallel browsers for --explore (default: 4)
   --max-depth <n>         Longest interaction chain for --explore (default: 4)
   --max-steps <n>         Interaction budget for --explore (default: 4000)
-  --filter <terms>        Comma-separated substring filter for --live/--screenshots
+  --filter <terms>        Comma-separated substring filter for --live, --screenshots,
+                          --explore, and --cli scenario names
   --viewports <list>      Comma-separated WxH list (default: 1280x800,390x844)
   --scheme <dark|light>   Color scheme for CDP capture (default: dark)
   --timeout-ms <ms>       Per-view CDP navigation timeout (default: 15000)
@@ -151,6 +158,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
   let screenshots = false;
   let explore = false;
   let check = false;
+  let cli = false;
   let updateBaseline = false;
   const exploreLimits: {jobs?: number; maxDepth?: number; maxSteps?: number} = {};
   let filter: string | undefined;
@@ -225,8 +233,9 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
       screenshots = true;
     } else if (a === '--explore') {
       explore = true;
+    } else if (a === '--cli') {
+      cli = true;
     } else if (a === '--check') {
-      explore = true;
       check = true;
     } else if (a === '--update-baseline') {
       explore = true;
@@ -260,6 +269,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     }
   }
 
+  if (check && !cli) explore = true;
   if (screenshots && !outDir && !help) {
     throw new Error('--screenshots requires --out <dir>');
   }
@@ -311,6 +321,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     screenshots,
     explore,
     check,
+    cli,
     updateBaseline,
     ...exploreLimits,
     ...(filter !== undefined ? {filter} : {}),
@@ -421,6 +432,18 @@ function formatSummaryLine(map: MapReport, report?: CoverageReport): string {
     );
   }
   return parts.join(' | ');
+}
+
+function formatCliLine(r: CliReport): string {
+  const run = r.items.filter((i) => i.status === 'run').length;
+  return `cli run=${run}/${r.items.length} | commands=${r.commands_run} | probes=${r.probes} | findings=${r.findings.length}`;
+}
+
+/** Reads map_baseline.json: what each gate requires and which problems are accepted. */
+function readBaseline(): ExploreBaseline & {readonly cli?: CliBaseline} {
+  const path = join(HERE, 'map_baseline.json');
+  if (!existsSync(path)) return {schema_version: 1, min_operated: {}, accepted: {}};
+  return JSON.parse(readFileSync(path, 'utf8')) as ExploreBaseline & {cli?: CliBaseline};
 }
 
 /** Executes the map CLI and returns its process exit code. */
@@ -549,11 +572,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     });
     const n = (s: string): number => ex.items.filter((i) => i.status === s).length;
     const baselinePath = join(HERE, 'map_baseline.json');
-    const baseline = (
-      existsSync(baselinePath)
-        ? JSON.parse(readFileSync(baselinePath, 'utf8'))
-        : {schema_version: 1, min_operated: {}, accepted: {}}
-    ) as ExploreBaseline;
+    const baseline = readBaseline();
     if (opts.updateBaseline) {
       // Timing and machine speed move a few surfaces between runs.
       const min = Math.floor(n('exercised') * 0.95);
@@ -562,6 +581,27 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     }
     if (opts.check) checkFailures = exploreMod.checkExplore(ex, baseline);
     exploreLine = `explore steps=${ex.steps} | operated=${n('exercised')} | seen=${n('seen')} | unreached=${n('unreached')} | unmapped=${ex.unmapped.length} | findings=${ex.findings.length}`;
+  }
+
+  // The binary lists its own commands, so the map cannot miss one.
+  const cliBin = opts.impBin ?? process.env['IMP_MAP_BIN'];
+  let cliMap: CliMap | undefined;
+  let cliReport: CliReport | undefined;
+  let cliBaseline: CliBaseline = {not_run: {}, accepted: {}};
+  if (opts.cli || (cliBin && opts.scope === undefined && !opts.affected)) {
+    const cliMod = await import('./map_cli.ts');
+    const bin = opts.cli ? (await import('./map_cdp.ts')).resolveImpBin(opts.root, cliBin) : resolve(cliBin!);
+    cliMap = cliMod.cliMap(cliMod.readCliTree(bin));
+    if (opts.cli) {
+      cliBaseline = {...cliBaseline, ...readBaseline().cli};
+      cliReport = await cliMod.runCliMap({
+        repoRoot: opts.root,
+        impBin: bin,
+        ...(opts.jobs ? {jobs: opts.jobs} : {}),
+        ...(opts.filter ? {filter: opts.filter} : {}),
+      });
+      if (opts.check) checkFailures = [...checkFailures, ...cliMod.checkCli(cliReport, cliBaseline)];
+    }
   }
 
   const checklist =
@@ -573,8 +613,15 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     mkdirSync(opts.outDir, {recursive: true});
     const written: string[] = [];
     const mapPath = join(opts.outDir, 'map.json');
-    writeJson(mapPath, map);
+    writeJson(mapPath, cliMap ? {...map, cli: cliMap} : map);
     written.push(mapPath);
+    if (cliReport) {
+      const jsonPath = join(opts.outDir, 'cli.json');
+      const mdPath = join(opts.outDir, 'cli.md');
+      writeJson(jsonPath, cliReport);
+      writeFileSync(mdPath, (await import('./map_cli.ts')).formatCliMarkdown(cliReport, cliBaseline), 'utf8');
+      written.push(jsonPath, mdPath);
+    }
     if (report) {
       const covPath = join(opts.outDir, 'coverage.json');
       const holesPath = join(opts.outDir, 'coverage_holes.md');
@@ -599,6 +646,8 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     }
     process.stdout.write(`${formatSummaryLine(map, report)}\n`);
     if (exploreLine) process.stdout.write(`${exploreLine}\n`);
+    if (cliReport) process.stdout.write(`${formatCliLine(cliReport)}\n`);
+    else if (cliMap) process.stdout.write(`cli commands=${cliMap.counts.commands} | items=${cliMap.counts.total}\n`);
     if (screenshotGallery) {
       process.stdout.write(`screenshots=${screenshotCount} | gallery=${screenshotGallery}\n`);
     }
@@ -608,6 +657,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     if (opts.holes && report) {
       process.stdout.write('\n' + formatCoverageHolesMarkdown(report, Math.min(opts.maxHoles || 50, 50)));
     }
+  } else if (cliReport) {
+    if (opts.format === 'json') process.stdout.write(JSON.stringify(cliReport, null, 2) + '\n');
+    else process.stdout.write(`${formatCliLine(cliReport)}\n`);
   } else if (checklist) {
     if (opts.format === 'json') {
       process.stdout.write(JSON.stringify(checklist, null, 2) + '\n');
@@ -621,7 +673,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       process.stdout.write(formatCoverageHolesMarkdown(report, opts.maxHoles));
     }
   } else {
-    process.stdout.write(JSON.stringify(map, null, 2) + '\n');
+    process.stdout.write(JSON.stringify(cliMap ? {...map, cli: cliMap} : map, null, 2) + '\n');
   }
 
   if (checkFailures.length > 0) {

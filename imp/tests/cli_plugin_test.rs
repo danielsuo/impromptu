@@ -353,6 +353,14 @@ fn plugin_check_validates_workspace_and_rejects_policy_violations() {
         String::from_utf8_lossy(&sync_out.stderr)
     );
 
+    let sync_json = imp_bin_cmd(&home, &xdg_data, &xdg_cfg)
+        .env("IMP_PLUGIN_BIN_DIR", bin_dir)
+        .args(["pkg", "sync-manifest", drift_dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    let synced: serde_json::Value = serde_json::from_slice(&sync_json.stdout).unwrap();
+    assert_eq!((&synced["ok"], &synced["plugins"][0]["changed"]), (&true.into(), &false.into()));
+
     let live_ok = imp_bin_cmd(&home, &xdg_data, &xdg_cfg)
         .env("IMP_PLUGIN_BIN_DIR", bin_dir)
         .args(["pkg", "check", drift_dir.to_str().unwrap(), "--live"])
@@ -1076,4 +1084,57 @@ state_reads = ["custom.unwritten_key"]
             .any(|g| g["name"] == "custom_store_audit" && g["scope"] == "store"),
         "inspect graph --scope store must include [plugins].paths store plugins: {sg_json}"
     );
+}
+
+#[test] // allow_core_test
+fn pkg_dry_runs_say_so_and_change_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (home, data, cfg) = (tmp.path().join("h"), tmp.path().join("d"), tmp.path().join("c"));
+    for d in [&home, &data, &cfg] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let demo = tmp.path().join("demo");
+    let demo_s = demo.to_str().unwrap();
+    let imp = |args: &[&str]| {
+        let out = run_imp(&home, &data, &cfg, args, None);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    imp(&["pkg", "init", "demo", "--slots", "tool", "--dir", demo_s]);
+
+    let (out, _) = imp(&["pkg", "install", demo_s, "--yes", "--dry-run"]);
+    assert!(out.contains("Dry run: would install demo"), "{out}");
+    assert!(!imp(&["pkg", "list"]).0.contains("demo"));
+
+    let (out, err) = imp(&["pkg", "install", demo_s, "--yes", "--state-url", "http://127.0.0.1:1"]);
+    assert!(out.contains("Installed demo"), "{out}");
+    assert!(err.contains("--state-url has no effect"), "{err}");
+
+    for (verb, text) in [
+        ("disable", "Dry run: would disable demo"),
+        ("enable", "Dry run: would enable demo"),
+        ("uninstall", "Dry run: would uninstall demo"),
+    ] {
+        let (out, _) = imp(&["pkg", verb, "demo", "--yes", "--dry-run"]);
+        assert!(out.contains(text), "{verb}: {out}");
+        assert!(imp(&["pkg", "list"]).0.contains("(enabled"), "{verb} --dry-run changed the package");
+    }
+    assert!(imp(&["pkg", "disable", "demo", "--yes"]).0.contains("Disabled demo"));
+    assert!(imp(&["pkg", "uninstall", "demo", "--yes"]).0.contains("Uninstalled demo"));
+}
+
+#[cfg(unix)]
+#[test] // allow_core_test
+fn closing_the_output_pipe_early_is_not_a_crash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut child = imp_bin_cmd(tmp.path(), &tmp.path().join("d"), &tmp.path().join("c"))
+        .args(["inspect", "cli", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{:?}: {}", out.status, String::from_utf8_lossy(&out.stderr));
+    assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
 }

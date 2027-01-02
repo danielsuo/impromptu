@@ -12,7 +12,9 @@ mod collect;
 mod dry_run;
 #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 mod render;
+mod tree;
 
+pub use tree::{cli_tree, CLI_TREE_SCHEMA};
 #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 pub use collect::{collect_cli_inspection, RESTART_REQUIRED_KEYS};
 
@@ -138,6 +140,8 @@ pub enum InspectCommand {
         #[arg(long)]
         check: bool,
     },
+    /// List every `imp` command, option, and accepted value, including hidden ones.
+    Cli,
     /// Inspect Store table ownership, schemas, readers, and writers across plugins.
     Tables {
         /// Optional table name filter.
@@ -200,6 +204,9 @@ pub async fn run_inspect_command(
     _builtin_plugin_roots: &[PathBuf],
 ) -> Result<(), String> {
     let as_json = cli.opts.output_format == OutputFormat::Json;
+    if let Some(InspectCommand::Cli) = args.command {
+        return tree::run_cli_tree(<AgentCli as clap::CommandFactory>::command(), as_json);
+    }
     let paths = crate::pkg::PkgPaths::resolve(cfg);
     match &args.command {
         None | Some(InspectCommand::Plugins { .. }) => {
@@ -265,6 +272,10 @@ pub async fn run_inspect_command(
     builtin_plugin_roots: &[PathBuf],
 ) -> Result<(), String> {
     let as_json = cli.opts.output_format == OutputFormat::Json;
+
+    if let Some(InspectCommand::Cli) = args.command {
+        return tree::run_cli_tree(<AgentCli as clap::CommandFactory>::command(), as_json);
+    }
 
     if let Some(InspectCommand::Config { ref key }) = args.command {
         let cfg_insp = build_cli_config_inspection(cli, cfg)?;
@@ -379,7 +390,8 @@ pub async fn run_inspect_command(
         #[cfg(feature = "pkg-flywheel")]
         Some(InspectCommand::Efficiency { .. }) => unreachable!("handled above"),
         Some(
-            InspectCommand::Stack
+            InspectCommand::Cli
+            | InspectCommand::Stack
             | InspectCommand::Arch { .. }
             | InspectCommand::GraphSchema { .. },
         ) => {
