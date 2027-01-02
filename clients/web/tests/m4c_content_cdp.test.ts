@@ -1079,13 +1079,36 @@ describe('M4-C live headless Chrome CDP verification', { skip: !CHROME && !REQUI
       const fails = [];
       for (const [id, el] of targets) {
         const r = el.getBoundingClientRect();
-        if (r.width < 43.9 || r.height < 43.9) fails.push(\`\${id}=\${r.width.toFixed(1)}x\${r.height.toFixed(1)}\`);
+        // Chips paint a 32px pill, so measure what actually receives a tap: 44px centred on the control.
+        const slop = id.startsWith('chip.') ? Math.max(0, (44 - r.height) / 2) : 0;
+        const height = r.height + 2 * slop;
+        if (r.width < 43.9 || height < 43.9) fails.push(\`\${id}=\${r.width.toFixed(1)}x\${height.toFixed(1)}\`);
+        if (!slop) continue;
+        for (const x of [r.left + 1, (r.left + r.right) / 2, r.right - 1]) for (const y of [r.top - slop + 0.5, r.bottom + slop - 0.5]) {
+          if (!el.contains(document.elementFromPoint(x, y))) fails.push(\`\${id} misses tap at \${(x - r.left).toFixed(1)},\${(y - r.top).toFixed(1)}\`);
+        }
       }
       return fails;
     })()`);
+    // Real touches at the top and bottom edge of the chip's 44px box must both activate it.
+    const chipTaps: string[] = [];
+    for (const edge of ['top', 'bottom'] as const) {
+      const pt = await cdp!.eval<{ x: number; y: number }>(`(() => {
+        const chip = document.querySelector('#stage imp-chip');
+        window.__chipClicks = 0;
+        chip.buttonElement.addEventListener('click', () => { window.__chipClicks += 1; }, { once: true });
+        const r = chip.buttonElement.getBoundingClientRect(), mid = (r.top + r.bottom) / 2;
+        return { x: (r.left + r.right) / 2, y: mid + ${edge === 'top' ? -21 : 21} };
+      })()`);
+      await cdp!.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [pt] });
+      await cdp!.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      const hits = await cdp!.eval<number>(`new Promise((r) => setTimeout(() => r(window.__chipClicks), 80))`);
+      if (hits !== 1) chipTaps.push(`${edge}: ${hits} clicks`);
+    }
     await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
     await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
     assert.deepEqual(coarseFails, []);
+    assert.deepEqual(chipTaps, []);
 
     // Mount + dispose all 11 gallery fixtures + 30x mount/unmount zero-leak cycle.
     const leak = await cdp!.eval<{
