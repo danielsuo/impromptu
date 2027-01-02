@@ -6,6 +6,7 @@ import type { QueryResult } from '@imp/core/mount.js';
 import { type ReadonlySignal, effect, signal, untrack } from '@imp/core/reactive.js';
 import type { JsonObject, NodeRecord, SyncTransport, TransportCommitResult } from '@imp/core/state.js';
 import type { SwarmVerbIo } from './brief_sources.js';
+import { HOST_CMD_ASSIGNEE, auxJson, dispatchSetupModels, readActorNode } from './swarm_actions.js';
 import { isCosDraftLinkedDecision, projectCanonicalDecisionNode, projectLegacyDecisionNode } from '@imp/components/decision_commit.js';
 import type { BriefAction, BriefDecideItem, BriefDecideKind, BriefLinks, BriefReplyTarget, BriefSnapshot } from './brief.js';
 import { STATE_BADGE_TONE, getAgentsPetMoodSignal } from './agents_pet.js';
@@ -365,7 +366,6 @@ export {
   TERMINAL_TASK_TAGS,
   V1_MAX_BODY_BYTES,
   deriveSwarmCompositeMeta,
-  dispatchSwarmDirectCommand,
   dsIsRec,
   dsNumOf,
   dsStrArr,
@@ -922,7 +922,6 @@ export function buildBriefPayload(
   };
 }
 
-const HOST_CMD_ASSIGNEE = 'agent:lead';
 const AGENT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const AGENT_MANAGED_TAGS: ReadonlySet<string> = new Set([
   'actor', 'agent', 'human', 'offline', 'retired', 'standing', 'user_created', 'ephemeral',
@@ -935,9 +934,6 @@ function isManagedAgentTag(t: string): boolean {
   return AGENT_MANAGED_TAGS.has(low) || AGENT_MANAGED_PREFIXES.some((p) => low.startsWith(p));
 }
 
-const auxJson = (status: number, body: unknown): Response =>
-  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-
 const mergePatchObj = (base: Record<string, unknown>, patch: Record<string, unknown>): Record<string, unknown> => {
   const out: Record<string, unknown> = { ...base };
   for (const [k, v] of Object.entries(patch)) {
@@ -946,98 +942,6 @@ const mergePatchObj = (base: Record<string, unknown>, patch: Record<string, unkn
   }
   return out;
 };
-
-/** Dispatches `setup.models` to `agent:lead` and awaits its persisted command outcome. */
-export async function dispatchSetupModels(
-  io: SwarmVerbIo,
-  plugin: string,
-  body: Record<string, unknown>,
-  timeoutMs = 15_000,
-): Promise<Response> {
-  const name = plugin.trim();
-  if (!name) return auxJson(400, { ok: false, error: 'Provider plugin name is required.' });
-  let lastCommit: { readonly resp: Response; readonly data: Record<string, unknown> } | null = null;
-  const tx: SyncTransport = {
-    connect() {},
-    read() { return Promise.reject(new Error('Unsupported read')); },
-    async commit(req, cs): Promise<TransportCommitResult> {
-      lastCommit = await io.commit({
-        preconditions: req.preconditions,
-        ops: req.ops,
-        client_op_id: req.clientOpId,
-      }, cs);
-      if (lastCommit.resp.ok) {
-        return {
-          ok: true,
-          headSeq: dsNumOf(lastCommit.data['head_seq'], 0),
-          ...(lastCommit.data['deduped'] === true ? { deduplicated: true } : {}),
-        };
-      }
-      return {
-        ok: false,
-        kind: 'backend',
-        message: dsStrOf(lastCommit.data['error'], `HTTP ${lastCommit.resp.status}`),
-        sent: true,
-      };
-    },
-  };
-  const { dispatchCommand, awaitCommandResult } = await import('@imp/core/commands.js');
-  const storeId = io.storeId || 'default';
-  const dispatched = await dispatchCommand(tx, {
-    storeId,
-    op: 'setup.models',
-    door: 'two_way',
-    params: { ...body, plugin: name } as JsonObject,
-    clientOpId: io.clientOpId,
-    assignee: HOST_CMD_ASSIGNEE,
-  }, io.signal);
-  if (lastCommit && !(lastCommit as { resp: Response }).resp.ok) {
-    const lc = lastCommit as { resp: Response; data: Record<string, unknown> };
-    return auxJson(lc.resp.status, lc.data);
-  }
-  if (!dispatched.commit.ok) {
-    return auxJson(500, { ok: false, error: dispatched.commit.message || 'Could not dispatch setup.models.' });
-  }
-  try {
-    const outcome = await awaitCommandResult({
-      async read(_sid, q, rs) {
-        const rd = await io.readNode(q.id, rs);
-        const n = rd.node;
-        const rec: NodeRecord | null = n ? {
-          id: n.id,
-          tags: n.tags,
-          owner: n.owner,
-          body: n.body as JsonObject,
-          version: n.version,
-          updated_at: n.updated_at,
-          deleted: false,
-        } : null;
-        return { kind: 'node', node: rec, asOfSeq: dsNumOf(rd.data['head_seq'], 0) };
-      },
-    }, storeId, dispatched.commandId, io.signal, { timeoutMs, sinceSeq: dispatched.commit.headSeq });
-    if (outcome.status === 'succeeded') {
-      const res = dsIsRec(outcome.result) ? outcome.result : { ok: true, plugin: name };
-      return auxJson(200, res);
-    }
-    const errObj = dsIsRec(outcome.error) ? outcome.error : {};
-    const details = dsIsRec(errObj['details']) ? errObj['details'] : {};
-    const rawSt = dsNumOf(details['status'], dsNumOf(errObj['status'], 0));
-    const status = rawSt >= 400 && rawSt < 600 ? rawSt : (outcome.status === 'expired' ? 504 : 400);
-    const msg = dsStrOf(errObj['message'], dsStrOf(errObj['error'], `setup.models ${outcome.status}`));
-    const code = dsStrOf(errObj['code']);
-    return auxJson(status, { ok: false, error: msg, ...(code ? { code } : {}) });
-  } catch (err: unknown) {
-    const isTimeout = err instanceof Error && (err as { code?: unknown }).code === 'E_COMMAND_TIMEOUT';
-    const msg = isTimeout ? '' : (err instanceof Error ? err.message : String(err));
-    return auxJson(504, { ok: false, error: msg || 'Timed out waiting for setup.models.' });
-  }
-}
-
-async function readActorNode(io: SwarmVerbIo, id: string) {
-  const first = await io.readNode(`agent:${id}`, io.signal);
-  if (!first.resp.ok || first.node) return first;
-  return io.readNode(`actor:${id}`, io.signal);
-}
 
 /** Maps a raw Store actor node into the `/api/agents*` wire shape, preferring `spec` fields. */
 export function mapActorToAgentRecord(n: StoreRawNode): Record<string, unknown> {
@@ -1344,36 +1248,6 @@ export async function commitAgentMutation(
     agent: mapAgent(updated),
     ...(warning ? { warning } : {}),
   });
-}
-
-/** Plans a CAS `DeleteNode` co-commit for Direct-Store `DELETE /api/agents/:id`, refusing supervisor-managed actors. */
-export async function planAgentDelete(
-  io: SwarmVerbIo,
-  target: string,
-): Promise<
-  | { readonly err: Response }
-  | { readonly ops: Array<Record<string, unknown>>; readonly pre: Array<Record<string, unknown>> }
-> {
-  const id = target.trim().replace(/^agent:|^actor:/, '');
-  if (!id) return { err: auxJson(400, { ok: false, error: 'Agent ID is required.' }) };
-  const rd = await readActorNode(io, id);
-  if (!rd.resp.ok) return { err: auxJson(rd.resp.status, rd.data) };
-  if (!rd.node || !rd.node.tags.includes('actor')) return { ops: [], pre: [] };
-  const meta = dsIsRec(rd.node.body['meta']) ? rd.node.body['meta'] : null;
-  if (meta && dsStrOf(meta['managed_by']).trim().toLowerCase() === 'agents') {
-    const deploy = dsStrOf(meta['standing_deploy']).trim() || id;
-    return {
-      err: auxJson(403, {
-        ok: false,
-        code: 'E_MANAGED_AGENT',
-        error: `Agent '@${id}' is managed by the agents supervisor; remove [deploy.${deploy}] in config.toml instead.`,
-      }),
-    };
-  }
-  return {
-    ops: [{ DeleteNode: { id: rd.node.id } }],
-    pre: [{ NodeVersion: { id: rd.node.id, expected: rd.node.version } }],
-  };
 }
 
 const TOOL_ACCESS_DECISIONS = new Set(['allow_once', 'allow_session', 'deny']);

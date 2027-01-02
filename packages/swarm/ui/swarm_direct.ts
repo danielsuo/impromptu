@@ -2,9 +2,7 @@
 // Isolated from `channel_crud.ts` (dialog/menu UI) and `swarm_aux.ts` (Brief/aux projections)
 // so cold-boot feed reads stay small and never pull `@imp/components-extra` or `brief_sources.js`.
 import type { ImpClient } from '@imp/core/host/client.js';
-import type { CommitOp, JsonObject, Precondition } from '@imp/core/idb.js';
 import { isProtoKey } from '@imp/core/layout.js';
-import type { SyncTransport, TransportCommitResult } from '@imp/core/state.js';
 import { type SwarmOfflineCacheLike, peekDocDisabledPlugins } from './channel_mute.js';
 import { PLUGIN_CHANNEL_PREFIX, normalizeChannelParam } from './channels.js';
 
@@ -653,53 +651,6 @@ async function resolveSwarmPrincipal(
   return { errResp: jsonResp(403, errBody), errData: errBody };
 }
 
-export async function dispatchSwarmDirectCommand(
-  client: Pick<ImpClient, 'fetch'> & { readonly baseUrl?: string },
-  ds: SwarmResolvedDirectStore,
-  op: string,
-  door: 'two_way' | 'one_way',
-  params: Record<string, unknown>,
-  clientOpId: string,
-  extraOps: readonly Record<string, unknown>[] = [],
-  preconditions: readonly Record<string, unknown>[] = [],
-  signal?: AbortSignal,
-): Promise<{ readonly resp: Response; readonly data: Record<string, unknown> }> {
-  let normPrincipal = '';
-  if (door === 'one_way') {
-    const pr = await resolveSwarmPrincipal(client, ds, signal);
-    if (!pr.principal) return { resp: pr.errResp!, data: pr.errData! };
-    normPrincipal = pr.principal;
-  }
-  let outResp!: { readonly resp: Response; readonly data: Record<string, unknown> };
-  const transport: SyncTransport = {
-    connect() {},
-    read() { return Promise.reject(new Error('Unsupported read')); },
-    async commit(req, sig): Promise<TransportCommitResult> {
-      outResp = await v1Post(client, ds, 'commit', {
-        preconditions: req.preconditions,
-        ops: req.ops,
-        client_op_id: req.clientOpId,
-      }, sig);
-      if (outResp.resp.ok) {
-        return { ok: true, headSeq: dsNumOf(outResp.data['head_seq'], 0), ...(outResp.data['deduped'] === true ? { deduplicated: true } : {}) };
-      }
-      return { ok: false, kind: 'backend', message: dsStrOf(outResp.data['error'], `HTTP ${outResp.resp.status}`), sent: true };
-    },
-  };
-  await (await import('@imp/core/commands.js')).dispatchCommand(transport, {
-    storeId: ds.storeId || 'default',
-    op,
-    door,
-    params: params as JsonObject,
-    clientOpId,
-    assignee: 'agent:swarm',
-    preconditions: preconditions as readonly Precondition[],
-    extraOps: extraOps as readonly CommitOp[],
-    ...(door === 'one_way' ? { approval: { approvedBy: normPrincipal } } : {}),
-  }, signal ?? new AbortController().signal);
-  return outResp;
-}
-
 export async function probeSwarmDirectOp(
   client: Pick<ImpClient, 'fetch'> & { readonly baseUrl?: string },
   ds: SwarmResolvedDirectStore,
@@ -1306,6 +1257,15 @@ export async function swarmDirectFetch(
     : `op_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   const clientOpId = dsStrOf(body['client_op_id'], hdrOpId).trim() || randOpId;
   const meta = await opMetaFor(clientOpId);
+  const mkVerbIo = () => ({
+    storeId: ds.storeId,
+    principal,
+    clientOpId,
+    tsMs: meta.tsMs,
+    signal: sig ?? new AbortController().signal,
+    readNode: (id: string, rs: AbortSignal) => v1ReadNode(client, ds, id, rs, fx, null),
+    commit: (b: Record<string, unknown>, cs: AbortSignal) => v1Post(client, ds, 'commit', b, cs, fx),
+  });
 
   if (path === '/api/channels' && method === 'POST') {
     const name = dsStrOf(body['name']).trim().toLowerCase().replace(/^#/, '');
@@ -1340,18 +1300,14 @@ export async function swarmDirectFetch(
 
   if (path.startsWith('/api/channels/') && (method === 'PATCH' || method === 'DELETE')) {
     const cid = decodeURIComponent(path.slice('/api/channels/'.length));
-    if (method === 'DELETE') {
-      const { resp, data } = await dispatchSwarmDirectCommand(client, ds, 'channel.delete', 'one_way', { id: cid }, clientOpId, [], [], sig);
-      if (!resp.ok) return jsonResp(resp.status, data);
-      const headSeq = dsNumOf(data['head_seq'], 0);
-      return jsonResp(200, { ok: true, id: cid, deleted: true, moved_messages: 0, moved_tasks: 0, removed_subscriptions: 0, seq: headSeq, head_seq: headSeq });
-    }
     const nextName = dsStrOf(body['name']).trim().toLowerCase().replace(/^#/, '');
+    if (method === 'DELETE') return (await import('./swarm_actions.js')).commitChannelMove(client, ds, mkVerbIo(), cid);
     if (nextName && nextName !== cid) {
-      const { resp, data } = await dispatchSwarmDirectCommand(client, ds, 'channel.rename', 'two_way', { id: cid, ...body }, clientOpId, [], [], sig);
-      if (!resp.ok) return jsonResp(resp.status, data);
-      const headSeq = dsNumOf(data['head_seq'], 0);
-      return jsonResp(200, { ok: true, seq: headSeq, head_seq: headSeq, previous_id: cid, renamed: true, changed: true, channel: { id: nextName, label: nextName, description: dsStrOf(body['description']), source: 'user', editable: true } });
+      return (await import('./swarm_actions.js')).commitChannelMove(client, ds, mkVerbIo(), cid, {
+        name: nextName,
+        ...(typeof body['description'] === 'string' ? { description: body['description'] } : {}),
+        ...(typeof body['expected_version'] === 'number' ? { expectedVersion: body['expected_version'] } : {}),
+      });
     }
     const rd = await v1ReadNode(client, ds, `channel:${cid}`, sig);
     if (!rd.resp.ok) return jsonResp(rd.resp.status, rd.data);
@@ -1420,16 +1376,6 @@ export async function swarmDirectFetch(
     const headSeq = dsNumOf(data['head_seq'], 0);
     return jsonResp(200, { ok: true, seq: headSeq, head_seq: headSeq });
   }
-
-  const mkVerbIo = () => ({
-    storeId: ds.storeId,
-    principal,
-    clientOpId,
-    tsMs: meta.tsMs,
-    signal: sig ?? new AbortController().signal,
-    readNode: (id: string, rs: AbortSignal) => v1ReadNode(client, ds, id, rs, fx, null),
-    commit: (b: Record<string, unknown>, cs: AbortSignal) => v1Post(client, ds, 'commit', b, cs, fx),
-  });
 
   if (path.startsWith(SWARM_NODES_PREFIX) && path.endsWith('/waiting') && method === 'POST') {
     const nid = decodeURIComponent(path.slice(SWARM_NODES_PREFIX.length, -'/waiting'.length));
@@ -1500,9 +1446,7 @@ export async function swarmDirectFetch(
     if (action === 'dismiss' || action === 'undismiss' || action === 'snooze' || action === 'unsnooze') {
       return (await import('./brief_sources.js')).commitBriefCanonicalAction(mkVerbIo(), action, itemId, body);
     }
-    const door = action === 'approve' || action === 'reject' ? 'one_way' : 'two_way';
-    const { resp, data } = await dispatchSwarmDirectCommand(client, ds, `brief.${action || 'action'}`, door, body, clientOpId, [], [], sig);
-    return resp.ok ? jsonResp(200, { ok: true, head_seq: dsNumOf(data['head_seq'], 0) }) : jsonResp(resp.status, data);
+    return jsonResp(400, { ok: false, code: 'E_UNKNOWN_ACTION', error: `Unknown Brief action '${action}'.` });
   }
 
   if (path.startsWith('/api/tasks/') && method === 'PATCH') {
@@ -1516,7 +1460,7 @@ export async function swarmDirectFetch(
       return (await import('./brief_sources.js')).commitInboxDecisionRespond(mkVerbIo(), path, body);
     }
     if (pathSegs.length === 5 && pathSegs[0] === 'api' && pathSegs[1] === 'plugins' && pathSegs[3] === 'setup' && pathSegs[4] === 'models') {
-      return (await import('./swarm_aux.js')).dispatchSetupModels(mkVerbIo(), decodeURIComponent(pathSegs[2]!), body);
+      return (await import('./swarm_actions.js')).dispatchSetupModels(mkVerbIo(), decodeURIComponent(pathSegs[2]!), body);
     }
   }
 
@@ -1526,44 +1470,19 @@ export async function swarmDirectFetch(
     const parts = rest ? rest.split('/').map((s) => decodeURIComponent(s)) : [];
     const target = parts[0] ?? '';
     const sub = parts[1] ?? '';
-    const op = isPool
-      ? (method === 'DELETE' ? 'role_pool.delete' : `role_pool.${sub || 'update'}`)
-      : (method === 'POST' && !target ? 'agent.create' : method === 'DELETE' ? 'agent.delete' : method === 'PATCH' ? 'agent.update' : `agent.${sub || 'action'}`);
-    if (!isPool && (op === 'agent.create' || (op === 'agent.update' && !sub) || (op === 'agent.model' && method === 'POST'))) {
-      return (await import('./swarm_aux.js')).commitAgentMutation(mkVerbIo(), op.slice(6) as 'create' | 'update' | 'model', target, body);
+    const act = method === 'DELETE' && !sub ? 'delete'
+      : method === 'PATCH' && !sub ? 'update'
+      : method === 'POST' ? sub || (target ? '' : 'create') : '';
+    const isDel = act === 'delete';
+    const pr = isDel || act === 'stop' || act === 'resume' ? await resolveSwarmPrincipal(client, ds, sig) : null;
+    if (pr && !pr.principal) return pr.errResp!;
+    const io = { ...mkVerbIo(), ...(pr?.principal ? { principal: pr.principal } : {}) };
+    if (isPool && target && (isDel || act === 'stop' || act === 'resume' || act === 'model')) return (await import('./swarm_actions.js')).commitRolePoolAction(io, target, act, body);
+    if (!isPool) {
+      if (act === 'create' || (target && (act === 'update' || act === 'model'))) return (await import('./swarm_aux.js')).commitAgentMutation(io, act, target, body);
+      if (target && isDel) return (await import('./swarm_actions.js')).commitAgentDelete(io, target);
+      if (target && (act === 'stop' || act === 'resume')) return (await import('./swarm_actions.js')).commitAgentLifecycle(io, target, act, dsStrOf(body['reason']).trim());
     }
-    const delPlan = !isPool && op === 'agent.delete' && !sub
-      ? await (await import('./swarm_aux.js')).planAgentDelete(mkVerbIo(), target)
-      : null;
-    if (delPlan && 'err' in delPlan) return delPlan.err;
-    const door: 'two_way' | 'one_way' = method === 'DELETE' ? 'one_way' : 'two_way';
-    const cmdParams = { ...(target ? { [isPool ? 'role' : 'id']: target } : {}), ...body };
-    const { resp, data } = await dispatchSwarmDirectCommand(client, ds, op, door, cmdParams, clientOpId, delPlan?.ops ?? [], delPlan?.pre ?? [], sig);
-    if (!resp.ok) return jsonResp(resp.status, data);
-    const headSeq = dsNumOf(data['head_seq'], 0);
-    if (method === 'DELETE') return jsonResp(200, { ok: true, deleted: true, head_seq: headSeq });
-    if (isPool && sub === 'model') {
-      const m = dsStrOf(body['model']);
-      return jsonResp(200, {
-        ok: true,
-        head_seq: headSeq,
-        role: target,
-        model: m,
-        updated_role_model: true,
-        pool: { role: target, lifecycle: 'scoped', effective_model: m, config_writable: true, model_editable: true },
-      });
-    }
-    if (sub === 'stop' || sub === 'resume') {
-      return jsonResp(200, {
-        ok: true,
-        head_seq: headSeq,
-        principal: target,
-        action: sub,
-        paused: sub === 'stop',
-        stopped: sub === 'stop',
-      });
-    }
-    return jsonResp(200, { ok: true, head_seq: headSeq, agent: { id: target || dsStrOf(body['id']), ...cmdParams } });
   }
 
   return jsonResp(404, { ok: false, code: 'E_DIRECT_STORE_UNSUPPORTED_ROUTE', error: `Unsupported Direct-Store ${method} ${path}` });

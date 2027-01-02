@@ -1,4 +1,4 @@
-import { type CommandCommitTransport, type ProtocolVerbTransport, dispatchCommand, dispatchProtocolVerb, sha256HexCanonicalJson } from '@imp/core/commands.js';
+import { type CommandCommitTransport, type ProtocolVerbTransport, awaitCommandResult, dispatchCommand, dispatchProtocolVerb, sha256HexCanonicalJson } from '@imp/core/commands.js';
 import type { ImpClient } from '@imp/core/host/client';
 import type { CommitOp, JsonObject, OutboxEntry, Precondition } from '@imp/core/idb';
 import type { TransportCommitResult } from '@imp/core/state';
@@ -871,6 +871,48 @@ function mkFwVerbTransport(
   return { transport, getOut: () => out };
 }
 
+interface FwCallOutcome {
+  readonly resp: Response;
+  readonly data: Record<string, unknown>;
+}
+
+const FW_LEAD_TIMEOUT_MS = 15_000;
+
+/**
+ * Waits for the lead to finish a committed command: `null` once it succeeded (or, with `startedIsOk`, is
+ * running), else the failure to show. A command nobody claimed is withdrawn so it can't run later.
+ */
+async function fwLeadFailure(
+  client: Pick<ImpClient, 'fetch'> & { readonly baseUrl?: string },
+  ds: FlywheelResolvedDirectStore,
+  commandId: `cmd:${string}`,
+  clientOpId: string,
+  sig: AbortSignal,
+  startedIsOk = false,
+): Promise<FwCallOutcome | null> {
+  const fail = (status: number, code: string, error: string): FwCallOutcome => {
+    const data = { ok: false, code, error };
+    return { resp: jsonResp(status, data), data };
+  };
+  try {
+    const out = await awaitCommandResult(mkFwVerbTransport(client, ds).transport as Parameters<typeof awaitCommandResult>[0], ds.storeId || 'default', commandId, sig, { timeoutMs: FW_LEAD_TIMEOUT_MS });
+    if (out.status === 'succeeded') return null;
+    const err = isRec(out.error) ? out.error : {};
+    const details = isRec(err['details']) ? err['details'] : {};
+    const st = numOf(details['status'], 0);
+    return fail(st >= 400 && st < 600 ? st : 400, strOf(err['code'], 'E_LEAD_FAILED'), `The lead couldn't do this: ${strOf(err['message'], out.status)}`);
+  } catch (err: unknown) {
+    if (sig.aborted || (err as { code?: unknown } | null)?.code !== 'E_COMMAND_TIMEOUT') throw err;
+    const cmd = (await v1ReadNode(client, ds, commandId, sig)).node;
+    if (cmd?.tags.includes('status:queued') && (await v1Call(client, ds, 'commit', {
+      preconditions: [{ NodeVersion: { id: cmd.id, expected: cmd.version } }],
+      ops: [{ DeleteNode: { id: cmd.id } }],
+      client_op_id: `${clientOpId}-withdraw`,
+    }, sig)).resp.ok) return fail(504, 'E_COMMAND_TIMEOUT', 'No lead agent picked this up, so nothing changed. Check that the lead is running.');
+    return startedIsOk ? null : fail(504, 'E_COMMAND_TIMEOUT', 'The lead did not finish in time. Refresh to see the current state.');
+  }
+}
+
 async function dispatchFwCommand(
   client: Pick<ImpClient, 'fetch'> & { readonly baseUrl?: string },
   ds: FlywheelResolvedDirectStore,
@@ -881,7 +923,9 @@ async function dispatchFwCommand(
   extraOps: readonly Record<string, unknown>[] = [],
   preconditions: readonly Record<string, unknown>[] = [],
   signal?: AbortSignal,
-): Promise<{ readonly resp: Response; readonly data: Record<string, unknown> }> {
+  /** The co-committed `extraOps` already did what was asked, so the lead's outcome can't change the answer. */
+  coCommitted = false,
+): Promise<FwCallOutcome> {
   let normPrincipal = '';
   if (door === 'one_way') {
     const pr = await resolveFwPrincipal(client, ds, signal);
@@ -901,7 +945,8 @@ async function dispatchFwCommand(
         : { ok: false, kind: 'backend', message: strOf(outResp.data['error'], `HTTP ${outResp.resp.status}`), sent: true };
     },
   };
-  await dispatchCommand(transport, {
+  const abort = signal ?? new AbortController().signal;
+  const sent = await dispatchCommand(transport, {
     storeId: ds.storeId || 'default',
     op,
     door,
@@ -912,8 +957,9 @@ async function dispatchFwCommand(
     preconditions: preconditions as readonly Precondition[],
     extraOps: extraOps as readonly CommitOp[],
     ...(door === 'one_way' ? { approval: { approvedBy: normPrincipal } } : {}),
-  }, signal ?? new AbortController().signal);
-  return outResp;
+  }, abort);
+  if (!outResp.resp.ok || coCommitted) return outResp;
+  return (await fwLeadFailure(client, ds, sent.commandId, clientOpId, abort, op === 'flywheel.health.run')) ?? outResp;
 }
 
 export async function flywheelDirectGet(
@@ -1082,6 +1128,18 @@ async function commitTriageNode(
     ...(door === 'one_way' ? { confirmed: true, approval: { approvedBy: normPrincipal } } : {}),
   }, sig ?? new AbortController().signal);
   const out = getOut();
+  if (vr.ok && needsCmd && vr.commandId) {
+    const failed = await fwLeadFailure(client, ds, vr.commandId, clientOpId, sig ?? new AbortController().signal);
+    if (failed) {
+      // Put the finding back as it was, unless something else changed it since.
+      await v1Call(client, ds, 'commit', {
+        preconditions: [{ NodeVersion: { id: rd.node.id, expected: rd.node.version + 1 } }],
+        ops: [{ PutNode: { id: rd.node.id, tags: rd.node.tags, body: rd.node.body } }],
+        client_op_id: `${clientOpId}-revert`,
+      }, sig);
+      return failed;
+    }
+  }
   if (out) return out;
   if (!vr.ok) {
     const errBody = { ok: false, code: vr.code, error: vr.message };
@@ -1107,7 +1165,9 @@ export async function flywheelDirectMutate(
     const action = strOf(payload['action']).trim();
     const door = action === 'kick_train' || action === 'archive_retired_suite' ? 'one_way' : 'two_way';
     const extraOps: Record<string, unknown>[] = [];
-    if (action === 'pause_dispatch' || action === 'resume_dispatch') {
+    // The dispatcher reads this node directly, so committing it is the pause itself.
+    const isPause = action === 'pause_dispatch' || action === 'resume_dispatch';
+    if (isPause) {
       const pauseMeta = await opMetaFor(clientOpId);
       extraOps.push({
         PutNode: {
@@ -1141,10 +1201,14 @@ export async function flywheelDirectMutate(
       }, sig);
       const out = getOut();
       if (!vr.ok) return out && !out.resp.ok ? jsonResp(out.resp.status, out.data) : jsonResp(vr.status, { ok: false, code: vr.code, error: vr.message });
+      if (vr.commandId && !isPause) {
+        const failed = await fwLeadFailure(client, ds, vr.commandId, clientOpId, sig);
+        if (failed) return failed.resp;
+      }
       const hs = out ? numOf(out.data['head_seq'], 0) : (vr.commit.ok ? vr.commit.headSeq : 0);
       return jsonResp(200, { ok: true, head_seq: hs, receipt: { store_seq: hs }, deduped: out?.data['deduped'] === true });
     }
-    const { resp, data } = await dispatchFwCommand(client, ds, 'flywheel.control', door, payload, clientOpId, extraOps, [], sig);
+    const { resp, data } = await dispatchFwCommand(client, ds, 'flywheel.control', door, payload, clientOpId, extraOps, [], sig, isPause);
     const headSeq = numOf(data['head_seq'], 0);
     return resp.ok ? jsonResp(200, { ok: true, head_seq: headSeq, receipt: { store_seq: headSeq }, deduped: data['deduped'] === true }) : jsonResp(resp.status, data);
   }
@@ -1210,7 +1274,7 @@ export async function flywheelDirectMutate(
     const putOp = { PutNode: { id: rd.node.id, tags: nextTags, body: nextBody } };
     const pre = [{ NodeVersion: { id: rd.node.id, expected: rd.node.version } }];
     const { resp, data } = subAction === 'decide'
-      ? await dispatchFwCommand(client, ds, 'task.decide', 'one_way', { task_id: taskId, ...payload }, clientOpId, [putOp], pre, sig)
+      ? await dispatchFwCommand(client, ds, 'task.decide', 'one_way', { task_id: taskId, ...payload }, clientOpId, [putOp], pre, sig, true)
       : await v1Call(client, ds, 'commit', { preconditions: pre, ops: [putOp], client_op_id: clientOpId }, sig);
     if (!resp.ok) return jsonResp(resp.status, data);
     const headSeq = numOf(data['head_seq'], 0);
@@ -1257,6 +1321,8 @@ export async function flywheelDirectOutboxTriage(
   const code = typeof body['code'] === 'string' ? body['code'] : undefined;
   if (resp.status === 401) return { ok: false, kind: 'auth_required', ...(code ? { code } : {}), message, sent: true };
   if (resp.status === 409) return { ok: false, kind: 'precondition', code: code || 'E_CAS_CONFLICT', message, sent: true, serverVersion: 0 };
+  // The lead refused or never answered: replaying the same op can't change that, so don't queue a retry.
+  if (resp.status === 400 || code === 'E_COMMAND_TIMEOUT') return { ok: false, kind: 'validation', ...(code ? { code } : {}), message, sent: true };
   return { ok: false, kind: resp.status === 403 ? 'permission' : 'network', ...(code ? { code } : {}), message, sent: true };
 }
 

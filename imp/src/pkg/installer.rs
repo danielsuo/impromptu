@@ -4,7 +4,8 @@
 use super::archive::{copy_dir_strict_no_symlinks, extract_package_archive};
 use super::lockfile::{
     emit_mvp_plugins_json, read_deprecated_schemas, read_lockfile, read_packages_config,
-    remove_package_config, set_package_or_slot_enabled, upsert_package_config,
+    remove_package_config, set_builtin_plugin_enabled,
+    set_package_or_slot_enabled, upsert_package_config,
     write_deprecated_schemas_atomic, write_lockfile_atomic, DeprecatedSchemasDoc, LockedPackage,
     PackagesConfigSection, PackagesLockFile,
 };
@@ -1633,7 +1634,10 @@ pub fn set_target_enabled(
     }
 
     let is_installed = lock.package.iter().any(|p| p.name == pkg_name);
-    let is_builtin = OSS_BUILTIN_PLUGIN_NAMES.contains(&pkg_name);
+    let has_ui_pack = crate::builtins::oss_embedded_plugin_ui_assets()
+        .iter()
+        .any(|(name, _)| *name == pkg_name);
+    let is_builtin = has_ui_pack || OSS_BUILTIN_PLUGIN_NAMES.contains(&pkg_name);
     if !is_installed && !is_builtin {
         return Err(PkgError::at(
             PkgErrorCode::ManifestInvalid,
@@ -1702,6 +1706,14 @@ pub fn set_target_enabled(
         for name in &affected {
             set_package_or_slot_enabled(&paths.config_path, name, None, enabled)?;
             cfg.packages.entry(name.clone()).or_default().enabled = Some(enabled);
+        }
+        // Compiled-in pages read `[plugins.<name>]`; `cos` is a package and reads `[packages.cos]`.
+        if has_ui_pack && !is_installed && pkg_name != "cos" {
+            set_builtin_plugin_enabled(&paths.config_path, pkg_name, enabled)?;
+            if pkg_name == "computer" && enabled {
+                // Computer tools refuse to run without their (deny-by-default) allowlist policy.
+                set_builtin_plugin_enabled(&paths.config_path, "computer_policy", true)?;
+            }
         }
     }
     let _ = emit_mvp_plugins_json(paths)?;
@@ -1793,6 +1805,33 @@ pub fn list_packages(paths: &PkgPaths) -> Result<PackageListReport, PkgError> {
             provides: Vec::new(),
             resolved_requires: BTreeMap::new(),
             slots: pkg_cfg.map(|c| c.slots.clone()).unwrap_or_default(),
+        });
+    }
+    // Opt-in pages ship in the binary but are not linked plugins; report the state the UI uses.
+    let config = paths.config_path.is_file().then_some(paths.config_path.as_path());
+    let on = match config {
+        Some(path) => crate::builtins::resolve_oss_static_plugin_packs(Some(path))
+            .map(|(on, _)| on)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    for &(name, _) in crate::builtins::oss_embedded_plugin_ui_assets() {
+        if !crate::builtins::OPT_IN_UI_PACKS.contains(&name)
+            || entries.iter().any(|e| e.name == name)
+        {
+            continue;
+        }
+        entries.push(PackageListEntry {
+            name: name.to_string(),
+            version: "builtin".to_string(),
+            namespace: name.to_string(),
+            ring: TrustRing::Ring1a,
+            enabled: on.iter().any(|(n, _)| *n == name),
+            builtin: true,
+            package_sha256: String::new(),
+            provides: Vec::new(),
+            resolved_requires: BTreeMap::new(),
+            slots: cfg.packages.get(name).map(|c| c.slots.clone()).unwrap_or_default(),
         });
     }
     Ok(PackageListReport { packages: entries, providers: cfg.providers })

@@ -2806,3 +2806,32 @@ async fn protocol_snapshot_ids_preserve_chronological_order_and_extends() {
     install_package(&paths, &opts, Some(&ImpUiManifestValidator), Some(&seeder)).await.unwrap();
     assert!(store.node_get(&v1_id).unwrap().unwrap().body.get("extends").is_none());
 }
+
+#[test]
+fn enabling_an_opt_in_page_turns_it_on_for_the_ui_host() {
+    use impromptu::builtins::{resolve_oss_static_plugin_packs, OPT_IN_UI_PACKS};
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("config.toml");
+    fs::write(&cfg, "# keep me\n[plugins]\ndisabled = [\"views\"]\n").unwrap();
+    let paths = PkgPaths::resolve(Some(&cfg));
+    let on = |name: &str| {
+        let (packs, _) = resolve_oss_static_plugin_packs(Some(&cfg)).unwrap();
+        let listed = list_packages(&paths).unwrap();
+        let entry = listed.packages.iter().find(|p| p.name == name).unwrap();
+        let on = packs.iter().any(|(n, _)| *n == name);
+        assert_eq!(entry.enabled, on, "{name}: `imp pkg list` must match the UI host");
+        on
+    };
+    for &name in OPT_IN_UI_PACKS {
+        assert!(!on(name), "{name} must start off");
+        enable_target(&paths, name, &ToggleOpts::default()).unwrap();
+        assert!(on(name), "{name} must turn on");
+        disable_target(&paths, name, &ToggleOpts::default()).unwrap();
+        assert!(!on(name), "{name} must turn off");
+    }
+    enable_target(&paths, "computer", &ToggleOpts::default()).unwrap();
+    let raw = fs::read_to_string(&cfg).unwrap();
+    assert!(raw.starts_with("# keep me"), "comments must survive: {raw}");
+    assert!(raw.contains("[plugins.computer_policy]"), "{raw}");
+    assert!(!raw.contains("computer_host"), "host control must stay a separate choice: {raw}");
+}

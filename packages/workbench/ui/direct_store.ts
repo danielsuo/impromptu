@@ -837,6 +837,9 @@ export function awaitWithAbort<T>(
 const DEFAULT_QUOTA_TOP_STALE_AFTER_MS = 900_000;
 const QUOTA_TOP_FUTURE_SKEW_MS = 60_000;
 const QUOTA_TOP_REFRESH_FOLLOWUP_MS = 250;
+/** Backoff before replacing a live stream that errored and did not reopen by itself. */
+const SSE_REOPEN_BASE_MS = 2_000;
+const SSE_REOPEN_MAX_MS = 15_000;
 
 export interface DirectQuotaTopHeadline {
   readonly pct: number | null;
@@ -1522,6 +1525,7 @@ export function createDirectStoreSyncTransport(opts: {
     sid: string,
     onEvent: (ev: InboundSyncEvent) => void,
     signal: AbortSignal,
+    attempt = 0,
   ): void => {
     const ac = new AbortController();
     streamAcs.add(ac);
@@ -1535,8 +1539,27 @@ export function createDirectStoreSyncTransport(opts: {
     if (c?.schemaVersion) sp.set('schema_version', String(c.schemaVersion));
     const url = `${storeBase}${STORE_V1}/events${sp.size > 0 ? `?${sp}` : ''}`;
     const es = client.openSse(url, { signal: ac.signal });
+    let resumeSeq = c?.sinceSeq ?? 0;
+    let retry: ReturnType<typeof setTimeout> | null = null;
+    const stopRetry = (): void => { if (retry !== null) { clearTimeout(retry); retry = null; } };
+    ac.signal.addEventListener('abort', stopRetry, { once: true });
+    // The browser's `EventSource` gives up for good on any HTTP error, such as a proxy's 502
+    // while the server restarts, so a stream that stays down is replaced from its last event.
+    const scheduleReopen = (): void => {
+      retry ??= setTimeout(() => {
+        retry = null;
+        if (closed || paused || authPaused || ac.signal.aborted) return;
+        ac.abort();
+        streamAcs.delete(ac);
+        const storeUid = getTableBucket(sid).storeUid || c?.storeUid;
+        const next = { ...c, storeId: sid, sinceSeq: resumeSeq, ...(storeUid ? { storeUid } : {}) } as SyncCursor;
+        connectSingleStore(next, sid, onEvent, signal, attempt + 1);
+      }, Math.min(SSE_REOPEN_MAX_MS, SSE_REOPEN_BASE_MS * 2 ** Math.min(attempt, 4)) * (0.75 + Math.random() / 2));
+    };
     es.onopen = () => {
       if (closed || authPaused || ac.signal.aborted) return;
+      stopRetry();
+      attempt = 0;
       clearAuthRebootstrapFlag();
       opts.onConnectionState?.('live');
       onEvent({ kind: 'status', state: 'live' });
@@ -1545,6 +1568,7 @@ export function createDirectStoreSyncTransport(opts: {
       if (closed || paused || authPaused || ac.signal.aborted) return;
       opts.onConnectionState?.('reconnecting');
       onEvent({ kind: 'status', state: 'reconnecting' });
+      scheduleReopen();
       if (authProbeInflight) return;
       authProbeInflight = true;
       const gen = authProbeGen;
@@ -1570,6 +1594,7 @@ export function createDirectStoreSyncTransport(opts: {
       try {
         const p: unknown = JSON.parse((ev as MessageEvent<string>).data);
         if (isObj(p) && isSafeInt(p['head_seq'])) {
+          if (!hasSince && !sawEvent) resumeSeq = Math.max(resumeSeq, p['head_seq']);
           const storeUid = asStr(p['store_uid']);
           const revEpoch = asTrim(p['rev_epoch']);
           const schemaVersion = isSafeInt(p['schema_version']) ? p['schema_version'] : 0;
@@ -1651,6 +1676,7 @@ export function createDirectStoreSyncTransport(opts: {
           const revEpoch = asTrim(p['rev_epoch']);
           const schemaVersion = isSafeInt(p['schema_version']) ? p['schema_version'] : 0;
           const tb = getTableBucket(sid);
+          if (isSafeInt(p['head_seq'])) resumeSeq = p['head_seq'];
           const rawReason = asTrim(p['reason']);
           const reason = (/^(store|schema)_changed$|^cursor_ahead$/.test(rawReason) ? rawReason : 'gap_exceeded') as ResyncReason;
           const resetPresent = reason === 'store_changed' || reason === 'schema_changed'
@@ -1697,6 +1723,7 @@ export function createDirectStoreSyncTransport(opts: {
         const p: unknown = JSON.parse((ev as MessageEvent<string>).data);
         if (!isObj(p) || !isSafeInt(p['seq'])) return;
         sawEvent = true;
+        resumeSeq = Math.max(resumeSeq, p['seq']);
         const kind = asStr(p['kind']);
         const target = asStr(p['target']);
         const payload = isObj(p['payload']) ? p['payload'] : {};
@@ -2425,12 +2452,34 @@ export async function fetchSettingsSnapshotDirect(
   };
 }
 
-/** Rejects raw `config.toml` reads in Direct-Store mode (kept in lazy module for cold-entry budget). */
-export function rejectRawSettingsDirect(): never {
-  throw Object.assign(new Error('Raw config.toml is unavailable in Direct-Store mode.'), {
-    status: 403,
-    code: 'E_DIRECT_STORE_NO_RAW_SETTINGS',
-  });
+const SECRET_KEY_RE = /(?:secret|password|passphrase|credential|api_?key|private_?key|token)$/i;
+const tomlKey = (k: string): string => (/^[\w-]+$/.test(k) ? k : JSON.stringify(k));
+
+function tomlValue(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.filter((x) => x != null).map(tomlValue).join(', ')}]`;
+  if (isObj(v)) {
+    const rows = Object.entries(v).filter(([, x]) => x != null)
+      .map(([k, x]) => `${tomlKey(k)} = ${SECRET_KEY_RE.test(k) ? '"[REDACTED]"' : tomlValue(x)}`);
+    return rows.length ? `{ ${rows.join(', ')} }` : '{}';
+  }
+  return JSON.stringify(v);
+}
+
+/** Renders settings saved in the Store as TOML, so View TOML works without a `config.toml` on disk. */
+export async function readRawSettingsDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+): Promise<{ readonly file: Awaited<ReturnType<typeof fetchSettingsValuesDirect>>['file']; readonly toml: string }> {
+  const { file, values } = await fetchSettingsValuesDirect(client, binding);
+  const rows: string[] = [];
+  const walk = (path: string, v: unknown): void => {
+    if (v == null) return;
+    if (isObj(v)) for (const [k, x] of Object.entries(v)) walk(`${path}.${tomlKey(k)}`, x);
+    else rows.push(`${path} = ${SECRET_KEY_RE.test(path) ? '"[REDACTED]"' : tomlValue(v)}`);
+  };
+  // Stored keys are already dotted paths, such as `models.default`.
+  for (const [k, v] of Object.entries(values)) walk(k.split('.').map(tomlKey).join('.'), v);
+  return { file, toml: rows.sort().map((r) => `${r}\n`).join('') };
 }
 
 // ---------------------------------------------------------------------------

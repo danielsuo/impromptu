@@ -2040,7 +2040,6 @@ describe('workbench Direct-Store adapter (Option B)', () => {
       fetchSettingsValuesDirect,
       patchSettingsDirect,
       patchSettingsOutcomeDirect,
-      rejectRawSettingsDirect,
       handleUserNavRailSync,
       cancelUserNavRailSync,
     } = await import('../direct_store.ts');
@@ -2416,7 +2415,71 @@ describe('workbench Direct-Store adapter (Option B)', () => {
     const truncOutcome = await patchSettingsOutcomeDirect(client, b7, 'v0', [{ op: 'set', path: 'ui.nav_rail', value: { order: ['chat'] } }]);
     assert.equal(truncOutcome['ok'], false);
     assert.equal(truncOutcome['code'], 'E_BODY_TRUNCATED');
-    assert.throws(() => rejectRawSettingsDirect(), (e: unknown) => (e as { code?: string }).code === 'E_DIRECT_STORE_NO_RAW_SETTINGS');
+  });
+
+  it('replaces a live stream that errors for good, resuming from its last event', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { createDirectStoreSyncTransport } = await import('../direct_store.ts');
+    interface FakeEs { url: string; closed: boolean; onopen: (() => void) | null; onerror: (() => void) | null; fns: Map<string, (ev: Event) => void> }
+    const streams: FakeEs[] = [];
+    const client = createImpClient({
+      fetch: async () => jsonRes({ auth_required: false, authenticated: true }),
+      createEventSource: (url) => {
+        const es: FakeEs = { url, closed: false, onopen: null, onerror: null, fns: new Map() };
+        streams.push(es);
+        return Object.assign(es, {
+          addEventListener: (k: string, fn: (ev: Event) => void) => { es.fns.set(k, fn); },
+          close: () => { es.closed = true; },
+        }) as never;
+      },
+    });
+    const binding = bindDirectStoreConfig(client, { stores: [{ id: 'main', url: '/stores/main' }], activeStoreId: 'main' });
+    const ac = new AbortController();
+    const tr = createDirectStoreSyncTransport({ client, binding });
+    const states: string[] = [];
+    tr.connectMany([], (ev) => { if (ev.kind === 'status') states.push(ev.state); }, ac.signal);
+    const send = (kind: string, data: object): void => streams.at(-1)!.fns.get(kind)!({ data: JSON.stringify(data) } as unknown as Event);
+
+    streams[0]!.onopen!();
+    send('hello', { head_seq: 40, store_uid: 'u1', schema_version: 1 });
+    send('store_event', { seq: 41, kind: 'task.updated', target: 't' });
+    streams[0]!.onerror!();
+    t.mock.timers.tick(3_000);
+    assert.equal(streams.length, 2, 'one replacement stream');
+    assert.equal(streams[0]!.closed, true);
+    assert.match(streams[1]!.url, /since_seq=41/);
+    streams[1]!.onopen!();
+    assert.deepEqual(states, ['live', 'reconnecting', 'live']);
+
+    // A stream that reopens by itself is left alone, and abort cancels a pending replacement.
+    streams[1]!.onerror!();
+    streams[1]!.onopen!();
+    t.mock.timers.tick(60_000);
+    assert.equal(streams.length, 2);
+    streams[1]!.onerror!();
+    ac.abort();
+    t.mock.timers.tick(60_000);
+    assert.equal(streams.length, 2);
+  });
+
+  it('readRawSettingsDirect renders stored settings as TOML and redacts secrets', async () => {
+    const { readRawSettingsDirect } = await import('../direct_store.ts');
+    const body = { schema_hash: 'x', 'models.default': 'a "b"', 'plugins.my.plugin': { on: true, n: 2, api_key: 'sk-1' }, 'x.token': 'sk-2', list: [1, 'two'], gone: null };
+    const client = createImpClient({
+      fetch: async () => jsonRes({
+        result: { Snapshot: { results: [{ Node: { id: 'policy:store.settings', version: 1, body } }, { Nodes: [] }, { Nodes: [] }, { Nodes: [] }] } },
+      }, 200, { 'x-imp-store-seq': '5' }),
+    });
+    const { toml } = await readRawSettingsDirect(client, bindDirectStoreConfig(client, { stores: [{ id: 'main', url: '/stores/main' }] }));
+    assert.equal(toml, [
+      'list = [1, "two"]',
+      'models.default = "a \\"b\\""',
+      'plugins.my.plugin.api_key = "[REDACTED]"',
+      'plugins.my.plugin.n = 2',
+      'plugins.my.plugin.on = true',
+      'x.token = "[REDACTED]"',
+      '',
+    ].join('\n'));
   });
 
   it('skips loading approvals.js on zero-pending or failed direct-store fetchPendingApprovals and loads it when pending', async () => {
@@ -3281,12 +3344,9 @@ describe('workbench Direct-Store adapter (Option B)', () => {
     const sources = await fetchAttachmentSourcesDirect(dsClient, binding, { signal: sig });
     assert.deepEqual(sources, [{ plugin: 'fs', id: 'workspace', label: 'fs:workspace' }]);
 
-    // 5. getRawSettings fails closed in Direct-Store mode and fetches GET /api/settings/raw in HTTP mode.
-    await assert.rejects(
-      () => backend.settings.getRawSettings(),
-      (err: unknown) => (err as { status?: number; code?: string }).status === 403
-        && (err as { code?: string }).code === 'E_DIRECT_STORE_NO_RAW_SETTINGS',
-    );
+    // 5. getRawSettings renders Store settings in Direct-Store mode (never the host's config.toml)
+    //    and fetches GET /api/settings/raw in HTTP mode.
+    assert.equal((await backend.settings.getRawSettings()).file.path, 'policy:store.settings');
 
     const httpSeen: Array<{ url: string; method: string; cache?: string }> = [];
     let rawOk = true;

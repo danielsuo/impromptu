@@ -31,6 +31,8 @@ pub mod channel_policy;
 #[cfg(feature = "store")]
 pub mod chat_digest;
 #[cfg(feature = "store")]
+pub mod command_handlers;
+#[cfg(feature = "store")]
 pub mod commit_policy;
 #[cfg(feature = "store")]
 pub mod conversation;
@@ -267,6 +269,8 @@ pub use brief_policy::{
     MAX_BRIEF_DISMISSED_ITEMS, MAX_BRIEF_ITEM_ID_LEN, MAX_BRIEF_REVISION_LEN,
     MAX_BRIEF_SNOOZED_ITEMS, MAX_BRIEF_SNOOZE_HORIZON_MS,
 };
+#[cfg(feature = "store")]
+pub use command_handlers::{register_swarm_command_handlers, SWARM_COMMAND_OPS};
 #[cfg(feature = "store")]
 pub use commit_policy::{
     message_view_commit_validator, reaction_commit_normalizer, reaction_commit_validator,

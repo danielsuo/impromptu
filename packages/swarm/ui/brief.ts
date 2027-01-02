@@ -212,6 +212,9 @@ const ACT_META: Readonly<Record<string, readonly [string, string]>> = {
 };
 export { actionIcon };
 
+/** While Brief is off screen, its count still follows the Store, at most this often. */
+const BG_REFRESH_MS = 15_000;
+
 export function createBriefController(opts: BriefControllerOptions): BriefController {
   const { doc, signal: sig } = opts, now = opts.now ?? Date.now;
   const client = opts.client !== undefined ? opts.client : createImpClient();
@@ -249,18 +252,18 @@ export function createBriefController(opts: BriefControllerOptions): BriefContro
   };
   const syncBadge = (): void => {
     const p = projected.peek();
-    emitBadge(p && (active || busy.size || hidden.peek().size) && !isSwarmAuthBlocked(opts.sync?.peek()) ? p.decide_count : null);
+    emitBadge(p && !isSwarmAuthBlocked(opts.sync?.peek()) ? p.decide_count : null);
   };
   const clrT = (): void => { if (deb !== null) { clearTimeout(deb); deb = null; } if (exp !== null) { clearTimeout(exp); exp = null; } };
   const armExp = (ts: number | null, srvNow?: number, fromCache = false): boolean => {
     if (exp !== null) { clearTimeout(exp); exp = null; }
     expAtMs = isNum(ts) ? (!fromCache && isNum(srvNow) ? now() + Math.max(0, ts - srvNow) : ts) : null;
     const expired = fromCache && expAtMs !== null && expAtMs <= now();
-    if (active && !sig.aborted && expAtMs !== null) {
+    if (!sig.aborted && expAtMs !== null) {
       if (expired) {
         if (!isOffline()) void refresh({ invalidate: true });
       } else {
-        exp = setTimeout(() => { exp = null; if (active && !sig.aborted && !isOffline()) void refresh({ invalidate: true }); }, Math.max(250, Math.min(2_147_000_000, expAtMs - now() + 25)));
+        exp = setTimeout(() => { exp = null; if (!sig.aborted && !isOffline()) void refresh({ invalidate: true }); }, Math.max(250, Math.min(2_147_000_000, expAtMs - now() + 25)));
       }
     }
     return expired;
@@ -272,11 +275,11 @@ export function createBriefController(opts: BriefControllerOptions): BriefContro
     emitBadge(null, wipeCs);
   };
   const sched = (): void => {
-    if (!active || blocked() || isOffline() || deb !== null) return;
+    if (blocked() || isOffline() || deb !== null) return;
     deb = setTimeout(() => {
       deb = null;
-      if (active && !sig.aborted) void refresh(expAtMs !== null && expAtMs <= now() ? { invalidate: true } : undefined);
-    }, 180);
+      if (!sig.aborted) void refresh(expAtMs !== null && expAtMs <= now() ? { invalidate: true } : undefined);
+    }, active ? 180 : BG_REFRESH_MS);
   };
   const setHid = (id: string, rev: string | null): void => {
     const m = new Map(hidden.peek());
@@ -515,7 +518,7 @@ export function createBriefController(opts: BriefControllerOptions): BriefContro
       wipe(why === 'auth' || why === 'purge' ? 'Sign in required.' : '', why !== 'unmount');
       if (why === 'scope' || why === 'reset') sched();
     },
-    onLive: () => { if (active) sched(); },
+    onLive: () => { sched(); },
   });
   if (opts.subscribeStoreDelta) sig.addEventListener('abort', opts.subscribeStoreDelta((ev) => { if (isBriefDelta(ev)) sched(); }, sig), { once: true });
   if (opts.chromeSummary) {
@@ -531,7 +534,9 @@ export function createBriefController(opts: BriefControllerOptions): BriefContro
     setActive(n) {
       if (active === n) return;
       active = n; syncBadge();
-      if (n) { const wasExp = expAtMs !== null && expAtMs <= now(); armExp(expAtMs, undefined, wasExp); if (!wasExp) sched(); } else clrT();
+      if (n) {
+        if (deb !== null) { clearTimeout(deb); deb = null; }
+        const wasExp = expAtMs !== null && expAtMs <= now(); armExp(expAtMs, undefined, wasExp); if (!wasExp) sched(); }
     },
     setSources(next, refreshNow = true) {
       if (sameSourceList(sources.peek(), next)) return;
@@ -584,6 +589,19 @@ export function acquireBriefController(doc: Document, ctx: WidgetContext, o: Swa
 }
 
 setBriefCtlAcquirer(acquireBriefController);
+
+/** Keeps the nav count live from app start, whether or not Brief has been opened. */
+export function watchBriefCount(
+  doc: Document,
+  host: SwarmBriefMountOptions & { readonly state?: { readonly sync?: unknown } | undefined },
+  signal: AbortSignal,
+): void {
+  if (signal.aborted || getBriefController(doc)) return;
+  const ctl = acquireBriefController(doc, { state: host.state ?? {}, signal } as unknown as WidgetContext, host);
+  ctl.setActive(false);
+  ctl.hydrateFromCache();
+  void ctl.refresh();
+}
 
 export async function runBriefReplyCommand(
   doc: Document | null, args: Readonly<Record<string, unknown>>, cmdCtx: Pick<CommandContext, 'clientOpId' | 'signal'>,
@@ -738,6 +756,7 @@ export function createSwarmBriefFactory(opts: SwarmBriefMountOptions = {}): Widg
     const sig = ctx.signal; if (sig.aborted) return;
     const doc = root.ownerDocument; ensureBriefCss(doc); defineScroll();
     const ctl = acquireBriefController(doc, ctx, opts), params = observeParams(ctx);
+    ctl.setActive(true);
     const activeItem = computed(() => isStr(params.value['item']) ? params.value['item'].trim() : '');
     const querySig = computed(() => isStr(params.value['q']) ? params.value['q'].trim() : '');
     const setQ = (q: string): void => navBrief(ctx, { view: 'brief', q: q.trim(), replace: true });
