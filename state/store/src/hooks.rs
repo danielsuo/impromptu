@@ -912,6 +912,7 @@ impl StoreHooks {
         let root = meta.root.clone().unwrap_or_else(RootCascade::new);
 
         let distributed = backend.is_distributed();
+        let max_attempts = if distributed { MAX_DISTRIBUTED_BEFORE_RETRIES } else { 1 };
 
         let (result, before_emits) = {
             let gate_guard = if distributed {
@@ -1062,10 +1063,9 @@ impl StoreHooks {
                     FencedCommitOutcome::FenceLost => {
                         return Err(LeaseFenceGuard::mark_lost(meta.lease_fence.as_ref()));
                     }
-                    // `commit_gate` orders only this hook pipeline. Other stores on the same local
-                    // backend can still change a node that hooks read, so retry here too.
                     FencedCommitOutcome::Failed(CommitError::PreconditionFailed(_))
-                        if attempt < MAX_DISTRIBUTED_BEFORE_RETRIES
+                        if distributed
+                            && attempt < max_attempts
                             && explicit_preconditions_hold(backend.as_ref(), preconditions) =>
                     {
                         continue;
