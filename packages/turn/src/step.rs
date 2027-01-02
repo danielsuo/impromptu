@@ -1260,6 +1260,16 @@ async fn finalize_model_reply(
                 .filter(|s| !s.is_empty())
         })
         .or(final_model);
+    // Prefer a provider/env-qualified signature domain for `Message.model` when supplied,
+    // leaving `model.done` / `step.done` / `reply.meta["model"]` on the catalog model ID.
+    let message_model = r
+        .meta
+        .get("canonical_model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| stamped_model.clone());
     let now_stamp = current_now_stamp(timezone);
     let mut md = json!({
         "turn": num,
@@ -1284,7 +1294,7 @@ async fn finalize_model_reply(
     let mut m = Message::user(&r.text);
     m.role = "model".into();
     (m.thought, m.signature, m.calls, m.model) =
-        (r.thought.clone(), r.signature.clone(), r.calls.clone(), stamped_model);
+        (r.thought.clone(), r.signature.clone(), r.calls.clone(), message_model);
     ctx.update_turn_state(|s| Arc::make_mut(&mut s.messages).push(m));
     let mut sd = json!(&r);
     (sd["turn"], sd["step"], sd["attempt"], sd["now"], sd["reply"]) =

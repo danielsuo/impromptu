@@ -411,6 +411,10 @@ async fn gemini_catalog_discovery_probe_and_plugin_tool() {
             "data: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"done\"}]}}],\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":2}}\n\n",
             "data: [DONE]\n\n"
         )),
+        Resp::sse(concat!(
+            "data: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"bare-ok\",\"thoughtSignature\":\"c2lnLWdlbQ==\"}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        )),
     ])
     .await;
     let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -510,6 +514,65 @@ async fn gemini_catalog_discovery_probe_and_plugin_tool() {
     assert_eq!(*streamed.lock().unwrap(), "stream-done");
     assert_eq!(mc_res.reply.text, "stream-done");
     assert!(mc_res.reply.meta.contains_key("catalog_delta"));
+    assert_eq!(
+        mc_res.reply.meta.get("canonical_model"),
+        Some(&json!("gemini/gemini-2.5-pro"))
+    );
+
+    // Bare model slugs also return a provider-qualified canonical_model matching
+    // build_generate_payload's signature domain (without adding a bare meta["model"]).
+    let bare_res: ModelCompleteResult = peer
+        .stream_typed(
+            METHOD_MODEL_COMPLETE,
+            &ModelCompleteParams {
+                model: "gemini-2.5-pro".into(),
+                messages: vec![Message::user("hi again")],
+                tool_specs: Vec::new(),
+                stream: true,
+                effort: None,
+            },
+            None,
+            None,
+            |_: StreamChunk| Ok(()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bare_res.reply.text, "bare-ok");
+    assert_eq!(bare_res.reply.meta.get("model"), None);
+    let bare_canon = bare_res
+        .reply
+        .meta
+        .get("canonical_model")
+        .and_then(Value::as_str)
+        .expect("canonical_model stamped for bare slug");
+    assert_eq!(bare_canon, "gemini/gemini-2.5-pro");
+    let roundtrip = impromptu_gemini::wire::build_gemini_request_body(
+        &[
+            Message::user("hi again"),
+            Message {
+                role: "model".into(),
+                content: bare_res.reply.text,
+                signature: bare_res.reply.signature,
+                model: Some(bare_canon.to_string()),
+                ..Default::default()
+            },
+            Message::user("next"),
+        ],
+        &[],
+        &impromptu_gemini::wire::GeminiRequestOpts {
+            target_model: impromptu_gemini::canonical_provider_model_id(
+                "gemini",
+                None,
+                "gemini-2.5-pro",
+            )
+            .as_deref(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        roundtrip["contents"][1]["parts"][0]["thoughtSignature"],
+        json!("c2lnLWdlbQ==")
+    );
 
     peer.notify(
         METHOD_PLUGIN_SHUTDOWN,

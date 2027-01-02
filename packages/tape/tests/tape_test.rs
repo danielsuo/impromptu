@@ -659,6 +659,89 @@ async fn tape_replay_and_fork_preserve_per_message_model_stamps_across_swaps() {
 }
 
 #[tokio::test]
+async fn tape_replay_and_fork_prefer_canonical_model_over_bare_model_meta() {
+    let setup = |b: Arc<MockModel>, texts: &[&str]| {
+        let mut base = Context::with_model(b);
+        impromptu_turn::Turn::default().register(&mut base);
+        send_exts(base, texts, true)
+    };
+    let tmp = td();
+    let r1 = Ok(ModelReply {
+        text: "from-prod".into(),
+        signature: Some("sig-prod".into()),
+        meta: json!({"model": "alpha", "canonical_model": "  acme/alpha  "})
+            .as_object()
+            .unwrap()
+            .clone(),
+        ..Default::default()
+    });
+    let r2 = Ok(ModelReply {
+        text: "from-blank".into(),
+        signature: Some("sig-blank".into()),
+        meta: json!({"model": "beta", "canonical_model": "   "})
+            .as_object()
+            .unwrap()
+            .clone(),
+        ..Default::default()
+    });
+    let r3 = Ok(ModelReply {
+        text: "from-non-string".into(),
+        signature: Some("sig-non-string".into()),
+        meta: json!({"model": "gamma", "canonical_model": 7})
+            .as_object()
+            .unwrap()
+            .clone(),
+        ..Default::default()
+    });
+    let r4 = Ok(ModelReply {
+        text: "from-hint".into(),
+        signature: Some("sig-hint".into()),
+        meta: json!({"model": "  ", "canonical_model": ""})
+            .as_object()
+            .unwrap()
+            .clone(),
+        ..Default::default()
+    });
+    let mut ctx = setup(
+        Arc::new(MockModel::scripted(vec![r1, r2, r3, r4])),
+        &["p1", "p2", "p3", "p4"],
+    );
+    ctx.update_turn_state(|s| {
+        s.plugin_state.insert("model_hint".into(), json!({"model": "acme/hinted"}));
+    });
+    let tape = Tape::session(tmp.path(), "canon-model-sess").run(&mut ctx).await.unwrap();
+
+    let reloaded = recon(&tape, None);
+    assert_eq!(reloaded.state.messages.len(), 8);
+    assert_eq!(reloaded.state.messages[1].model.as_deref(), Some("acme/alpha"));
+    assert_eq!(reloaded.state.messages[1].signature.as_deref(), Some("sig-prod"));
+    assert_eq!(reloaded.state.messages[3].model.as_deref(), Some("beta"));
+    assert_eq!(reloaded.state.messages[5].model.as_deref(), Some("gamma"));
+    assert_eq!(reloaded.state.messages[7].model.as_deref(), Some("acme/hinted"));
+
+    // Forking at turn-1 keeps the canonical prod domain and distinguishes a staging reply
+    // carrying the same bare catalog model slug.
+    let forked = recon(&tape, Some("canon-model-sess:turn-1"));
+    assert_eq!(forked.state.messages.len(), 2);
+    assert_eq!(forked.state.messages[1].model.as_deref(), Some("acme/alpha"));
+    let r_staging = Ok(ModelReply {
+        text: "from-staging".into(),
+        signature: Some("sig-staging".into()),
+        meta: json!({"model": "alpha", "canonical_model": "acme:staging/alpha"})
+            .as_object()
+            .unwrap()
+            .clone(),
+        ..Default::default()
+    });
+    let mut ctx_s = setup(Arc::new(MockModel::scripted(vec![r_staging])), &["p2-fork"]);
+    forked.apply(&mut ctx_s);
+    let tape_s = Tape::session(tmp.path(), "canon-model-sess").run(&mut ctx_s).await.unwrap();
+    let reloaded_s = recon(&tape_s, None);
+    assert_eq!(reloaded_s.state.messages[1].model.as_deref(), Some("acme/alpha"));
+    assert_eq!(reloaded_s.state.messages[3].model.as_deref(), Some("acme:staging/alpha"));
+}
+
+#[tokio::test]
 async fn tape_branch_state_io_and_fork_isolate_scoped_keys_across_fork_and_resume() {
     use impromptu_core::{StateFn, StatePutFn};
     use impromptu_tape::{

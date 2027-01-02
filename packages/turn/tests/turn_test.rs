@@ -3886,3 +3886,120 @@ async fn automation_authoring_hint_gates_compaction_and_cleanup() {
         assert!(ctx.turn_state().messages.first().is_none_or(|m| m.role != "system"));
     }
 }
+
+#[tokio::test]
+async fn canonical_model_meta_stamps_message_model_without_changing_event_model() {
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_c = Arc::clone(&step);
+    let seen_prev_models = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let seen_c = Arc::clone(&seen_prev_models);
+
+    let mut ctx = Context::new();
+    ctx.set_model(named_model(Some("alpha-1"), move |msgs| {
+        if let Some(last_model) = msgs.iter().rev().find(|m| m.role == "model") {
+            seen_c.lock().unwrap().push(last_model.model.clone());
+        }
+        let n = step_c.fetch_add(1, Ordering::SeqCst);
+        let (text, calls, meta) = match n {
+            // Step 0: qualified canonical_model (with whitespace) alongside bare catalog model.
+            0 => (
+                "",
+                vec![tc("c1", "ping", json!({}))],
+                json!({"model": "alpha-1", "canonical_model": "  acme:staging/alpha-1  "}),
+            ),
+            // Step 1: blank canonical_model falls back to meta["model"].
+            1 => (
+                "t1",
+                Vec::new(),
+                json!({"model": "alpha-1", "canonical_model": "   "}),
+            ),
+            // Step 2: non-string canonical_model falls back to meta["model"].
+            2 => (
+                "t2",
+                Vec::new(),
+                json!({"model": "alpha-2", "canonical_model": 42}),
+            ),
+            // Step 3: canonical_model without meta["model"] keeps event model on Model::model_id().
+            3 => (
+                "t3",
+                Vec::new(),
+                json!({"canonical_model": "acme/alpha-1"}),
+            ),
+            // Step 4: neither key set falls back to Model::model_id().
+            _ => ("t4", Vec::new(), json!({})),
+        };
+        Ok(ModelReply {
+            text: text.into(),
+            calls,
+            meta: meta.as_object().unwrap().clone(),
+            ..Default::default()
+        })
+    }));
+    ctx.tool(Func::tool(spec_t("ping"), |_| async { Ok(Output::text("pong")) }));
+    Turn::default().register(&mut ctx);
+
+    let events = Arc::new(Mutex::new(Vec::<(String, Value, Value)>::new()));
+    let ev_c = Arc::clone(&events);
+    ctx.on("record_models", ["model.done", "step.done"], move |inp, _| {
+        let ev_c = Arc::clone(&ev_c);
+        async move {
+            let p = inp.payload();
+            ev_c.lock().unwrap().push((
+                inp.kind().to_string(),
+                p["model"].clone(),
+                p["reply"]["model"].clone(),
+            ));
+            Ok(Output::default())
+        }
+    });
+
+    assert_eq!(run_single_turn_prompt(&mut ctx, "p1").await.unwrap(), "t1");
+    assert_eq!(run_single_turn_prompt(&mut ctx, "p2").await.unwrap(), "t2");
+    assert_eq!(run_single_turn_prompt(&mut ctx, "p3").await.unwrap(), "t3");
+    assert_eq!(run_single_turn_prompt(&mut ctx, "p4").await.unwrap(), "t4");
+
+    // Next-step wire messages immediately observe the stamped Message.model.
+    assert_eq!(
+        *seen_prev_models.lock().unwrap(),
+        vec![
+            Some("acme:staging/alpha-1".into()),
+            Some("alpha-1".into()),
+            Some("alpha-2".into()),
+            Some("acme/alpha-1".into()),
+        ]
+    );
+    let stored: Vec<Option<String>> = ctx
+        .turn_state()
+        .messages
+        .iter()
+        .filter(|m| m.role == "model")
+        .map(|m| m.model.clone())
+        .collect();
+    assert_eq!(
+        stored,
+        vec![
+            Some("acme:staging/alpha-1".into()),
+            Some("alpha-1".into()),
+            Some("alpha-2".into()),
+            Some("acme/alpha-1".into()),
+            Some("alpha-1".into()),
+        ]
+    );
+
+    // model.done and step.done keep the bare catalog/telemetry model untouched.
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            ("model.done".into(), json!("alpha-1"), json!("alpha-1")),
+            ("step.done".into(), json!("alpha-1"), json!("alpha-1")),
+            ("model.done".into(), json!("alpha-1"), json!("alpha-1")),
+            ("step.done".into(), json!("alpha-1"), json!("alpha-1")),
+            ("model.done".into(), json!("alpha-2"), json!("alpha-2")),
+            ("step.done".into(), json!("alpha-2"), json!("alpha-2")),
+            ("model.done".into(), json!("alpha-1"), Value::Null),
+            ("step.done".into(), Value::Null, Value::Null),
+            ("model.done".into(), json!("alpha-1"), Value::Null),
+            ("step.done".into(), Value::Null, Value::Null),
+        ]
+    );
+}

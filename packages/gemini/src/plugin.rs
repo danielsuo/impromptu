@@ -2,9 +2,9 @@
 
 use super::contract::{
     GeminiDiscoveredEventPayload, GeminiGroupConfig, GeminiUsageEventPayload, EVENT_CATALOG_DELTA,
-    EVENT_GEMINI_DISCOVERED, EVENT_GEMINI_USAGE, EVENT_MODELS_REFRESH, META_CATALOG_DELTA,
-    MODEL_NAME_GEMINI, MODEL_PREFIX_COLON, MODEL_PREFIX_SLASH, SCHEME_GEMINI, TOOL_GEMINI_DISCOVER,
-    TOOL_GEMINI_DISCOVER_DESC,
+    EVENT_GEMINI_DISCOVERED, EVENT_GEMINI_USAGE, EVENT_MODELS_REFRESH, META_CANONICAL_MODEL,
+    META_CATALOG_DELTA, MODEL_NAME_GEMINI, MODEL_PREFIX_COLON, MODEL_PREFIX_SLASH, SCHEME_GEMINI,
+    TOOL_GEMINI_DISCOVER, TOOL_GEMINI_DISCOVER_DESC,
 };
 use super::discover::discover_gemini_models_from_source;
 use super::{
@@ -414,6 +414,13 @@ pub async fn complete_gemini_rpc(
                 if let Ok(val) = serde_json::to_value(usage_to_catalog_delta(&ev)) {
                     reply.meta.insert(META_CATALOG_DELTA.into(), val);
                 }
+            }
+            if let Some(canonical) = super::canonical_provider_model_id(
+                SCHEME_GEMINI,
+                None,
+                &super::normalize_model_id(target_model),
+            ) {
+                reply.meta.entry(META_CANONICAL_MODEL.to_string()).or_insert_with(|| json!(canonical));
             }
             Ok(ModelCompleteResult { reply })
         }

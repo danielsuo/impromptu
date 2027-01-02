@@ -98,6 +98,7 @@ pub const GEMINI_CAPABILITIES_ALLOW: &[&str] = &[
 ];
 
 pub const META_CATALOG_DELTA: &str = "catalog_delta";
+pub const META_CANONICAL_MODEL: &str = "canonical_model";
 pub const USAGE_META_KEY: &str = "_plugin_usage";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

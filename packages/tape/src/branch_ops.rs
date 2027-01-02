@@ -189,17 +189,18 @@ pub(crate) fn apply_branch_model_record(
         *pending_calls = reply.calls.clone();
         let stamped_model = reply
             .meta
-            .get("model")
+            .get("canonical_model")
             .and_then(Value::as_str)
+            .and_then(non_empty)
+            .or_else(|| reply.meta.get("model").and_then(Value::as_str).and_then(non_empty))
             .or_else(|| {
                 state
                     .plugin_state
                     .get(MODEL_HINT_KEY)
                     .and_then(|v| v.get("model"))
                     .and_then(Value::as_str)
+                    .and_then(non_empty)
             })
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
             .map(String::from);
         let mut m = Message::user(&reply.text);
         m.role = "model".into();
