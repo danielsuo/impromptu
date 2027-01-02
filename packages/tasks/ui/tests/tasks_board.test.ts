@@ -6678,6 +6678,12 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
       { id: string; tags: string[]; body: Record<string, unknown> },
     ];
 
+    for (const c of commits) {
+      assert.ok(c.ops.some((op) => {
+        const e = op['PutEdge'] as { dst?: string; kind?: string } | undefined;
+        return e?.kind === 'assigned_to' && e.dst === 'agent:lead';
+      }), 'command is addressed to the lead');
+    }
     assert.equal(nudgeNode.id, 'cmd:op-nudge-1');
     assert.ok(nudgeNode.tags.includes('agent_command'));
     assert.ok(nudgeNode.tags.includes('status:queued'));

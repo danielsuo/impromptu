@@ -350,7 +350,7 @@ export async function sendCosControl(
 
   const base = normPrefix(opts.storeBaseUrl);
   const door = controlDoor(req.action);
-  const rawAssignee = req.assignee_agent?.trim() || 'agent:cos';
+  const rawAssignee = req.assignee_agent?.trim() || 'agent:lead';
   const assignee = /^(?:agent|role|human):.+/.test(rawAssignee)
     ? rawAssignee
     : `agent:${rawAssignee}`;
@@ -501,7 +501,7 @@ export async function sendCosCommitmentUpdate(
       target_ref: req.commitment_id,
       expected_rev: req.expected_version,
       door: 'two_way',
-      assignee: 'agent:cos',
+      assignee: 'agent:lead',
       params: params as JsonObject,
       ...(req.client_op_id ? { clientOpId: req.client_op_id } : {}),
       ...(req.scope_id && isValidScopeEnvelopeId(req.scope_id) ? { extraTags: [`scope_id:${req.scope_id}`] } : {}),

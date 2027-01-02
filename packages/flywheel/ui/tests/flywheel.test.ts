@@ -4439,6 +4439,9 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
     assert.equal(JSON.stringify((fwCommits[0]!.body as { ops: unknown }).ops), JSON.stringify((fwCommits[1]!.body as { ops: unknown }).ops));
     const approvalPut = ((fwCommits[0]!.body as { ops: Array<Record<string, unknown>> }).ops[0]!['PutNode']) as { body: Record<string, unknown> };
     assert.equal(approvalPut.body['op'], 'flywheel.control');
+    const assignedTo = (ops: Array<Record<string, unknown>>): unknown =>
+      ops.map((o) => o['PutEdge'] as Record<string, unknown> | undefined).find((e) => e?.['kind'] === 'assigned_to')?.['dst'];
+    assert.equal(assignedTo((fwCommits[0]!.body as { ops: Array<Record<string, unknown>> }).ops), 'agent:lead');
     assert.equal(approvalPut.body['params_sha256'], createHash('sha256').update(canon(kPayload)).digest('hex'));
 
     // 4. GET /api/v1/ops/{id} unwraps { record }, handles 409 E_OP_UNKNOWN, and propagates 5xx status
@@ -4464,6 +4467,16 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
     assert.equal(okDefer?.status, 200);
     const deferCommit = calls.find((c) => c.path === '/stores/s1/api/v1/commit' && (c.body as { client_op_id?: string }).client_op_id === 'triage-ok-1');
     assert.equal(((deferCommit?.body as { preconditions?: Array<{ NodeVersion?: { expected?: number } }> })?.preconditions?.[0]?.NodeVersion?.expected), 2);
+    // Accept co-commits the binding write, so the handler must expect the bumped version.
+    const okAccept = await fwOff.flywheelDirectFetch(dsClient, '/api/flywheel/triage/flywheel_binding%3Ab1/accept', {
+      method: 'POST',
+      body: JSON.stringify({ expected_revision: 'rev-2', client_op_id: 'triage-accept-1' }),
+    });
+    assert.equal(okAccept?.status, 200);
+    const acceptOps = (calls.find((c) => c.path === '/stores/s1/api/v1/commit' && (c.body as { client_op_id?: string }).client_op_id === 'triage-accept-1')!.body as { ops: Array<Record<string, unknown>> }).ops;
+    assert.equal(assignedTo(acceptOps), 'agent:lead');
+    const acceptCmd = acceptOps.map((o) => o['PutNode'] as { body?: Record<string, unknown> } | undefined).find((n) => n?.body?.['op'] === 'flywheel.triage');
+    assert.equal((acceptCmd?.body?.['params'] as Record<string, unknown>)['expected_version'], 3);
 
     // 6. Fail-closed 404 on unsupported Direct-Store route, 401/403 propagation, & zero legacy monolith calls
     const unsup = await fwOff.flywheelDirectFetch(dsClient, '/api/flywheel/unknown');

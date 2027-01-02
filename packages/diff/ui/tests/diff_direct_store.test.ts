@@ -60,6 +60,10 @@ describe('diff Direct-Store adapter (Option B)', () => {
         if (u === 'http://127.0.0.1:7710/api/v1/commit') {
           const putNode = b.ops?.[0]?.PutNode;
           const op = putNode?.body?.op;
+          assert.ok(
+            b.ops.some((o: { PutEdge?: { dst?: string; kind?: string } }) => o.PutEdge?.kind === 'assigned_to' && o.PutEdge.dst === 'agent:lead'),
+            `${op} is addressed to the lead`,
+          );
           let result: unknown = {};
           if (op === 'diff.changes') result = { schema_version: 1, providers: [], page: { items: [{ change_ref: 'git:HEAD', title: 'Test' }] } };
           else if (op === 'diff.snapshot') result = { schema_version: 1, change_ref: 'git:HEAD', snapshot_hash: 'h1', files: [] };
