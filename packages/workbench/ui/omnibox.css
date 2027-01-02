@@ -1110,6 +1110,7 @@
   .imp-wb-topbar > .imp-wb-active-filters {
     flex: 1 0 0;
     min-inline-size: calc(2 * var(--imp-space-8));
+    margin-inline-start: var(--imp-space-1);
     container: imp-af / inline-size;
   }
 
