@@ -124,10 +124,19 @@ impl UpdateDetector for CommandDetector {
     }
 }
 
+/// Detects updates for a managed source checkout (`head` channel): either new upstream commits, or
+/// a checkout that already advanced past the running build without being rebuilt.
 pub struct GitRepoDetector {
     pub repo: PathBuf,
     pub remote: String,
     pub branch: Option<String>,
+    /// Version of the running binary (see [`build_version`]).
+    pub running_version: String,
+}
+
+fn semver_key(raw: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = parse_canonical_semver(raw)?.split('.').map(str::parse::<u32>);
+    Some((parts.next()?.ok()?, parts.next()?.ok()?, parts.next()?.ok()?))
 }
 
 impl GitRepoDetector {
@@ -139,6 +148,18 @@ impl GitRepoDetector {
             return Err(format!("git {} failed (exit {code}): {}", args.join(" "), out.trim()));
         }
         Ok(out.trim().to_string())
+    }
+
+    /// Returns the committed workspace version at `rev` when it is newer than the running build.
+    ///
+    /// Reads the commit rather than the working tree so uncommitted edits never affect the result,
+    /// and returns `None` when the version is missing or unparseable.
+    async fn unbuilt_version(&self, rev: &str) -> Option<String> {
+        let manifest = self.git(&["show", &format!("{rev}:Cargo.toml")]).await.ok()?;
+        let parsed: toml::Value = toml::from_str(&manifest).ok()?;
+        let version = parsed.get("workspace")?.get("package")?.get("version")?.as_str()?;
+        (semver_key(version)? > semver_key(&self.running_version)?)
+            .then(|| version.trim().to_string())
     }
 }
 
@@ -172,7 +193,24 @@ impl UpdateDetector for GitRepoDetector {
                 return Ok(None);
             };
             if remote_sha == local_sha {
-                return Ok(None);
+                // The checkout matches upstream, but the running binary may predate it.
+                let Some(version) = self.unbuilt_version(&local_sha).await else {
+                    return Ok(None);
+                };
+                let summary = self.git(&["log", "-1", "--oneline", &local_sha]).await.ok();
+                return Ok(Some(UpdateCandidate {
+                    source: "git".into(),
+                    current_rev: None,
+                    target_rev: local_sha,
+                    summary,
+                    metadata: json!({
+                        "repo": self.repo,
+                        "remote": self.remote,
+                        "ref": remote_ref,
+                        "current_version": self.running_version,
+                        "available_version": version,
+                    }),
+                }));
             }
             let _ = self.git(&["fetch", "--quiet", "--", remote, &remote_ref]).await;
             let summary = self

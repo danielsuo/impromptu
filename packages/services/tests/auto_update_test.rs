@@ -6,7 +6,8 @@ use impromptu_services::auto_update::{
     Autoreloader, BuildInfo, CatalogProbeInput, CommandDetector, DetectorConfig, DirWatchDetector,
     GitHubReleaseDetector, GitRepoDetector, InstallChannel, LockAcquireError,
     PrecompiledBinaryUpdater, UpdateCandidate, UpdateDetector, UpdateFuture, UpdateOutcome,
-    UpdateSourceMode, Updater, UpdaterConfig, UpgradeConfig, DEFAULT_GITHUB_API_BASE,
+    UpdateSourceMode, Updater, UpdaterConfig, UpgradeConfig, VersionUpdateState,
+    DEFAULT_GITHUB_API_BASE,
     DEFAULT_GITHUB_RELEASE_REPO, DEFAULT_RELEASE_BASE_URL, INSTALL_METADATA_FILENAME,
     MAX_CMD_CAPTURE_BYTES,
 };
@@ -127,6 +128,7 @@ async fn git_repo_detector_finds_new_upstream_commit() {
         repo: local.clone(),
         remote: "origin".into(),
         branch: Some("main".into()),
+        running_version: "0.0.2757".into(),
     };
     assert!(det.probe().await.unwrap().is_none());
 
@@ -140,6 +142,61 @@ async fn git_repo_detector_finds_new_upstream_commit() {
     assert_eq!(cand.source, "git");
     assert_eq!(cand.target_rev, target_sha);
     assert!(cand.summary.as_deref().unwrap_or("").contains("v2 release"));
+}
+
+#[tokio::test]
+async fn git_repo_detector_reports_checkout_newer_than_running_build() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("skipping real git test: git binary unavailable in sandbox");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("upstream.git");
+    let local = tmp.path().join("local");
+    fs::create_dir_all(&bare).unwrap();
+    fs::create_dir_all(&local).unwrap();
+    git(&bare, &["init", "--bare", "-b", "main"]);
+    git(&local, &["init", "-b", "main"]);
+    let manifest = local.join("Cargo.toml");
+    fs::write(&manifest, "[workspace.package]\nversion = \"0.0.2760\"\n").unwrap();
+    git(&local, &["add", "."]);
+    git(&local, &["commit", "-m", "sync 2760"]);
+    git(&local, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&local, &["push", "origin", "main"]);
+    let head = git(&local, &["rev-parse", "HEAD"]);
+    let det = |running: &str| GitRepoDetector {
+        repo: local.clone(),
+        remote: "origin".into(),
+        branch: Some("main".into()),
+        running_version: running.into(),
+    };
+
+    // Checkout == upstream, but the running binary predates both.
+    let cand = det("0.0.2757").probe().await.unwrap().expect("stale build must be reported");
+    assert_eq!(cand.target_rev, head);
+    let snap = build_catalog_snapshot_from_probe(
+        &UpgradeConfig::default(),
+        CatalogProbeInput {
+            detector_channel: Some("git"),
+            probed: true,
+            candidate: Some(&cand),
+            build_info: BuildInfo::default(),
+            packages: Vec::new(),
+            checked_at_ms: 1_000,
+            read_only: false,
+        },
+    );
+    assert_eq!(snap.server.status, VersionUpdateState::UpdateAvailable);
+    assert_eq!(snap.server.current_version.as_deref(), Some("0.0.2757"));
+    assert_eq!(snap.server.available_version.as_deref(), Some("0.0.2760"));
+
+    // Same or newer running build stays up to date; versions compare numerically.
+    assert!(det("0.0.2760").probe().await.unwrap().is_none());
+    assert!(det("0.0.10000").probe().await.unwrap().is_none());
+
+    // An uncommitted version edit must not count as an update.
+    fs::write(&manifest, "[workspace.package]\nversion = \"0.0.9999\"\n").unwrap();
+    assert!(det("0.0.2760").probe().await.unwrap().is_none());
 }
 
 #[tokio::test]

@@ -1069,6 +1069,7 @@ fn build_detector_from_cfg(det: &DetectorConfig) -> Box<dyn UpdateDetector> {
                 repo: repo.clone(),
                 remote: remote.clone(),
                 branch: branch.clone(),
+                running_version: build_version().to_string(),
             }),
         )),
         DetectorConfig::GithubRelease {
