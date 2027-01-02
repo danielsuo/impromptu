@@ -132,6 +132,8 @@ pub struct GitRepoDetector {
     pub branch: Option<String>,
     /// Version of the running binary (see [`build_version`]).
     pub running_version: String,
+    /// Commit the running binary was built from, when stamped (see [`build_commit`]).
+    pub running_commit: Option<String>,
 }
 
 fn semver_key(raw: &str) -> Option<(u32, u32, u32)> {
@@ -160,6 +162,18 @@ impl GitRepoDetector {
         let version = parsed.get("workspace")?.get("package")?.get("version")?.as_str()?;
         (semver_key(version)? > semver_key(&self.running_version)?)
             .then(|| version.trim().to_string())
+    }
+
+    /// Returns whether the running build's commit is a strict ancestor of `rev`.
+    ///
+    /// Unstamped builds, and builds from a commit this history does not contain (a local branch or
+    /// another checkout), return `false` rather than offering an update that may be a downgrade.
+    async fn built_before(&self, rev: &str) -> bool {
+        let Some(running) = self.running_commit.as_deref() else {
+            return false;
+        };
+        !rev.starts_with(running)
+            && self.git(&["merge-base", "--is-ancestor", running, rev]).await.is_ok()
     }
 }
 
@@ -194,13 +208,14 @@ impl UpdateDetector for GitRepoDetector {
             };
             if remote_sha == local_sha {
                 // The checkout matches upstream, but the running binary may predate it.
-                let Some(version) = self.unbuilt_version(&local_sha).await else {
+                let version = self.unbuilt_version(&local_sha).await;
+                if version.is_none() && !self.built_before(&local_sha).await {
                     return Ok(None);
-                };
+                }
                 let summary = self.git(&["log", "-1", "--oneline", &local_sha]).await.ok();
                 return Ok(Some(UpdateCandidate {
                     source: "git".into(),
-                    current_rev: None,
+                    current_rev: self.running_commit.clone(),
                     target_rev: local_sha,
                     summary,
                     metadata: json!({

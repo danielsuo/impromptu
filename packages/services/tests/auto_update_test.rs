@@ -129,6 +129,7 @@ async fn git_repo_detector_finds_new_upstream_commit() {
         remote: "origin".into(),
         branch: Some("main".into()),
         running_version: "0.0.2757".into(),
+        running_commit: None,
     };
     assert!(det.probe().await.unwrap().is_none());
 
@@ -169,6 +170,7 @@ async fn git_repo_detector_reports_checkout_newer_than_running_build() {
         remote: "origin".into(),
         branch: Some("main".into()),
         running_version: running.into(),
+        running_commit: None,
     };
 
     // Checkout == upstream, but the running binary predates both.
@@ -193,6 +195,38 @@ async fn git_repo_detector_reports_checkout_newer_than_running_build() {
     // Same or newer running build stays up to date; versions compare numerically.
     assert!(det("0.0.2760").probe().await.unwrap().is_none());
     assert!(det("0.0.10000").probe().await.unwrap().is_none());
+
+    // Same version, but built from an older commit of this history.
+    fs::write(local.join("fix.txt"), "fix").unwrap();
+    git(&local, &["add", "."]);
+    git(&local, &["commit", "-m", "direct fix"]);
+    git(&local, &["push", "origin", "main"]);
+    let fixed = git(&local, &["rev-parse", "HEAD"]);
+    let built_from = |commit: &str| GitRepoDetector {
+        running_commit: Some(commit.into()),
+        ..det("0.0.2760")
+    };
+    let cand = built_from(&head).probe().await.unwrap().expect("older commit must be reported");
+    assert_eq!(cand.current_rev.as_deref(), Some(head.as_str()));
+    assert_eq!(cand.target_rev, fixed);
+    let snap = build_catalog_snapshot_from_probe(
+        &UpgradeConfig::default(),
+        CatalogProbeInput {
+            detector_channel: Some("git"),
+            probed: true,
+            candidate: Some(&cand),
+            build_info: BuildInfo::default(),
+            packages: Vec::new(),
+            checked_at_ms: 1_000,
+            read_only: false,
+        },
+    );
+    assert_eq!(snap.server.status, VersionUpdateState::UpdateAvailable);
+
+    // The current commit (full or abbreviated) and commits outside this history are not updates.
+    assert!(built_from(&fixed).probe().await.unwrap().is_none());
+    assert!(built_from(&fixed[..12]).probe().await.unwrap().is_none());
+    assert!(built_from("0123456789abcdef0123456789abcdef01234567").probe().await.unwrap().is_none());
 
     // An uncommitted version edit must not count as an update.
     fs::write(&manifest, "[workspace.package]\nversion = \"0.0.9999\"\n").unwrap();
