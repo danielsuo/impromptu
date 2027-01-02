@@ -1554,6 +1554,22 @@ l2_ui = ["clients/web/tests/surface_crawler_cdp.test.ts", "packages/workbench/ui
 l3_e2e = [".github/workflows/visual-checks.yml"]
 
 [[feature]]
+id = "oss.app_map"
+title = "App map that operates every control and gates lost reach"
+surface = "web"
+category = "tool"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [".github/workflows/map.yml", "tools/verify/map.ts", "tools/verify/map_extract.ts", "tools/verify/map_coverage.ts", "tools/verify/map_cdp.ts", "tools/verify/map_explore.ts", "tools/verify/map_store_host.ts", "tools/verify/map_store_seed.ts", "tools/verify/map_baseline.json"]
+owner_ref = "tools/verify"
+notes = "Extracts every view, modal, endpoint, and action, operates the rendered ones against the real server on a throwaway seeded Store, and fails on lost reach, unmapped controls, or new findings."
+[feature.test_layers]
+l1_unit = ["tools/verify/map.test.ts"]
+l2_ui = "na"
+l3_e2e = [".github/workflows/map.yml"]
+
+[[feature]]
 id = "oss.agents_skills_specs"
 title = "Core agent roles, OSS skills, and specs"
 surface = "sdk"

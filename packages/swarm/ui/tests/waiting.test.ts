@@ -2575,4 +2575,19 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
     assert.equal(cleared.viewerIds.size, 0);
     ac.abort();
   });
+
+  it('finds the root message of an open thread, whose row key is not its message id', async () => {
+    const rows: Record<string, unknown> = { 'root:m-1': { querySelector: () => 'root' }, 'm-2': { querySelector: () => 'reply' } };
+    const feed = {
+      items: [
+        { kind: 'message', key: 'root:m-1', message: { id: 'm-1' } },
+        { kind: 'message', key: 'm-2', message: { id: 'm-2' } },
+      ],
+      scrollToItem() {},
+      querySelector: (sel: string) => rows[/data-key="([^"]+)"/.exec(sel)![1]!.replace(/\\/g, '')] ?? null,
+    };
+    const { resolveFeedMessageTarget } = await import('../search_tags.ts');
+    assert.equal(await resolveFeedMessageTarget(feed as never, 'm-1'), 'root');
+    assert.equal(await resolveFeedMessageTarget(feed as never, 'm-2'), 'reply');
+  });
 });

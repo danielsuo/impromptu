@@ -240,7 +240,6 @@ function matchesMessageSearchTags(
 export async function resolveFeedMessageTarget(
   feed: ImpFeed<StreamRow> | null,
   msgId: string,
-  rowKey = msgId,
 ): Promise<HTMLElement | null> {
   if (!feed) return null;
   const find = (k: string): HTMLElement | null => {
@@ -248,7 +247,10 @@ export async function resolveFeedMessageTarget(
     return wrap?.querySelector<HTMLElement>('article, imp-message') ?? wrap;
   };
   const items: readonly StreamRow[] = Array.isArray(feed.items) ? feed.items : [];
-  if (!items.some((r) => r.key === rowKey)) {
+  // A thread's root row is keyed `root:<id>`, not by its bare message id.
+  const row = items.find((r) => r.key === msgId) ?? items.find((r) => r.kind === 'message' && r.message.id === msgId);
+  const rowKey = row?.key ?? msgId;
+  if (!row) {
     const cluster = items.find((r) => r.kind === 'audit-cluster' && r.messages.some((m) => m.id === msgId));
     if (cluster && cluster.kind === 'audit-cluster') {
       feed.scrollToItem?.(cluster.key, { align: 'center', focus: false });
