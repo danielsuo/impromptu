@@ -511,6 +511,9 @@ jobs:
           SIM_UDID="$(printf '%s' "${SIM_INFO}" | cut -f1)"
           SIM_NAME="$(printf '%s' "${SIM_INFO}" | cut -f2)"
           SIM_VER="$(printf '%s' "${SIM_INFO}" | cut -f3)"
+          # Wait for boot to finish: on a still-booting simulator, WebKit launches stall for minutes.
+          xcrun simctl boot "${SIM_UDID}" 2>/dev/null || true
+          xcrun simctl bootstatus "${SIM_UDID}" -b
           echo "[ios-sim] Running ImpromptuTests on ${SIM_NAME} (iOS ${SIM_VER}, ${SIM_UDID})"
           xcodebuild test \
             -project clients/mobile/ios/Impromptu.xcodeproj \
@@ -774,6 +777,9 @@ jobs:
           SIM_UDID="$(printf '%s' "${SIM_INFO}" | cut -f1)"
           SIM_NAME="$(printf '%s' "${SIM_INFO}" | cut -f2)"
           SIM_VER="$(printf '%s' "${SIM_INFO}" | cut -f3)"
+          # Wait for boot to finish: on a still-booting simulator, WebKit launches stall for minutes.
+          xcrun simctl boot "${SIM_UDID}" 2>/dev/null || true
+          xcrun simctl bootstatus "${SIM_UDID}" -b
           echo "[ios-sim] Running ImpromptuTests on ${SIM_NAME} (iOS ${SIM_VER}, ${SIM_UDID})"
           xcodebuild test \
             -project clients/mobile/ios/Impromptu.xcodeproj \
