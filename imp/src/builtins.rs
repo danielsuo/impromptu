@@ -104,6 +104,22 @@ fn launch_cfg_path(launch: &InprocLaunch) -> Option<PathBuf> {
     launch.config_path().or_else(|| resolve_config_path(None))
 }
 
+/// True when the turn is bound to a Scope. Such a plugin must not get a [`PluginStoreHost`], which
+/// opens the whole Store file by path: without one it can only use the host's Store RPC, which
+/// enforces the `ScopeToken`.
+///
+/// [`PluginStoreHost`]: impromptu_core::state::PluginStoreHost
+fn launch_is_scope_bound(launch: &InprocLaunch) -> bool {
+    #[cfg(feature = "pkg-store")]
+    let bound = launch.env_var(crate::scope_binding::SCOPE_BOUND_TURN_ENV).is_some();
+    #[cfg(not(feature = "pkg-store"))]
+    let bound = {
+        let _ = launch;
+        false
+    };
+    bound
+}
+
 /// Builds the [`BuiltinEntry`] list for all 30 first-party OSS plugins.
 pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
     vec![
@@ -124,19 +140,16 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
             Some(include_str!("../../agent/plugin.toml")),
             |launch, r, w| async move {
                 #[cfg(feature = "pkg-store")]
-                {
-                    impromptu_agents::run_plugin_io_with_env_and_host(
+                if !launch_is_scope_bound(&launch) {
+                    return impromptu_agents::run_plugin_io_with_env_and_host(
                         r,
                         w,
                         &launch.spec.env,
                         Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
                     )
-                    .await
+                    .await;
                 }
-                #[cfg(not(feature = "pkg-store"))]
-                {
-                    impromptu_agents::run_plugin_io_with_env(r, w, &launch.spec.env).await
-                }
+                impromptu_agents::run_plugin_io_with_env(r, w, &launch.spec.env).await
             },
         ),
         #[cfg(feature = "pkg-claude")]
@@ -192,7 +205,11 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
             |launch, r, w| async move {
                 let cfg = launch_cfg_path(&launch);
                 let role = launch.spec.host.role.as_deref();
-                let rt = build_builtin_cron_runtime(cfg.as_deref(), role, None)?;
+                let rt = if launch_is_scope_bound(&launch) {
+                    automation_host::build_scope_bound_cron_runtime(cfg.as_deref(), role)?
+                } else {
+                    build_builtin_cron_runtime(cfg.as_deref(), role, None)?
+                };
                 impromptu_automations::run_plugin_io(r, w, rt).await
             },
         ),
@@ -203,19 +220,16 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
             Some(include_str!("../../packages/feedback/plugin.toml")),
             |launch, r, w| async move {
                 #[cfg(feature = "pkg-store")]
-                {
-                    impromptu_feedback::run_plugin_io_with_env_and_host(
+                if !launch_is_scope_bound(&launch) {
+                    return impromptu_feedback::run_plugin_io_with_env_and_host(
                         r,
                         w,
                         &launch.spec.env,
                         Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
                     )
-                    .await
+                    .await;
                 }
-                #[cfg(not(feature = "pkg-store"))]
-                {
-                    impromptu_feedback::run_plugin_io_with_env(r, w, &launch.spec.env).await
-                }
+                impromptu_feedback::run_plugin_io_with_env(r, w, &launch.spec.env).await
             },
         ),
         #[cfg(feature = "pkg-flywheel")]
@@ -225,19 +239,16 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
             Some(include_str!("../../packages/flywheel/plugin.toml")),
             |launch, r, w| async move {
                 #[cfg(feature = "pkg-store")]
-                {
-                    impromptu_flywheel::run_plugin_io_with_env_and_host(
+                if !launch_is_scope_bound(&launch) {
+                    return impromptu_flywheel::run_plugin_io_with_env_and_host(
                         r,
                         w,
                         &launch.spec.env,
                         Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
                     )
-                    .await
+                    .await;
                 }
-                #[cfg(not(feature = "pkg-store"))]
-                {
-                    impromptu_flywheel::run_plugin_io_with_env(r, w, &launch.spec.env).await
-                }
+                impromptu_flywheel::run_plugin_io_with_env(r, w, &launch.spec.env).await
             },
         ),
         #[cfg(feature = "pkg-fs")]
@@ -271,19 +282,16 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
             Some(include_str!("../../packages/github/plugin.toml")),
             |launch, r, w| async move {
                 #[cfg(feature = "pkg-store")]
-                {
-                    impromptu_github::run_plugin_io_with_env_and_host(
+                if !launch_is_scope_bound(&launch) {
+                    return impromptu_github::run_plugin_io_with_env_and_host(
                         r,
                         w,
                         &launch.spec.env,
                         Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
                     )
-                    .await
+                    .await;
                 }
-                #[cfg(not(feature = "pkg-store"))]
-                {
-                    impromptu_github::run_plugin_io_with_env(r, w, &launch.spec.env).await
-                }
+                impromptu_github::run_plugin_io_with_env(r, w, &launch.spec.env).await
             },
         ),
         #[cfg(feature = "pkg-grok")]
@@ -307,19 +315,16 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
             Some(include_str!("../../packages/knowledge/plugin.toml")),
             |launch, r, w| async move {
                 #[cfg(feature = "pkg-store")]
-                {
-                    impromptu_knowledge::run_plugin_io_with_env_and_host(
+                if !launch_is_scope_bound(&launch) {
+                    return impromptu_knowledge::run_plugin_io_with_env_and_host(
                         r,
                         w,
                         &launch.spec.env,
                         Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
                     )
-                    .await
+                    .await;
                 }
-                #[cfg(not(feature = "pkg-store"))]
-                {
-                    impromptu_knowledge::run_plugin_io_with_env(r, w, &launch.spec.env).await
-                }
+                impromptu_knowledge::run_plugin_io_with_env(r, w, &launch.spec.env).await
             },
         ),
         #[cfg(feature = "pkg-mcp")]
@@ -334,20 +339,19 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
             "models",
             "impromptu-models",
             Some(include_str!("../../packages/models/plugin.toml")),
-            |_launch, r, w| async move {
+            |launch, r, w| async move {
+                #[cfg(not(feature = "pkg-store"))]
+                let _ = launch;
                 #[cfg(feature = "pkg-store")]
-                {
-                    impromptu_models::oop_bin::run_models_plugin_io_with_host(
+                if !launch_is_scope_bound(&launch) {
+                    return impromptu_models::oop_bin::run_models_plugin_io_with_host(
                         r,
                         w,
                         Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
                     )
-                    .await
+                    .await;
                 }
-                #[cfg(not(feature = "pkg-store"))]
-                {
-                    impromptu_models::oop_bin::run_models_plugin_io(r, w).await
-                }
+                impromptu_models::oop_bin::run_models_plugin_io(r, w).await
             },
         ),
         #[cfg(feature = "pkg-net")]
@@ -406,19 +410,16 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
             Some(include_str!("../../packages/skills/plugin.toml")),
             |launch, r, w| async move {
                 #[cfg(feature = "pkg-store")]
-                {
-                    impromptu_skills::plugin::run_plugin_io_with_env_and_host(
+                if !launch_is_scope_bound(&launch) {
+                    return impromptu_skills::plugin::run_plugin_io_with_env_and_host(
                         r,
                         w,
                         launch.spec.env,
                         Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
                     )
-                    .await
+                    .await;
                 }
-                #[cfg(not(feature = "pkg-store"))]
-                {
-                    impromptu_skills::plugin::run_plugin_io_with_env(r, w, launch.spec.env).await
-                }
+                impromptu_skills::plugin::run_plugin_io_with_env(r, w, launch.spec.env).await
             },
         ),
         #[cfg(feature = "pkg-slack")]
@@ -428,26 +429,23 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
             Some(include_str!("../../packages/slack/plugin.toml")),
             |launch, r, w| async move {
                 #[cfg(feature = "pkg-store")]
-                {
-                    impromptu_slack::run_plugin_io_with_env_secrets_and_host(
+                if !launch_is_scope_bound(&launch) {
+                    return impromptu_slack::run_plugin_io_with_env_secrets_and_host(
                         r,
                         w,
                         &launch.spec.env,
                         launch.spec.scoped_secrets,
                         Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
                     )
-                    .await
+                    .await;
                 }
-                #[cfg(not(feature = "pkg-store"))]
-                {
-                    impromptu_slack::run_plugin_io_with_env_and_secrets(
-                        r,
-                        w,
-                        &launch.spec.env,
-                        launch.spec.scoped_secrets,
-                    )
-                    .await
-                }
+                impromptu_slack::run_plugin_io_with_env_and_secrets(
+                    r,
+                    w,
+                    &launch.spec.env,
+                    launch.spec.scoped_secrets,
+                )
+                .await
             },
         ),
         #[cfg(feature = "pkg-postgres-store")]
@@ -518,7 +516,9 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
             "swarm",
             "impromptu-swarm",
             Some(include_str!("../../packages/swarm/plugin.toml")),
-            |_launch, r, w| async move {
+            |launch, r, w| async move {
+                #[cfg(not(feature = "pkg-store"))]
+                let _ = launch;
                 let builder = impromptu_swarm::store_util::build_oop_store_plugin_with_host(
                     impromptu_swarm::SWARM_NAME,
                     env!("CARGO_PKG_VERSION"),
@@ -526,10 +526,14 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
                     impromptu_swarm::Swarm::from_config_and_host,
                 );
                 #[cfg(feature = "pkg-store")]
-                let builder = impromptu_swarm::attach_oop_swarm_domain_tools_with_host(
-                    builder,
-                    Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
-                );
+                let builder = if launch_is_scope_bound(&launch) {
+                    impromptu_swarm::attach_oop_swarm_domain_tools(builder)
+                } else {
+                    impromptu_swarm::attach_oop_swarm_domain_tools_with_host(
+                        builder,
+                        Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+                    )
+                };
                 #[cfg(not(feature = "pkg-store"))]
                 let builder = impromptu_swarm::attach_oop_swarm_domain_tools(builder);
                 builder.serve_io(r, w).await
@@ -552,19 +556,16 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
             Some(include_str!("../../packages/tasks/plugin.toml")),
             |launch, r, w| async move {
                 #[cfg(feature = "pkg-store")]
-                {
-                    impromptu_tasks::run_plugin_io_with_env_and_host(
+                if !launch_is_scope_bound(&launch) {
+                    return impromptu_tasks::run_plugin_io_with_env_and_host(
                         r,
                         w,
                         &launch.spec.env,
                         Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
                     )
-                    .await
+                    .await;
                 }
-                #[cfg(not(feature = "pkg-store"))]
-                {
-                    impromptu_tasks::run_plugin_io_with_env(r, w, &launch.spec.env).await
-                }
+                impromptu_tasks::run_plugin_io_with_env(r, w, &launch.spec.env).await
             },
         ),
         #[cfg(feature = "pkg-telemetry")]
@@ -575,26 +576,23 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
             |launch, r, w| async move {
                 let cfg = launch.config_path();
                 #[cfg(feature = "pkg-store")]
-                {
-                    impromptu_telemetry::run_plugin_io_with_env_and_host(
+                if !launch_is_scope_bound(&launch) {
+                    return impromptu_telemetry::run_plugin_io_with_env_and_host(
                         r,
                         w,
                         cfg.as_deref(),
                         launch.spec.env,
                         Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
                     )
-                    .await
+                    .await;
                 }
-                #[cfg(not(feature = "pkg-store"))]
-                {
-                    impromptu_telemetry::run_plugin_io_with_env(
-                        r,
-                        w,
-                        cfg.as_deref(),
-                        launch.spec.env,
-                    )
-                    .await
-                }
+                impromptu_telemetry::run_plugin_io_with_env(
+                    r,
+                    w,
+                    cfg.as_deref(),
+                    launch.spec.env,
+                )
+                .await
             },
         ),
         #[cfg(feature = "pkg-turn")]
@@ -4279,6 +4277,7 @@ mod automation_host {
         ceiling_ctx: Option<&Context>,
         fallback_ctx: Option<Arc<Context>>,
         use_global_host_ctx: bool,
+        scope_bound: bool,
     ) -> Result<impromptu_automations::CronRuntime, String> {
         let cfg_existing = cfg_path.filter(|p| p.is_file());
         #[cfg(feature = "pkg-codemode")]
@@ -4288,12 +4287,19 @@ mod automation_host {
         let ceiling = resolve_ceiling_inner(cfg_existing, role, ceiling_ctx, program_enabled)?;
 
         #[cfg(feature = "pkg-store")]
-        let rt = impromptu_automations::CronRuntime::from_config_path_with_host(
-            cfg_path,
-            Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
-        );
+        let rt = if scope_bound {
+            impromptu_automations::CronRuntime::from_config_path(cfg_path)
+        } else {
+            impromptu_automations::CronRuntime::from_config_path_with_host(
+                cfg_path,
+                Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+            )
+        };
         #[cfg(not(feature = "pkg-store"))]
-        let rt = impromptu_automations::CronRuntime::from_config_path(cfg_path);
+        let rt = {
+            let _ = scope_bound;
+            impromptu_automations::CronRuntime::from_config_path(cfg_path)
+        };
         let rt = rt.with_automation_tool_ceiling(ceiling);
 
         #[cfg(feature = "pkg-codemode")]
@@ -4321,7 +4327,16 @@ mod automation_host {
     ) -> Result<impromptu_automations::CronRuntime, String> {
         let fallback = explicit_ctx.map(|c| Arc::new(c.clone()));
         let use_global = explicit_ctx.is_none();
-        build_cron_runtime_inner(cfg_path, role, explicit_ctx, fallback, use_global)
+        build_cron_runtime_inner(cfg_path, role, explicit_ctx, fallback, use_global, false)
+    }
+
+    /// [`build_builtin_cron_runtime`] for the in-process plugin of a scope-bound turn: it gets no
+    /// direct Store access, only the host's scope-checked Store RPC.
+    pub(super) fn build_scope_bound_cron_runtime(
+        cfg_path: Option<&Path>,
+        role: Option<&str>,
+    ) -> Result<impromptu_automations::CronRuntime, String> {
+        build_cron_runtime_inner(cfg_path, role, None, None, true, true)
     }
 
     /// Builds a host-wired [`impromptu_automations::CronRuntime`] backed by `store` and `caller` as the
@@ -4345,7 +4360,7 @@ mod automation_host {
             let _ = store;
             None
         };
-        Ok(build_cron_runtime_inner(cfg_path, role, None, fallback, true)?
+        Ok(build_cron_runtime_inner(cfg_path, role, None, fallback, true, false)?
             .with_default_caller(caller))
     }
 

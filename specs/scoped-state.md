@@ -205,6 +205,15 @@ protocol-version change.
     `policy:scope:` writes to active human `Member+` callers matching the
     existing `ScopeDescriptor` owner (or nearest ancestor owner); top-level
     scope creation remains store-owner-only.
+-   **Packages in a scope-bound turn:** In-process packages get no
+    `PluginStoreHost` and no shared Store socket, so their tools reach the Store
+    only through the host's scope-checked Store RPC. Tables declared in a
+    sibling file such as `telemetry.db` are not created, because their rows
+    carry no scope, so a scope-bound turn records no usage there. Package writes
+    are refused, because they commit as `agent:plugin.<name>` rather than the
+    token's actor. This guards Store tools only: an agent with shell or file
+    access on the same machine can still open a local SQLite file directly, so
+    use a remote `imp state --http` server where that matters.
 -   **Owner CLI (`imp state scope`, `imp/src/cli/scope.rs`):** Targets local
     SQLite via `--state <PATH>` or remote `imp state --http` via `--url <URL>`
     (mutually exclusive with `--state`) plus required `--auth-token-env <VAR>`

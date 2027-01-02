@@ -421,9 +421,9 @@ const scopes: Scenario = {
 };
 
 /** Starts an HTTP State server with an owner and a peer token. */
-async function stateServer(b: Box, extra: readonly string[] = []): Promise<{url: string; db: string; env: Record<string, string>}> {
+async function stateServer(b: Box, extra: readonly string[] = [], name = 'srv.db'): Promise<{url: string; db: string; env: Record<string, string>}> {
   const port = await freePort();
-  const db = b.path('srv.db');
+  const db = b.path(name);
   const auth = b.write(
     'auth.toml',
     `instance_id = "map"\n\n[[tokens]]\nprincipal = "human:alice"\nscope = "owner"\ntoken_env = "OWNER_TOK"\n\n` +
@@ -493,7 +493,7 @@ const mirror: Scenario = {
     await m(['--from', src, '--from-env-file', env('from.env', 'IMP_MIRROR_FROM_URL', src), '--to', b.path('env.db'), '--to-env-file', env('to.env', 'IMP_MIRROR_TO_URL', b.path('env.db')), '--once', '--sqlite-store-bin', bin], {
       check: () => existsSync(b.path('env.db')),
     });
-    const follow = await b.start(['state', 'mirror', ...pair, '--follow', '--poll-ms', '200', '--data-dir', b.path('fd')], {file: b.path('fd/run')});
+    const follow = await b.start(['state', 'mirror', ...pair, '--follow', '--poll-ms', '200', '--data-dir', b.path('fd')], {file: b.path('fd/run/mirror_state.json')});
     await m(['--stop', '--mirror-id', 'm1', '--data-dir', b.path('fd')], {out: /m1|stop/i});
     for (let i = 0; i < 200 && follow.proc.exitCode === null; i += 1) await new Promise((r) => setTimeout(r, 50));
     b.check('--stop ends the following mirror', follow.proc.exitCode !== null);
@@ -673,11 +673,16 @@ const mcp: Scenario = {
     const remote = ['state', 'scope', '--url', srv.url, '--auth-token-env', 'OWNER_TOK'];
     await b.run([...remote, 'create', 'proj'], {env: srv.env, out: /proj/});
     const scoped = await b.run([...remote, 'mint', '--actor', 'agent:map', '--read', 'proj', '--write', 'proj', '--json'], {env: srv.env, out: /st1\./});
-    await b.run(['mcp', '--stdio', '--name', 'map', '--endpoint', srv.url, '--state-token-env', 'PEER_TOK', '--static-agent', '--scope-id', 'proj', '--scope-token-env', 'ST'], {
-      env: {...srv.env, ST: /st1\.[\w.-]+/.exec(scoped.out)?.[0] ?? ''},
-      stdin: MCP_HELLO,
-      out: /"id":1/,
-    });
+    // agent:map already runs unscoped on this server, so a scoped token must not take it over.
+    const scopedMcp = (url: string, env: Record<string, string>, e = {}): Promise<RunResult> =>
+      b.run(['mcp', '--stdio', '--name', 'map', '--endpoint', url, '--state-token-env', 'PEER_TOK', '--static-agent', '--scope-id', 'proj', '--scope-token-env', 'ST'], {env, stdin: MCP_HELLO, out: /"id":1/, ...e});
+    const mint = (out: string): string => /st1\.[\w.-]+/.exec(out)?.[0] ?? '';
+    await scopedMcp(srv.url, {...srv.env, ST: mint(scoped.out)}, {code: 1, out: undefined, err: /must not already be registered outside it/});
+    const srv2 = await stateServer(b, [], 'srv2.db');
+    const remote2 = ['state', 'scope', '--url', srv2.url, '--auth-token-env', 'OWNER_TOK'];
+    await b.run([...remote2, 'create', 'proj'], {env: srv2.env, out: /proj/});
+    const scoped2 = await b.run([...remote2, 'mint', '--actor', 'agent:map', '--read', 'proj', '--write', 'proj', '--json'], {env: srv2.env, out: /st1\./});
+    await scopedMcp(srv2.url, {...srv2.env, ST: mint(scoped2.out)});
 
     const stdio = (args: string[], e = {}): Promise<RunResult> => b.run(['agent', 'mcp', '--stdio', '--name', 'map', ...args], {stdin: MCP_HELLO, out: /"id":1/, ...e});
     await stdio(['--endpoint', db]);
@@ -797,15 +802,12 @@ const run: Scenario = {
     await b.run(['state', 'scope', 'create', 'proj', '--state', sdb]);
     const tok = await b.run(['state', 'scope', 'mint', '--actor', 'agent:agent', '--read', 'proj', '--write', 'proj', '--state', sdb, '--secret-env', 'SIGN'], {env: {SIGN: key}});
     const st = /st1\.[\w.-]+/.exec(tok.out)?.[0] ?? '';
-    // The default setup fails here: see cli.accepted in map_baseline.json.
     await r(['-p', 'hi', '--state', sdb, '--scope-id', 'proj', '--scope-token-env', 'ST'], {env: {ST: st, IMP_STORE_ADMIN_TOKEN: key}, out: /echo: hi/});
-    const quiet = b.write('quiet.toml', "[plugins]\ndisabled = ['telemetry']\n");
     const env = {ST: st, IMP_STORE_ADMIN_TOKEN: key};
     const bound = ['--state', sdb, '--scope-id', 'proj', '--scope-token-env', 'ST'];
-    await b.run(['--config', quiet, 'run', '-p', 'hi', ...bound], {env, out: /echo: hi/});
     await b.run(['state', ...bound], {env, stdin: '{"jsonrpc":"2.0","id":1,"method":"store/head","params":{}}\n', out: /"id":1/});
     const sock = b.path('scoped.sock');
-    await b.start(['--config', quiet, 'serve', '--unix', sock, ...bound, '--resume', session, '--output-schema', '{"type":"object"}'], {file: sock}, {env});
+    await b.start(['serve', '--unix', sock, ...bound, '--resume', session, '--output-schema', '{"type":"object"}'], {file: sock}, {env});
     const sock2 = b.path('fork.sock');
     const uiPort = await freePort();
     await b.start(['serve', '--unix', sock2, '--fork', `${session}:turn-1`, '--ui', '--ui-port', String(uiPort)], {url: `http://127.0.0.1:${uiPort}/readyz`});

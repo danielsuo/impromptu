@@ -853,9 +853,16 @@ impl StorePluginBridge {
                 return Ok(());
             }
         }
+        let scope_bound = self.target.get().is_some_and(|(store, _)| store.is_scope_bound());
         let rpc_host = self.require_rpc_host()?;
         for t in tables {
             let file_key = normalized_table_file(t.file.as_deref()).map(str::to_string);
+            // A scope-bound Store never opens a sibling database, whose rows carry no scope. Skip
+            // the table instead of failing the session: the Store still refuses every later read
+            // or write of it.
+            if scope_bound && file_key.is_some() {
+                continue;
+            }
             let cache_key = (plugin.to_string(), file_key.clone(), t.name.clone());
             let spec = table_decl_to_spec(t)
                 .map_err(|msg| RpcError::new(RpcErrorCode::InvalidParams, msg))?;

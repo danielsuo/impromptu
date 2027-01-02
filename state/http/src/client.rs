@@ -2003,6 +2003,11 @@ impl StoreBackend for HttpStoreBackend {
         true
     }
 
+    fn is_scope_bound(&self) -> bool {
+        let cfg = &self.inner.config;
+        cfg.scope_token.is_some() || cfg.auth.as_str().starts_with("st1.")
+    }
+
     fn simulate_scratch(
         &self,
         known_tables: &[TableSpec],

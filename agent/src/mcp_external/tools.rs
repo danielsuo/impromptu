@@ -631,6 +631,15 @@ pub(crate) fn upsert_mcp_actor(
                 return Ok(());
             }
             Err(CommitError::PreconditionFailed(_)) => continue,
+            // A scope-bound Store hides a record registered outside its scopes, so the refused
+            // write is the only sign of it.
+            Err(CommitError::PermissionDenied(e)) if existing.is_none() && store.is_scope_bound() => {
+                return Err(PresenceError::Store(format!(
+                    "register MCP actor '{actor_id}': {e}; the scope token must grant write on \
+                     one scope, and '{actor_id}' must not already be registered outside it (use \
+                     another --name with its own token)"
+                )));
+            }
             Err(e) => {
                 return Err(PresenceError::Store(format!(
                     "register MCP actor '{actor_id}': {e}"
