@@ -8604,10 +8604,10 @@ mod oidc_subject_binding {
             .await;
             assert_rejected_no_creds(rev, StatusCode::FORBIDDEN, "cas revoked").await;
 
-            // Exhausted 4x PreconditionFailed -> 409.
+            // 4 bind attempts, each exhausting the store's own CAS retries -> 409.
             upsert_bound_member(&spy.inner, "human:alice", "owner", "active", None, None);
             spy.reset_counts();
-            for _ in 0..4 {
+            for _ in 0..4 * impromptu_store::MAX_DISTRIBUTED_BEFORE_RETRIES {
                 spy.push_interceptor(|_| {
                     Some(CommitError::PreconditionFailed("version race".into()))
                 });
@@ -8620,7 +8620,7 @@ mod oidc_subject_binding {
             )
             .await;
             assert_rejected_no_creds(exh, StatusCode::CONFLICT, "cas exhausted").await;
-            assert_eq!(spy.commit_count(), 4);
+            assert_eq!(spy.commit_count(), 4 * impromptu_store::MAX_DISTRIBUTED_BEFORE_RETRIES);
             handle.shutdown().await.unwrap();
 
             // Remote RPC rejecting Caller::store() -> PermissionDenied (403), Backend (500).
