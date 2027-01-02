@@ -363,7 +363,7 @@ function createAgentsCtrl(host: HTMLElement, getSig: () => AbortSignal | null | 
   let lastRevert: FileRevertOutcome | null = null, notice: NoticeState = null;
   let toasts: WorkingToastScope | null = null;
   let seq = 0, mutGen = 0, prunedGen = 0, epoch = 0, purgeEpoch = 0, refreshSeq = 0, loadCount = 0;
-  let loadTried = false;
+  let loadTried = false, lastRefSig = '';
   let netSettled = false, hasHydrated = false, cacheStale = false;
   let cacheCfg: AgentsCacheConfig = {};
   let sse: EventSourceLike | null = null, sseAbort: AbortController | null = null;
@@ -1452,12 +1452,25 @@ function createAgentsCtrl(host: HTMLElement, getSig: () => AbortSignal | null | 
 
     // Until the first load settles, counts and empty copy would report data nobody has read yet.
     const ready = hasHydrated, pending = loading || !loadTried;
+    // In the Workbench, the top bar owns Refresh; the in-page button is for standalone mounts.
+    const inShell = !!host.closest?.('[data-widget="workbench.shell"]');
+    const refSig = inShell ? String(loading) : '';
+    if (refSig !== lastRefSig && (lastRefSig = refSig)) {
+      const label = loading ? 'Refreshing runtimes…' : 'Refresh runtimes';
+      host.dispatchEvent(new CustomEvent('imp-workbench-view-actions', {
+        bubbles: true,
+        detail: {
+          view: 'runtimes', signal: getSig() ?? undefined, tabs: null,
+          actions: [{ id: 'refresh', role: 'refresh', icon: 'refresh-cw', action: 'refresh-runtimes', ariaLabel: label, title: label, loading, onActivate: () => { void refreshAll(); render(); } }],
+        },
+      }));
+    }
     const wrap = div(
       'ag-wrap',
       box(
         'header', 'ag-header', undefined,
         div('ag-header-titles', el('h1', 'ag-title ag-sr-only', 'Agent Runtimes'), el('p', 'ag-subtitle', ready ? parts.join(' · ') : pending ? 'Loading runtimes…' : 'Runtimes unavailable')),
-        div('ag-header-actions', pend > 0 && pill(`${pend} needs input`, 'warn'), ab('ghost', loading ? 'Refreshing…' : 'Refresh', () => { void refreshAll(); render(); }, 'agents-refresh', { disabled: loading, ...(loading ? { attrs: { 'aria-busy': 'true' } } : {}) }, '')),
+        div('ag-header-actions', pend > 0 && pill(`${pend} needs input`, 'warn'), !inShell && ab('ghost', loading ? 'Refreshing…' : 'Refresh', () => { void refreshAll(); render(); }, 'agents-refresh', { disabled: loading, ...(loading ? { attrs: { 'aria-busy': 'true' } } : {}) }, '')),
       ),
       n && box(
         'div', 'ag-notice', { 'data-tone': n.tone, 'data-testid': 'agents-notice', role: n.tone === 'danger' ? 'alert' : 'status', ...(n.code ? { 'data-code': n.code } : {}) },

@@ -1310,6 +1310,10 @@
     }
 
     @media (max-width: 599px) {
+      .df-slice-head > .df-grow {
+        flex-basis: 12rem;
+      }
+
       .df-picker-wrap {
         padding-inline: var(--imp-space-3);
       }

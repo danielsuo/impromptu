@@ -4277,6 +4277,7 @@ export class ImpFlywheelView extends HTMLElement {
   declare private _bU: HTMLElement | undefined;
   declare private _bc: HTMLElement | undefined;
   declare private _ay: HTMLButtonElement | null;
+  declare private _rS: string;
   declare private _v: HTMLElement | null;
   declare private _al: HTMLElement | null;
   private _ct: HTMLButtonElement | null = null;
@@ -4373,6 +4374,7 @@ export class ImpFlywheelView extends HTMLElement {
     this._aX?.();
     this._aX = null;
     this._bQ = '';
+    this._rS = '';
     this.closeFilters();
     this._O(() => {
       if (this._q?.open) this._q.close('programmatic', undefined, { restoreFocus: false });
@@ -5679,6 +5681,7 @@ export class ImpFlywheelView extends HTMLElement {
     this._ay!.disabled = this._ad || this._N;
     if (refreshBusy) this._ay!.setAttribute('aria-busy', 'true');
     else this._ay!.removeAttribute('aria-busy');
+    this._rA(Boolean(refreshBusy), this._ay!.disabled);
 
     const conn: FlywheelConnectionState =
       this._bo === 'reconnecting'
@@ -5988,6 +5991,28 @@ export class ImpFlywheelView extends HTMLElement {
     this._cO(d);
     this._bp();
     this._sS();
+  }
+
+  /** In the Workbench, the top bar owns Refresh; the in-page button is for standalone mounts. */
+  private _rA(loading: boolean, disabled: boolean): void {
+    const inShell = Boolean(this.closest('[data-widget="workbench.shell"]'));
+    this._ay!.hidden = inShell;
+    const sig = inShell ? `${loading}:${disabled}` : '';
+    if (sig === this._rS) return;
+    this._rS = sig;
+    if (!inShell) return;
+    const label = loading ? 'Refreshing Flywheel…' : 'Refresh Flywheel';
+    this.dispatchEvent(new CustomEvent('imp-workbench-view-actions', {
+      bubbles: true,
+      detail: {
+        view: 'flywheel',
+        actions: [{
+          id: 'refresh', role: 'refresh', icon: 'refresh-cw', action: 'refresh-flywheel',
+          ariaLabel: label, title: label, loading, disabled: disabled && !loading, onActivate: () => this._a.onRefresh?.(),
+        }],
+        tabs: null,
+      },
+    }));
   }
 
   private _cO(d: FlywheelDashboardData | null): void {
