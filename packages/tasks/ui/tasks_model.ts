@@ -12,7 +12,7 @@ import {
 } from '@imp/components/decision_card';
 import '@imp/components/menu';
 import type { IconName } from '@imp/components/icon';
-import { isSafeUrl } from '@imp/core/format';
+import { formatDuration, isSafeUrl } from '@imp/core/format';
 import type { ImpClient } from '@imp/core/host/client';
 import type { ScrollAlign } from '@imp/core/virtual';
 import {
@@ -710,6 +710,33 @@ export interface TaskTimelineEvent {
   readonly summary: string;
 }
 
+/** One command from the dispatcher's own run of a task's checks. */
+export interface TaskCheckResult {
+  readonly command: string;
+  readonly outcome: 'passed' | 'failed' | 'timed_out' | 'not_run';
+  readonly exit_code: number | null;
+  readonly duration_ms: number;
+  readonly output_tail: string;
+  readonly output_truncated: boolean;
+}
+
+/** The dispatcher's latest run (`state:<dispatcher>:swarm.check_run.<task_id>`). */
+export interface TaskCheckRun {
+  readonly run: number;
+  readonly passed: boolean;
+  readonly finished_at_ms: number;
+  readonly checks: readonly TaskCheckResult[];
+  readonly superseded_reason: string | null;
+  readonly previous: readonly { readonly run: number; readonly passed: boolean }[];
+}
+
+/** What a task says must pass, what the system saw, and whether the worker made its own claim. */
+export interface TaskEvidence {
+  readonly commands: readonly string[];
+  readonly run: TaskCheckRun | null;
+  readonly worker_claim: boolean;
+}
+
 export interface TaskDetailPayload {
   readonly store_id: string;
   readonly task: TaskRow;
@@ -720,6 +747,7 @@ export interface TaskDetailPayload {
   readonly unblocks?: readonly TaskPrereqEntry[];
   readonly edges?: TaskEdgesView | null;
   readonly review_history?: readonly TaskReviewRecord[];
+  readonly evidence?: TaskEvidence | null;
   readonly thread_id?: string | null;
   readonly discussion_thread_id?: string | null;
   readonly thread_channel?: string | null;
@@ -2007,6 +2035,73 @@ export function renderWorkOrigins(
 }
 
 /** Renders the collapsed WorkDrawer Activity trail (decision history, timeline, and distinct activity thread). */
+const CHECK_OUTCOME_TEXT = { passed: 'passed', failed: 'failed', timed_out: 'timed out', not_run: 'could not run' } as const;
+
+/** One-line summary of a task's checks. Never says passed for work the run no longer covers. */
+export function taskEvidenceLabel(ev: TaskEvidence, status: TaskStatus): string {
+  const n = ev.commands.length;
+  const head = `Checks (${n})`;
+  const run = ev.run;
+  if (!run) {
+    if (isTerminalStatus(status)) return `${head} · never run`;
+    return status === 'in_review' || status === 'approved' ? `${head} · waiting to run` : `${head} · run after hand-off`;
+  }
+  const bad = run.checks.filter((c) => c.outcome !== 'passed').length;
+  const result = run.passed ? 'passed' : `${bad} of ${run.checks.length} failed`;
+  return run.superseded_reason ? `${head} · earlier work ${run.passed ? 'passed' : 'failed'}` : `${head} · ${result}`;
+}
+
+/** Collapsed proof section. It always sits in the same place, so a new run only changes its label. */
+export function renderTaskEvidence(
+  doc: Document,
+  ev: TaskEvidence,
+  status: TaskStatus,
+  keepOpen: boolean,
+  ageEls: { readonly el: HTMLElement; readonly ts: number }[],
+): HTMLDetailsElement {
+  const box = mkTaskEl(doc, 'details', 'imp-tasks-detail-section imp-tasks-checks', undefined, 'checks');
+  box.open = keepOpen;
+  const run = ev.run;
+  box.append(mkTaskEl(doc, 'summary', 'imp-tasks-section-label', taskEvidenceLabel(ev, status)));
+  if (run) {
+    const note = mkTaskEl(doc, 'div', 'imp-tasks-history-row', `Run ${run.run} by Impromptu itself, in the worker's workspace · `);
+    const age = mkTaskEl(doc, 'span', '', formatRelativeAge(run.finished_at_ms));
+    ageEls.push({ el: age, ts: run.finished_at_ms });
+    note.append(age);
+    box.append(note);
+    if (run.superseded_reason) box.append(mkTaskEl(doc, 'div', 'imp-tasks-history-row', run.superseded_reason));
+    for (const c of run.checks) {
+      const row = mkTaskEl(doc, 'div', 'imp-tasks-check', undefined, 'check');
+      row.dataset['outcome'] = c.outcome;
+      const code = c.exit_code !== null && c.outcome === 'failed' ? ` (exit ${c.exit_code})` : '';
+      row.append(
+        mkTaskEl(doc, 'code', '', c.command),
+        mkTaskEl(doc, 'span', 'imp-tasks-check-outcome', `${CHECK_OUTCOME_TEXT[c.outcome]}${code} · ${formatDuration(c.duration_ms)}`),
+      );
+      box.append(row);
+      // A silent command still records bare `stdout:`/`stderr:` headers; an empty box says nothing.
+      if (c.output_tail.replace(/^(?:stdout|stderr):$/gm, '').trim()) {
+        const text = c.output_truncated ? `(showing the end)\n${c.output_tail}` : c.output_tail;
+        box.append(mkTaskEl(doc, 'pre', 'imp-tasks-blocker-pre', text));
+      }
+    }
+    if (run.previous.length > 0) {
+      const past = run.previous.map((p) => `run ${p.run} ${p.passed ? 'passed' : 'failed'}`).join(', ');
+      box.append(mkTaskEl(doc, 'div', 'imp-tasks-history-row', `Before that: ${past}`));
+    }
+  } else {
+    for (const cmd of ev.commands) {
+      const row = mkTaskEl(doc, 'div', 'imp-tasks-check');
+      row.append(mkTaskEl(doc, 'code', '', cmd));
+      box.append(row);
+    }
+  }
+  if (ev.worker_claim) {
+    box.append(mkTaskEl(doc, 'div', 'imp-tasks-history-row', 'The worker also sent its own receipt. Impromptu did not verify it, and it does not count.'));
+  }
+  return box;
+}
+
 export function renderWorkActivityTrail(
   doc: Document,
   detail: TaskDetailPayload,

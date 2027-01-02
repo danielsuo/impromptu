@@ -1057,6 +1057,33 @@
     cursor: pointer;
   }
 
+  .imp-tasks-checks > summary {
+    align-content: center;
+    min-block-size: var(--imp-control-sm);
+    cursor: pointer;
+  }
+
+  @media (pointer: coarse) {
+    .imp-tasks-checks > summary {
+      min-block-size: 44px;
+    }
+  }
+
+  .imp-tasks-check {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--imp-space-1) var(--imp-space-2);
+    min-inline-size: 0;
+    font-size: var(--imp-fs-sm);
+    overflow-wrap: anywhere;
+  }
+
+  .imp-tasks-check-outcome {
+    color: var(--imp-fg-muted);
+  }
+
   .imp-tasks-meta-grid,
   .imp-tasks-change-card,
   .imp-tasks-thread-msg {

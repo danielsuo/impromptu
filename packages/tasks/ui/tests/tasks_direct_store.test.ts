@@ -39,6 +39,7 @@ if (typeof globalThis.HTMLElement === 'undefined') {
 }
 
 const tasksMod = await import('../index.ts');
+const modelMod = await import('../tasks_model.ts');
 
 interface MockNode {
   id: string;
@@ -415,6 +416,7 @@ function createMockDirectStore() {
 
   return {
     client,
+    seedTask,
     nodes,
     edges,
     requestedPaths,
@@ -498,6 +500,43 @@ describe('packages/tasks/ui Direct-Store (/api/v1/*) transport', () => {
     assert.ok(mock.requestedPaths.every((p) => p.startsWith('/api/v1/')), `Unexpected paths: ${mock.requestedPaths.join(', ')}`);
     assert.ok(mock.requestedPaths.includes('/api/v1/query'));
     assert.ok(mock.requestedPaths.includes('/api/v1/table_revs'));
+  });
+
+  it('shows only what the system itself ran as evidence, and labels the worker receipt as a claim', async () => {
+    const mock = createMockDirectStore();
+    const task = (body: Record<string, unknown>) => mock.seedTask({
+      id: 'task-proof', owner: 'agent:lead', tags: ['task', 'status:in_review'], version: 2, updated_at: 5_000,
+      body: { title: 'Proof', status: 'in_review', ...body },
+    });
+    const receipt = { verified_receipt_sha: '0'.repeat(64), passed: true };
+    const load = async () => (await tasksMod.requestTaskDetail(mock.client, 'task-proof')).parsed.evidence!;
+
+    task({ verified_receipt: receipt });
+    assert.deepEqual(await load(), { commands: [], run: null, worker_claim: true });
+
+    task({ checks: ['npm test', 'npm run lint'], verified_receipt: receipt });
+    const waiting = await load();
+    assert.equal(waiting.run, null);
+    assert.equal(modelMod.taskEvidenceLabel(waiting, 'in_review'), 'Checks (2) · waiting to run');
+    assert.equal(modelMod.taskEvidenceLabel(waiting, 'done'), 'Checks (2) · never run');
+
+    const run = {
+      task_id: 'task-proof', run: 2, passed: false, finished_at_ms: 9_000, previous: [{ run: 1, passed: true }],
+      checks: [
+        { command: 'npm test', outcome: 'failed', exit_code: 1, started_at_ms: 1_000, finished_at_ms: 3_000, output_tail: 'boom' },
+        { command: 'npm run lint', outcome: 'passed', exit_code: 0, started_at_ms: 3_000, finished_at_ms: 4_000 },
+      ],
+    };
+    const record = (body: Record<string, unknown>) => mock.seedTask({
+      id: 'state:agent:lead:swarm.check_run.task-proof', owner: 'agent:lead', tags: ['state', 'check_run'], version: 1, updated_at: 9_000, body,
+    });
+    record(run);
+    const failed = await load();
+    assert.equal(failed.run?.checks[0]?.duration_ms, 2_000);
+    assert.equal(modelMod.taskEvidenceLabel(failed, 'in_progress'), 'Checks (2) · 1 of 2 failed');
+
+    record({ ...run, passed: true, checks: [], superseded_reason: 'The files changed.' });
+    assert.equal(modelMod.taskEvidenceLabel(await load(), 'in_review'), 'Checks (2) · earlier work passed');
   });
 
   it('loads task detail with /api/v1/read op=read + incoming_tree thread + review_history, and busts ETag on seq advance even when updated_at >> seq', async () => {
