@@ -63,7 +63,7 @@ import type { OmniboxItem, OmniboxProvider } from '@imp/components/omnibox';
 
 
 
-import type { TasksDirectStoreConfig, TaskStatus, BlockedKind, WorkHoldState, ExternalHold, WorkHoldCounts, TaskResolutionBadgeKind, TaskTab, TaskDefaultTabSetting, TasksPipelineWindow, TasksPipelineStageId, TasksExploreLens, TasksExploreHorizon, PromoteGateStatus, PromoteStateSummary, AttentionReason, StallKind, AutoHandlingKind, WorkstreamKind, TaskStageFilter, TaskSlaThresholds, StallActorState, TaskStallInfo, TaskStallPrimaryAction, TaskStallDiagnosis, TaskAttention, TaskAutoHandling, NeedsYouCounts, StageCounts, TaskReviewView, TaskReviewRecord, TaskDiffStat, TaskChangeView, TaskEdgesView, MergeTrainBatch, MergeTrainSummary, TaskTriageFinding, TaskTriageRelatedTask, TaskTriageLink, TaskTriageContext, TaskTriageItem, TaskInboxItem, TaskPendingApproval, WorkstreamOriginThread, CriticalBlockerView, WorkstreamView, TaskThreadMessage, TaskBlockerCategory, TaskBlocker, TaskDecision, TaskDecisionCard, TaskFrontierItem, TaskRollup, TaskOriginImagePreview, TaskOriginContext, TaskOriginEntry, TaskPrereqState, TaskPrereqEntry, TaskUnblockEntry, TaskWaitingEntry, TaskDecisionRecord, TaskRow, TaskTimelineEvent, TaskDetailPayload, TaskProposalMember, TaskProposal, TasksListResponse, TasksDegradedStore, TasksBoardRouteParams, ParsedTaskFilterTokens, TaskFilterInput, TaskFilterState, ScopeFacetPill, TaskProfileTarget, TaskProfileRoute, TaskProfileContext, TaskPrincipalOverlay, ResolvedTaskPrincipals, TaskMentionSpan, TasksListQueryOptions, TasksBoardDataInput, TasksBoardRevision, AttentionBucketMeta, NeedsYouTaskEntry, NeedsYouInboxEntry, NeedsYouEntry, NeedsYouBuckets, ExploreViewProjection, TaskFilterShortcut, TasksVirtualGap, TasksVirtualSectionSpec, TasksVirtualAnchor, TasksVirtualHostOptions, TasksVirtualHost } from './tasks_model.js';
+import type { TasksDirectStoreConfig, TaskStatus, BlockedKind, WorkHoldState, ExternalHold, WorkHoldCounts, TaskResolutionBadgeKind, TaskTab, TaskDefaultTabSetting, TasksPipelineWindow, TasksPipelineStageId, TasksExploreLens, TasksExploreHorizon, PromoteGateStatus, PromoteStateSummary, AttentionReason, StallKind, AutoHandlingKind, WorkstreamKind, TaskStageFilter, TaskSlaThresholds, StallActorState, TaskStallInfo, TaskStallPrimaryAction, TaskStallDiagnosis, TaskAttention, TaskAutoHandling, NeedsYouCounts, StageCounts, TaskReviewView, TaskReviewRecord, TaskDiffStat, TaskChangeView, TaskEdgesView, MergeTrainBatch, MergeTrainSummary, TaskTriageFinding, TaskTriageRelatedTask, TaskTriageLink, TaskTriageContext, TaskTriageItem, TaskInboxItem, TaskPendingApproval, WorkstreamOriginThread, CriticalBlockerView, WorkstreamView, TaskThreadMessage, TaskBlockerCategory, TaskBlocker, TaskDecision, TaskDecisionCard, TaskFrontierItem, TaskRollup, TaskOriginImagePreview, TaskOriginContext, TaskOriginEntry, TaskPrereqState, TaskPrereqEntry, TaskUnblockEntry, TaskWaitingEntry, TaskDecisionRecord, TaskRow, TaskTimelineEvent, TaskDetailPayload, TaskEvidence, TaskCheckRun, TaskCheckResult, TaskProposalMember, TaskProposal, TasksListResponse, TasksDegradedStore, TasksBoardRouteParams, ParsedTaskFilterTokens, TaskFilterInput, TaskFilterState, ScopeFacetPill, TaskProfileTarget, TaskProfileRoute, TaskProfileContext, TaskPrincipalOverlay, ResolvedTaskPrincipals, TaskMentionSpan, TasksListQueryOptions, TasksBoardDataInput, TasksBoardRevision, AttentionBucketMeta, NeedsYouTaskEntry, NeedsYouInboxEntry, NeedsYouEntry, NeedsYouBuckets, ExploreViewProjection, TaskFilterShortcut, TasksVirtualGap, TasksVirtualSectionSpec, TasksVirtualAnchor, TasksVirtualHostOptions, TasksVirtualHost } from './tasks_model.js';
 export type * from './tasks_model.js';
 
 const frz = Object.freeze;
@@ -1390,6 +1390,34 @@ export function parseTaskRow(raw: unknown, opts?: { readonly summaryOnly?: boole
   });
 }
 
+function parseTaskEvidence(raw: unknown): TaskEvidence | null {
+  if (!isRecord(raw)) return null;
+  const r = isRecord(raw['run']) ? raw['run'] : null;
+  const run: TaskCheckRun | null = r && asFiniteNumber(r['run'], 0) > 0 ? frz({
+    run: asFiniteNumber(r['run'], 0),
+    passed: r['passed'] === true,
+    finished_at_ms: asFiniteNumber(r['finished_at_ms'], 0),
+    superseded_reason: asString(r['superseded_reason']),
+    checks: mapFrozen<TaskCheckResult>(r['checks'], (c) => {
+      if (!isRecord(c)) return null;
+      const o = c['outcome'];
+      return frz({
+        command: asString(c['command']) ?? '',
+        // Anything unrecognized is shown as not run, never as a pass.
+        outcome: o === 'passed' || o === 'failed' || o === 'timed_out' ? o : 'not_run',
+        exit_code: typeof c['exit_code'] === 'number' ? c['exit_code'] : null,
+        duration_ms: Math.max(0, asFiniteNumber(c['finished_at_ms'], 0) - asFiniteNumber(c['started_at_ms'], 0)),
+        output_tail: asString(c['output_tail']) ?? '',
+        output_truncated: c['output_truncated'] === true,
+      });
+    }),
+    previous: mapFrozen<{ run: number; passed: boolean }>(r['previous'], (p) => (
+      isRecord(p) ? frz({ run: asFiniteNumber(p['run'], 0), passed: p['passed'] === true }) : null
+    )),
+  }) : null;
+  return frz({ commands: asStringList(raw['commands']), run, worker_claim: raw['worker_claim'] === true });
+}
+
 export function parseTaskDetailResponse(raw: unknown): TaskDetailPayload | null {
   if (!isRecord(raw)) return null;
   const baseTask = parseTaskRow(raw['task']);
@@ -1449,6 +1477,7 @@ export function parseTaskDetailResponse(raw: unknown): TaskDetailPayload | null 
     unblocks: raw['unblocks'] === undefined ? (baseTask.unblocks ?? []) : parsePrereqEntries(raw['unblocks']),
     edges: parseEdgesView(raw['edges']) ?? task.edges ?? null,
     review_history,
+    evidence: parseTaskEvidence(raw['evidence']),
     thread_id: resolvedThreadId,
     discussion_thread_id: resolvedThreadId,
     thread_channel: asString(raw['thread_channel']),
@@ -9258,6 +9287,9 @@ async function buildTasksListResponseFromStore(
   }
 }
 
+/** Where the default dispatcher keeps its run records. No agent's write tool accepts these ids. */
+const CHECK_RUN_ID_PREFIX = 'state:agent:lead:swarm.check_run.';
+
 async function buildTaskDetailResponseFromStore(
   client: TasksFetchClient,
   cfg: ResolvedDirectStoreConfig,
@@ -9277,6 +9309,7 @@ async function buildTaskDetailResponseFromStore(
               { Node: { id: taskId } },
               { Edges: { src: taskId } },
               { Edges: { dst: `node:${taskId}` } },
+              { Node: { id: `${CHECK_RUN_ID_PREFIX}${taskId}` } },
             ],
           },
         },
@@ -9292,6 +9325,8 @@ async function buildTaskDetailResponseFromStore(
   const nodeHit = isObj(snapResults[0]) && isObj(snapResults[0]['Node']) ? snapResults[0]['Node'] : null;
   const outEdgeRaw = isObj(snapResults[1]) && Array.isArray(snapResults[1]['Edges']) ? snapResults[1]['Edges'] : [];
   const inEdgeRaw = isObj(snapResults[2]) && Array.isArray(snapResults[2]['Edges']) ? snapResults[2]['Edges'] : [];
+
+  const checkRunHit = isObj(snapResults[3]) && isObj(snapResults[3]['Node']) ? snapResults[3]['Node'] : null;
 
   const parsedTarget = nodeHit
     ? parseStoreRawNode({ node: nodeHit, out_edges: outEdgeRaw, in_edges: inEdgeRaw })
@@ -9584,6 +9619,11 @@ async function buildTaskDetailResponseFromStore(
     related: related as unknown as JsonValue,
     unblocks: unblocks as unknown as JsonValue,
     review_history: reviewHistory as unknown as JsonValue,
+    evidence: {
+      commands: asStrList(parsedTarget.body['checks']),
+      run: (checkRunHit && checkRunHit['deleted'] !== true && isObj(checkRunHit['body']) ? checkRunHit['body'] : null) as JsonValue,
+      worker_claim: isObj(parsedTarget.body['verified_receipt']),
+    },
     thread_id: (threadId || null) as JsonValue,
     discussion_thread_id: (threadId || null) as JsonValue,
     thread_channel: taskJson['channel'] as JsonValue,
@@ -15126,6 +15166,8 @@ export function mountTasksDetail(
     const prevScrollTop = sameTask ? (shell.scrollTop || 0) : 0;
     const prevHist = sameTask ? (shell.querySelector('.imp-tasks-collapsible') as HTMLDetailsElement | null) : null;
     const keepHistOpen = Boolean(prevHist?.open);
+    const keepChecksOpen = sameTask
+      && Boolean(shell.querySelector<HTMLDetailsElement>('[data-part="checks"]')?.open);
     const prevBlockerDet = sameTask
       ? (shell.querySelector('.imp-tasks-detail-blocker')?.querySelector('.imp-tasks-blocker-details') as HTMLDetailsElement | null)
       : null;
@@ -15614,6 +15656,9 @@ export function mountTasksDetail(
     // Change / PR & diff card
     const chSec = wm?.renderWorkChangeCard(doc, t, detail.review_history ?? [], Boolean(detailAuto), mdOpts, navigateRoute);
     if (chSec) body.append(chSec);
+    const ev = detail.evidence;
+    const evSec = ev?.commands.length ? wm?.renderTaskEvidence(doc, ev, t.status, keepChecksOpen, ageEls) : null;
+    if (evSec) body.append(evSec);
 
     // Metadata + summary + description
     const metaGrid = mkEl('div', 'imp-tasks-meta-grid');
@@ -15701,6 +15746,11 @@ export function mountTasksDetail(
               ? formatBlockedByTasks(unresolvedCount)
               : (detail.readiness_reason || (t.status === 'blocked' ? 'Blocked' : 'Waiting on prerequisites')));
     addMeta('Readiness', readyText);
+    if (!t.is_container) {
+      // Always one row, so the card keeps its height when the full detail replaces the seed.
+      const n = detail.evidence?.commands.length;
+      addMeta('Checks', n === undefined ? '—' : n > 0 ? `${n} set` : 'None set');
+    }
     if (detail.readiness_unblocks_count > 0) {
       addMeta('Unblocks', `${detail.readiness_unblocks_count} task${detail.readiness_unblocks_count === 1 ? '' : 's'}`);
     }
