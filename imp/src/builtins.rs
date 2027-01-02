@@ -2887,9 +2887,22 @@ fn build_default_builtin_command_registry_with_services(
 
     #[cfg(feature = "pkg-diff")]
     {
+        // Diff reads the first configured root that is inside a Git checkout.
+        let repo = allowed_workspace_roots
+            .iter()
+            .find(|r| r.ancestors().any(|a| a.join(".git").exists()))
+            .or_else(|| allowed_workspace_roots.first())
+            .cloned();
+        let git = impromptu_git::Git::from_config_path(cfg_path.as_deref())?;
+        git.set_default_cwd(repo.clone());
+        let diff_cfg = impromptu_diff::types::DiffConfig {
+            repo_root: repo.map(|p| p.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
         let diff_rt = Arc::new(
-            impromptu_diff::DiffCommandRuntime::new(impromptu_diff::types::DiffConfig::default())
-                .with_allowed_workspace_roots(allowed_workspace_roots),
+            impromptu_diff::DiffCommandRuntime::new(diff_cfg)
+                .with_allowed_workspace_roots(allowed_workspace_roots)
+                .with_provider_funcs(git.funcs()),
         );
         impromptu_diff::register_diff_command_handlers(&mut reg, diff_rt)?;
     }

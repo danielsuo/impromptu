@@ -1868,3 +1868,212 @@ mod provenance_regressions {
         assert!(failures.is_empty(), "EC4 failures:\n{}", failures.join("\n"));
     }
 }
+
+/// Minimal `diff_provider/*` stand-in: the real Git provider lives in a sibling package, so its
+/// wiring is covered by `imp`'s registry test.
+fn fake_git_provider(files: usize, line: &'static str) -> Vec<impromptu_core::Func> {
+    use impromptu_core::{Func, Output};
+    let key = impromptu_diff::compute_change_key("git", "git:@worktree");
+    let meta = move |i: usize| {
+        json!({
+            "path": format!("src/f{i}.rs"), "status": "modified", "category": "source",
+            "added": 1, "deleted": 0, "hunk_ids": [format!("h{i}")], "file_hash": format!("fh{i}"),
+            "size_bytes": 10, "is_file_only": false
+        })
+    };
+    let snapshot = json!({
+        "schema_version": 1, "change_ref": "git:@worktree", "change_key": key, "provider": "git",
+        "title": "Working tree changes", "description": "", "state": "pending", "mutable": true,
+        "rev": { "rev_id": "r1", "ordinal": 1, "snapshot_hash": "snap1" },
+        "stats": { "files": files, "added": files, "deleted": 0, "generated_lines": 0,
+                   "orphan_dist_only": false, "hunks": files, "file_only": 0 },
+        "files": (0..files).map(meta).collect::<Vec<_>>(),
+    });
+    let describe = json!({ "id": "git", "schemes": ["git"], "display_name": "Git", "schema_version": 1, "caps": {} });
+    let func = |name: &str, f: Arc<dyn Fn(Value) -> Value + Send + Sync>| {
+        Func::on(format!("diff_provider/{name}"), Vec::<String>::new(), move |inp, _| {
+            let f = Arc::clone(&f);
+            async move { Ok(Output { value: f(inp.event.payload.clone()), ..Output::default() }) }
+        })
+    };
+    vec![
+        func("describe", Arc::new(move |_| describe.clone())),
+        func("resolve", Arc::new(move |_| snapshot.clone())),
+        func(
+            "file_diff",
+            Arc::new(move |p| {
+                let path = p["path"].as_str().unwrap().to_string();
+                let i: usize = path["src/f".len()..path.len() - 3].parse().unwrap();
+                json!({
+                    "schema_version": 1, "change_ref": "git:@worktree", "snapshot_hash": "snap1",
+                    "file": meta(i), "has_more": false,
+                    "hunks": [{
+                        "hunk_id": format!("h{i}"), "old_start": 1, "old_count": 0,
+                        "new_start": 1, "new_count": 1, "content_hash": format!("c{i}"),
+                        "context_before_hash": "", "context_after_hash": "",
+                        "changed_lines": 1, "whitespace_only": false,
+                        "lines": [{ "kind": "add", "new_line": 1, "text": line }]
+                    }]
+                })
+            }),
+        ),
+        func("blob", Arc::new(|p| {
+            json!({
+                "schema_version": 1, "path": p["path"], "side": p["side"], "mime_type": "image/png",
+                "size_bytes": 3, "blob_ref": "blob:not-in-this-store", "safe_inline_image": true,
+                "data_base64": "AQID"
+            })
+        })),
+    ]
+}
+
+#[tokio::test]
+async fn diff_page_commands_browse_and_review_a_provider_change() {
+    let store = setup_store();
+    enable_multi_user_owner(&store, ALICE);
+    let exec_for = |files, line| {
+        let rt = DiffCommandRuntime::new(DiffConfig::default())
+            .with_provider_funcs(fake_git_provider(files, line));
+        make_executor(&store, Arc::new(rt))
+    };
+    let exec = exec_for(2, "fn a() {}");
+    let stop = CancellationToken::new();
+    let n = std::cell::Cell::new(0);
+    let run = async |exec: &CommandExecutor, op: &str, door, params: Value| {
+        n.set(n.get() + 1);
+        let id = format!("cmd:diff-page-{}", n.get());
+        commit_cmd(&store, ALICE, &id, op, door, params, None);
+        exec.process_command(&id, &stop).await.unwrap();
+        let cmd = read_cmd(&store, &id);
+        cmd.result.ok_or_else(|| format!("{op}: {:?}", cmd.error))
+    };
+    let (read, write) = (DoorClass::Read, DoorClass::TwoWay);
+    let cref = "git:@worktree";
+    let pinned = json!({ "change_ref": cref, "snapshot_hash": "snap1" });
+
+    // Uncommitted work is listed without anyone opening it first; `remote` is the page's own flag.
+    let list = run(&exec, "diff.changes", read, json!({ "scope": "recent", "limit": 20, "remote": true }))
+        .await
+        .unwrap();
+    assert_eq!(list["page"]["items"][0]["change_ref"], cref, "{list}");
+    assert!(list["providers"].as_array().unwrap().iter().any(|p| p["id"] == "git"), "{list}");
+
+    let snap = run(&exec, "diff.snapshot", read, json!({ "change_ref": cref })).await.unwrap();
+    assert_eq!(snap["files"].as_array().unwrap().len(), 2);
+    let mut file = pinned.clone();
+    file["path"] = json!("src/f1.rs");
+    let fd = run(&exec, "diff.file", read, file.clone()).await.unwrap();
+    assert_eq!(fd["hunks"][0]["lines"][0]["text"], "fn a() {}");
+    let tour = run(&exec, "diff.tour", read, pinned.clone()).await.unwrap();
+    assert!(!tour["slices"].as_array().unwrap().is_empty(), "{tour}");
+    let mut stale = pinned.clone();
+    stale["snapshot_hash"] = json!("older");
+    let err = run(&exec, "diff.tour", read, stale).await.unwrap_err();
+    assert!(err.contains("Refresh"), "{err}");
+
+    // Image bytes travel inline: an agent's Store session cannot write blobs for the page to fetch.
+    file["kind"] = json!("blob");
+    file["side"] = json!("new");
+    let blob = run(&exec, "diff.file", read, file).await.unwrap();
+    assert_eq!(blob["data_base64"], "AQID");
+    assert!(blob.get("blob_ref").is_none(), "{blob}");
+
+    // Comment, reply, resolve and progress, with the extra `client_op_id` the page sends.
+    let submitted = run(&exec, "diff.reviews", write, json!({
+        "change_ref": cref, "client_op_id": "op-1", "grouping": "smart", "mode": "amend",
+        "selected_comments": [],
+        "drafts": [{
+            "anchor": { "kind": "line", "path": "src/f0.rs", "side": "new", "line": 1,
+                        "snapshot_hash": "snap1", "rev_id": "r1" },
+            "body": "Why?", "kind": "question", "publish_state": "local_only", "spawn_task": false
+        }]
+    }))
+    .await
+    .unwrap();
+    assert!(submitted.is_object());
+    let review = run(&exec, "diff.review", read, pinned).await.unwrap();
+    let comment = review["comments"][0].clone();
+    let cid = comment["id"].as_str().unwrap_or_else(|| panic!("{review}"));
+    assert_eq!(comment["body"], "Why?", "{review}");
+    run(&exec, "diff.comment.reply", write, json!({
+        "comment_id": cid, "body": "Because.", "publish_state": "local_only", "client_op_id": "op-2"
+    }))
+    .await
+    .unwrap();
+    let done = run(&exec, "diff.comment.resolve", write, json!({
+        "comment_id": cid, "resolved": true, "client_op_id": "op-3"
+    }))
+    .await
+    .unwrap();
+    assert_eq!(done["comment"]["status"], "resolved", "{done}");
+    let progress = run(&exec, "diff.progress", write, json!({
+        "change_ref": cref, "client_op_id": "op-4", "add_reviewed_hashes": ["h0"],
+        "remove_reviewed_hashes": []
+    }))
+    .await
+    .unwrap();
+    assert_eq!(progress["reviewed_hashes"], json!(["h0"]));
+
+    let err = run(&exec, "diff.sync", write, json!({ "change_ref": cref })).await.unwrap_err();
+    assert!(err.contains("No review service"), "{err}");
+
+    // A manifest over the command-result ceiling arrives in parts that join back to the same JSON.
+    let big = exec_for(3000, "x");
+    let head = run(&big, "diff.snapshot", read, json!({ "change_ref": cref })).await.unwrap();
+    let parts = head["result_parts"].as_u64().unwrap_or_else(|| panic!("{head}"));
+    assert!(parts >= 2);
+    let mut joined = Vec::new();
+    for index in 0..parts {
+        let params = json!({ "result_id": head["result_id"], "index": index });
+        let part = run(&big, "diff.result_part", read, params).await.unwrap();
+        joined.extend(decode_base64(part["data"].as_str().unwrap()));
+    }
+    let snap: Value = serde_json::from_slice(&joined).unwrap();
+    assert_eq!(snap["files"].as_array().unwrap().len(), 3000);
+    let params = json!({ "result_id": head["result_id"], "index": parts });
+    assert!(run(&big, "diff.result_part", read, params).await.unwrap_err().contains("expired"));
+}
+
+fn decode_base64(s: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.decode(s).unwrap()
+}
+
+/// The lead's Store session commits only as `agent:lead`; a person's comment must still be theirs.
+#[test]
+fn engine_committer_writes_as_the_agent_and_keeps_the_person_as_author() {
+    use impromptu_diff::{DiffCaptureReq, DiffEngine, DiffResolveReq, DiffSubmitReviewReq};
+    let store = setup_store();
+    enable_multi_user_owner(&store, ALICE);
+    let engine = DiffEngine::new(Arc::clone(store.backend()))
+        .with_committer(impromptu_store::Caller::new(WORKER_A));
+    let (alice, worker) = (impromptu_store::Caller::new(ALICE), impromptu_store::Caller::new(WORKER_A));
+    let cref = "patch:committer";
+    let cap: DiffCaptureReq = serde_json::from_value(json!({
+        "change_ref": cref,
+        "patch": "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n"
+    }))
+    .unwrap();
+    let hash = engine.capture(&alice, &cap).unwrap().rev.snapshot_hash;
+    let submit = |op: &str| -> DiffSubmitReviewReq {
+        serde_json::from_value(json!({
+            "change_ref": cref, "client_op_id": op,
+            "drafts": [{
+                "anchor": { "kind": "line", "path": "a.txt", "side": "new", "line": 1,
+                            "rev_id": "r1", "snapshot_hash": hash },
+                "body": "Fix this.", "kind": "action", "spawn_task": false
+            }]
+        }))
+        .unwrap()
+    };
+    let resp = engine.submit_review(&alice, &DiffConfig::default(), &submit("op-a")).unwrap();
+    let cid = serde_json::to_value(&resp).unwrap()["created_comment_ids"][0].as_str().unwrap().to_string();
+    let node = store.node_get(&cid).unwrap().unwrap();
+    assert_eq!(node.owner, WORKER_A);
+    assert_eq!(node.body["author"]["principal"], ALICE);
+    // The committer lends its session, not its rights, and gains none from the person.
+    let resolve: DiffResolveReq =
+        serde_json::from_value(json!({ "comment_id": cid, "resolved": true })).unwrap();
+    assert!(engine.resolve(&worker, &resolve).is_err(), "an agent must not resolve a person's action");
+    engine.resolve(&alice, &resolve).unwrap();
+}

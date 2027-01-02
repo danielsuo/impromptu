@@ -973,7 +973,14 @@ export function createDiffApi(client: DiffHttpClient, getStoreId: () => string, 
   ): Promise<{ url?: string; meta?: BlobRef }> => {
     if (directRef) return { url: await fetchBlob(directRef, signal) };
     const meta = await getJson<BlobRef>('/api/diff/file', { change_ref: changeRef, snapshot_hash: snapHash, path, kind: 'blob', side }, signal);
-    if (!isSafeRaster(path, meta.mime_type, meta.safe_inline_image) || !meta.blob_ref) return { meta };
+    if (!isSafeRaster(path, meta.mime_type, meta.safe_inline_image)) return { meta };
+    if (!meta.blob_ref && meta.data_base64) {
+      const { base64Bytes } = await import('./diff_direct_store.js');
+      const u = URL.createObjectURL(new Blob([base64Bytes(meta.data_base64) as BlobPart], { type: meta.mime_type }));
+      objectUrls.add(u);
+      return { url: u, meta };
+    }
+    if (!meta.blob_ref) return { meta };
     return { url: await fetchBlob(meta.blob_ref, signal), meta };
   };
 

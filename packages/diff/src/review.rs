@@ -718,7 +718,7 @@ impl DiffEngine {
             }),
         });
 
-        commit_diff_checked(self.store.as_ref(), caller, &pre, &ops)?;
+        self.commit(caller, &pre, &ops)?;
 
         Ok(DiffIngestReviewResp {
             review_id: rev_node_id,
@@ -1098,7 +1098,8 @@ impl DiffEngine {
         // 2-phase `client_op_id` idempotency (`StoreBackend::reserve_op` + `StoreBackend::complete_op`).
         let req_hash = compute_submit_request_hash(req)?;
         let op_caller =
-            canonical_caller_principal(&caller.principal).map_err(CommitError::Validation)?;
+            canonical_caller_principal(&self.committer(caller).principal)
+                .map_err(CommitError::Validation)?;
         match self.store.reserve_op(&op_caller, op_id, &self.boot_id, &req_hash)? {
             OpReserveResult::Existing { record } => match record.status {
                 OpStatusKind::Committed => {
@@ -1558,7 +1559,7 @@ impl DiffEngine {
                 }
             }
 
-            match commit_diff_checked(self.store.as_ref(), caller, &pre, &ops) {
+            match self.commit(caller, &pre, &ops) {
                 Ok(res) => {
                     let seq = res
                         .events
@@ -1768,7 +1769,7 @@ impl DiffEngine {
             }),
         });
 
-        commit_diff_checked(self.store.as_ref(), caller, &pre, &ops)?;
+        self.commit(caller, &pre, &ops)?;
         let saved = self.load_comment_node(&reply_id)?;
         Ok(DiffReplyResp { reply: self.node_to_comment_view(&saved)?, root_status })
     }
@@ -1901,7 +1902,7 @@ impl DiffEngine {
             }),
         });
 
-        commit_diff_checked(self.store.as_ref(), caller, &pre, &ops)?;
+        self.commit(caller, &pre, &ops)?;
         let updated = self.load_comment_node(&node.id)?;
         let staged_reply = match staged_id {
             Some(rid) => Some(self.node_to_comment_view(&self.load_comment_node(&rid)?)?),
@@ -1991,7 +1992,7 @@ impl DiffEngine {
             },
         ];
 
-        commit_diff_checked(self.store.as_ref(), caller, &pre, &ops)?;
+        self.commit(caller, &pre, &ops)?;
         let updated = self.load_comment_node(&node.id)?;
         Ok(DiffResolveResp { comment: self.node_to_comment_view(&updated)? })
     }
