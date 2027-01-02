@@ -12,7 +12,7 @@
 // or parameter properties).
 
 import {spawnSync} from 'node:child_process';
-import {existsSync, mkdirSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {dirname, join, relative, resolve} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 
@@ -32,6 +32,8 @@ import {
   type MapReport,
   toPosix,
 } from './map_extract.ts';
+
+import type {ExploreBaseline} from './map_explore.ts';
 
 export * from './map_extract.ts';
 export * from './map_coverage.ts';
@@ -59,6 +61,12 @@ export interface CliOptions {
   readonly impBin?: string;
   readonly baseUrl?: string;
   readonly screenshots: boolean;
+  readonly explore: boolean;
+  readonly check: boolean;
+  readonly updateBaseline: boolean;
+  readonly jobs?: number;
+  readonly maxDepth?: number;
+  readonly maxSteps?: number;
   readonly filter?: string;
   readonly viewports?: string;
   readonly scheme: 'dark' | 'light';
@@ -103,6 +111,17 @@ Options:
   --url <base-url>        Connect to an already-running server (implies url mode)
   --screenshots           Capture PNGs + browsable index.html gallery directly
                           from extracted Views/Modals (requires --out <dir>)
+  --explore               Operate every control, menu, dialog, and tab in the
+                          seeded app with real input; writes explore.json,
+                          explore.md, and explore.html (requires --out <dir>)
+  --check                 Run --explore, then fail on lost reach, on rendered
+                          controls the map does not list, and on findings that
+                          are not accepted in tools/verify/map_baseline.json
+  --update-baseline       Run --explore, then raise or lower the reach baseline
+                          for these viewports (accepted findings are edited by hand)
+  --jobs <n>              Parallel browsers for --explore (default: 4)
+  --max-depth <n>         Longest interaction chain for --explore (default: 4)
+  --max-steps <n>         Interaction budget for --explore (default: 4000)
   --filter <terms>        Comma-separated substring filter for --live/--screenshots
   --viewports <list>      Comma-separated WxH list (default: 1280x800,390x844)
   --scheme <dark|light>   Color scheme for CDP capture (default: dark)
@@ -130,6 +149,10 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
   let impBin: string | undefined;
   let baseUrl: string | undefined;
   let screenshots = false;
+  let explore = false;
+  let check = false;
+  let updateBaseline = false;
+  const exploreLimits: {jobs?: number; maxDepth?: number; maxSteps?: number} = {};
   let filter: string | undefined;
   let viewports: string | undefined;
   let scheme: 'dark' | 'light' = 'dark';
@@ -200,6 +223,19 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
       baseUrl = next();
     } else if (a === '--screenshots') {
       screenshots = true;
+    } else if (a === '--explore') {
+      explore = true;
+    } else if (a === '--check') {
+      explore = true;
+      check = true;
+    } else if (a === '--update-baseline') {
+      explore = true;
+      updateBaseline = true;
+    } else if (a === '--jobs' || a === '--max-depth' || a === '--max-steps') {
+      const raw = next();
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n <= 0) throw new Error(`${a} must be a positive integer, got '${raw}'`);
+      exploreLimits[a === '--jobs' ? 'jobs' : a === '--max-depth' ? 'maxDepth' : 'maxSteps'] = n;
     } else if (a === '--filter') {
       filter = next();
     } else if (a === '--viewports') {
@@ -226,6 +262,15 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
 
   if (screenshots && !outDir && !help) {
     throw new Error('--screenshots requires --out <dir>');
+  }
+  if (explore && !outDir && !help) {
+    throw new Error('--explore requires --out <dir>');
+  }
+  if ((check || updateBaseline) && filter !== undefined && !help) {
+    throw new Error('--check and --update-baseline need a full run, so they cannot be combined with --filter');
+  }
+  if (explore && baseUrl !== undefined && !help) {
+    throw new Error('--explore operates every control, so it only runs on its own throwaway server');
   }
   if (liveMode === 'url' && !baseUrl && !help) {
     throw new Error('--live-mode url requires --url <base-url>');
@@ -264,6 +309,10 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     ...(impBin !== undefined ? {impBin} : {}),
     ...(baseUrl !== undefined ? {baseUrl} : {}),
     screenshots,
+    explore,
+    check,
+    updateBaseline,
+    ...exploreLimits,
     ...(filter !== undefined ? {filter} : {}),
     ...(viewports !== undefined ? {viewports} : {}),
     scheme,
@@ -479,6 +528,42 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     }
   }
 
+  let exploreLine: string | undefined;
+  let checkFailures: string[] = [];
+  if (opts.explore && opts.outDir) {
+    const cdpMod = await import('./map_cdp.ts');
+    const exploreMod = await import('./map_explore.ts');
+    const ex = await exploreMod.runExplore({
+      repoRoot: opts.root,
+      map,
+      outDir: opts.outDir,
+      impBin: cdpMod.resolveImpBin(opts.root, opts.impBin),
+      viewports: cdpMod.parseViewports(opts.viewports),
+      scheme: opts.scheme,
+      ...(opts.tscPath ? {tscPath: opts.tscPath} : {}),
+      ...(opts.filter ? {filter: opts.filter} : {}),
+      ...(opts.jobs ? {jobs: opts.jobs} : {}),
+      ...(opts.maxDepth ? {maxDepth: opts.maxDepth} : {}),
+      ...(opts.maxSteps ? {maxSteps: opts.maxSteps} : {}),
+      ...(opts.timeoutMs ? {timeoutMs: opts.timeoutMs} : {}),
+    });
+    const n = (s: string): number => ex.items.filter((i) => i.status === s).length;
+    const baselinePath = join(HERE, 'map_baseline.json');
+    const baseline = (
+      existsSync(baselinePath)
+        ? JSON.parse(readFileSync(baselinePath, 'utf8'))
+        : {schema_version: 1, min_operated: {}, accepted: {}}
+    ) as ExploreBaseline;
+    if (opts.updateBaseline) {
+      // Animation and timing move a few surfaces between runs.
+      const min = Math.floor(n('exercised') * 0.97);
+      const next = {...baseline, min_operated: {...baseline.min_operated, [ex.viewports.join(',')]: min}};
+      writeFileSync(baselinePath, JSON.stringify(next, null, 2) + '\n');
+    }
+    if (opts.check) checkFailures = exploreMod.checkExplore(ex, baseline);
+    exploreLine = `explore steps=${ex.steps} | operated=${n('exercised')} | seen=${n('seen')} | unreached=${n('unreached')} | unmapped=${ex.unmapped.length} | findings=${ex.findings.length}`;
+  }
+
   const checklist =
     opts.checklist && report
       ? buildChecklist(report, changedFiles ? 'affected' : 'holes')
@@ -513,6 +598,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       written.push(screenshotGallery);
     }
     process.stdout.write(`${formatSummaryLine(map, report)}\n`);
+    if (exploreLine) process.stdout.write(`${exploreLine}\n`);
     if (screenshotGallery) {
       process.stdout.write(`screenshots=${screenshotCount} | gallery=${screenshotGallery}\n`);
     }
@@ -538,6 +624,11 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     process.stdout.write(JSON.stringify(map, null, 2) + '\n');
   }
 
+  if (checkFailures.length > 0) {
+    process.stderr.write(`map: ${checkFailures.length} problem(s) against map_baseline.json\n`);
+    for (const f of checkFailures) process.stderr.write(`  ${f}\n`);
+    return 1;
+  }
   if (opts.failOnHoles && report && report.holes.length > 0) {
     return 1;
   }

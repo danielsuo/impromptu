@@ -14575,6 +14575,8 @@ export function mountTasksDetail(
     }));
   }, { signal: sig });
   addDepForm.append(addDepInput, addDepBtn);
+  const syncAddDepBtn = (): void => { addDepBtn.disabled = mutating || !addDepInput.value.trim(); };
+  addDepInput.addEventListener('input', syncAddDepBtn, { signal: sig });
   const footerEl = mkEl('footer', 'imp-tasks-detail-footer');
   const markDoneBtn = makeMutBtn('Mark Done', 'primary', { status: 'done' }, (c) => updMeta(c.id, `Marking ${c.id} done\u2026`, `Marked ${c.id} done`, patchStatus('done')));
   const reopenBtn = makeMutBtn('Reopen', 'secondary', { status: 'todo' }, (c) => act('reopen', c.id));
@@ -14675,6 +14677,7 @@ export function mountTasksDetail(
     action: 'send-thread-reply',
     onClick: () => threadForm.requestSubmit(),
   });
+  const syncThreadSendBtn = (): void => { threadSendBtn.disabled = mutating || !threadInput.value.trim(); };
   threadForm.addEventListener(
     'submit',
     (ev) => {
@@ -14697,6 +14700,7 @@ export function mountTasksDetail(
           ...act('thread', cur.id),
           onRollback: () => {
             if (!threadInput.value.trim()) threadInput.value = val;
+            syncThreadSendBtn();
           },
         },
       );
@@ -14704,6 +14708,7 @@ export function mountTasksDetail(
     { signal: sig },
   );
   threadForm.append(threadInput, threadSendBtn);
+  threadInput.addEventListener('input', () => syncThreadSendBtn(), { signal: sig });
   threadSec.append(threadHead, threadEmpty, threadSeedSlot, threadList, threadForm);
 
   const saveTaskDraft = (taskId: string): void => {
@@ -14725,6 +14730,7 @@ export function mountTasksDetail(
     threadSeedSlot.hidden = true;
     const saved = restoreTaskId ? draftsByTask.get(restoreTaskId) : undefined;
     threadInput.value = saved?.thread ?? '';
+    syncThreadSendBtn();
     decisionDraft = saved?.decision ?? '';
     activeThreadId = null;
     activeThreadChannel = 'main';
@@ -14896,7 +14902,7 @@ export function mountTasksDetail(
     const nextPh = threadId ? 'Reply on task thread…' : 'Start task discussion…';
     if (threadInput.placeholder !== nextPh) threadInput.placeholder = nextPh;
     threadInput.disabled = mutating;
-    threadSendBtn.disabled = mutating;
+    syncThreadSendBtn();
   };
 
   const renderIfActive = (): void => {
@@ -15817,7 +15823,7 @@ export function mountTasksDetail(
 
     addDepInput.value = '';
     addDepInput.disabled = mutating;
-    addDepBtn.disabled = mutating;
+    syncAddDepBtn();
     depSec.append(addDepForm);
     body.append(depSec);
 

@@ -149,6 +149,8 @@ export interface ActionEntry extends SurfaceBase {
   readonly subtype: ActionSubtype;
   readonly tag?: string;
   readonly action_name?: string;
+  /** Every literal `data-action` value a stateful control can carry. */
+  readonly action_variants?: readonly string[];
   readonly events?: readonly string[];
   readonly keys?: readonly string[];
   readonly delegated_actions?: readonly string[];
@@ -1090,9 +1092,10 @@ const CTOR_TO_TAG = new Map<string, string>([
 
 const GENERIC_HELPER_NAMES = new Set(['el', 'h', 'mk', 'mkEl', 'makeEl', 'createEl']);
 
-interface WrapperSpec {
+/** Serializable DOM-factory signature shared across importing files. */
+export interface WrapperSpec {
   readonly name: string;
-  readonly node: TsNode;
+  readonly node?: TsNode;
   readonly fixedTag?: string;
   readonly tagParam?: number;
   readonly labelParam?: number;
@@ -1102,7 +1105,22 @@ interface WrapperSpec {
   readonly titleParam?: number;
   readonly testidParam?: number;
   readonly optsParam?: number;
+  /** Element built inside the factory; call sites inherit its fixed selectors. */
+  template?: MutableElement;
   callCount: number;
+}
+
+/** Function whose positional parameter becomes a control's `data-action`. */
+export interface ActionSinkSpec {
+  readonly name: string;
+  readonly actionParam: number;
+  readonly labelParam?: number;
+}
+
+/** Factories visible to one file through its relative/`@imp` imports. */
+export interface ImportedFactories {
+  readonly wrappers: ReadonlyMap<string, WrapperSpec>;
+  readonly sinks: ReadonlyMap<string, ActionSinkSpec>;
 }
 
 interface TabDef {
@@ -1112,6 +1130,7 @@ interface TabDef {
 }
 
 interface MutableElement {
+  factory?: WrapperSpec;
   readonly tag: string;
   readonly line: number;
   readonly col: number;
@@ -1137,6 +1156,7 @@ interface MutableElement {
   readonly events: Set<string>;
   readonly keys: Set<string>;
   readonly delegatedActions: Set<string>;
+  readonly actionVariants?: Set<string>;
   readonly tabs: string[];
   varName?: string;
 }
@@ -1146,6 +1166,13 @@ interface TsExtract {
   readonly modals: ModalEntry[];
   readonly actions: ActionEntry[];
   readonly imports: string[];
+  readonly importedNames: ReadonlyArray<{
+    readonly spec: string;
+    /** Exported name to the local name it is bound to. */
+    readonly names: ReadonlyMap<string, string>;
+  }>;
+  readonly wrappers: readonly WrapperSpec[];
+  readonly sinks: readonly ActionSinkSpec[];
 }
 
 function buildSelectors(el: MutableElement): ElementSelectors | undefined {
@@ -1457,6 +1484,7 @@ export function extractFromTypeScript(
   src: string,
   defaultView?: string,
   knownPageIds?: ReadonlySet<string>,
+  imported?: ImportedFactories,
 ): TsExtract {
   const SK = ts.SyntaxKind;
   const sf = ts.createSourceFile(
@@ -1514,6 +1542,7 @@ export function extractFromTypeScript(
   const objectConsts = new Map<string, TsNode>();
   const tabRegistries = new Map<string, TabDef[]>();
   const imports: string[] = [];
+  const importedNames: Array<{spec: string; names: Map<string, string>}> = [];
 
   const readString = (node: TsNode | undefined): string | undefined => {
     const u = unwrap(node);
@@ -1528,6 +1557,31 @@ export function extractFromTypeScript(
       return stringConsts.get(u.text);
     }
     return undefined;
+  };
+
+  /** Reads every literal a (possibly nested conditional) expression can yield. */
+  const readStrings = (node: TsNode | undefined): string[] => {
+    const u = unwrap(node);
+    if (!u) return [];
+    if (u.kind === SK['ConditionalExpression']) {
+      return [...new Set([...readStrings(u.whenTrue), ...readStrings(u.whenFalse)])];
+    }
+    if (
+      u.kind === SK['BinaryExpression'] &&
+      (u.operatorToken?.kind === SK['QuestionQuestionToken'] ||
+        u.operatorToken?.kind === SK['BarBarToken'])
+    ) {
+      return [...new Set([...readStrings(u.left), ...readStrings(u.right)])];
+    }
+    const v = readString(u);
+    return v ? [v] : [];
+  };
+
+  const setAction = (el: MutableElement, node: TsNode | undefined): void => {
+    const vals = readStrings(node);
+    if (vals.length === 0) return;
+    if (!el.action) el.action = vals[0]!;
+    for (const v of vals) el.actionVariants?.add(v);
   };
 
   const readPropName = (node: TsNode | undefined): string | undefined => {
@@ -1610,6 +1664,7 @@ export function extractFromTypeScript(
     readonly node: TsNode;
   }
   const fnCandidates: FnCandidate[] = [];
+  const methodCandidates: FnCandidate[] = [];
   const routeViews: ViewEntry[] = [];
 
   // Pass 1: collect imports, constants, tab registries, *_PAGE_ID routes, and function candidates.
@@ -1621,6 +1676,13 @@ export function extractFromTypeScript(
       node.moduleSpecifier.text
     ) {
       imports.push(node.moduleSpecifier.text);
+      const names = new Map<string, string>();
+      const collectNames = (n: TsNode): void => {
+        if (n.kind === SK['ImportSpecifier'] && n.name?.text) names.set(n.propertyName?.text ?? n.name.text, n.name.text);
+        ts.forEachChild(n, collectNames);
+      };
+      collectNames(node);
+      if (names.size > 0) importedNames.push({spec: node.moduleSpecifier.text, names});
     }
     if (node.kind === SK['VariableDeclaration'] && node.name?.kind === SK['Identifier'] && node.name.text) {
       const name = node.name.text;
@@ -1661,6 +1723,8 @@ export function extractFromTypeScript(
       }
     } else if (node.kind === SK['FunctionDeclaration'] && node.name?.text) {
       fnCandidates.push({name: node.name.text, node});
+    } else if (node.kind === SK['MethodDeclaration'] && readPropName(node.name)) {
+      methodCandidates.push({name: readPropName(node.name)!, node});
     }
     ts.forEachChild(node, collectPass1);
   };
@@ -1669,6 +1733,10 @@ export function extractFromTypeScript(
   // Detect local DOM factory/wrapper helpers with a short fixed-point pass so
   // chained wrappers (e.g. mkEl -> mkTaskEl -> doc.createElement) resolve.
   const wrappers = new Map<string, WrapperSpec>();
+  const localFnNames = new Set(fnCandidates.map((f) => f.name));
+  for (const [name, w] of imported?.wrappers ?? []) {
+    if (!localFnNames.has(name)) wrappers.set(name, {...w, callCount: 0});
+  }
   const paramIndexByHint = (params: readonly string[], names: readonly string[]): number | undefined => {
     for (const n of names) {
       const idx = params.findIndex((p) => p.toLowerCase() === n);
@@ -1819,9 +1887,78 @@ export function extractFromTypeScript(
     if (!changed) break;
   }
 
+  // Detect helpers whose positional parameter becomes `data-action` (directly or
+  // by forwarding it to another such helper), e.g. addBtn(label, kind, action).
+  const sinks = new Map<string, ActionSinkSpec>();
+  for (const [name, k] of imported?.sinks ?? []) {
+    if (!localFnNames.has(name)) sinks.set(name, k);
+  }
+  const calleeName = (call: TsNode): string | undefined => {
+    const c = unwrap(call.expression);
+    if (c?.kind === SK['Identifier']) return c.text;
+    if (c?.kind === SK['PropertyAccessExpression'] && c.expression?.kind === SK['ThisKeyword']) {
+      return c.name?.text;
+    }
+    return undefined;
+  };
+  const isActionTarget = (lhs: TsNode | undefined): boolean => {
+    const l = unwrap(lhs);
+    if (l?.kind === SK['PropertyAccessExpression']) {
+      const o = unwrap(l.expression);
+      return l.name?.text === 'action' && o?.name?.text === 'dataset';
+    }
+    if (l?.kind === SK['ElementAccessExpression']) {
+      const o = unwrap(l.expression);
+      return readString(l.argumentExpression) === 'action' && o?.name?.text === 'dataset';
+    }
+    return false;
+  };
+  for (let iter = 0; iter < 3; iter += 1) {
+    let changed = false;
+    for (const cand of [...fnCandidates, ...methodCandidates]) {
+      if (sinks.has(cand.name) || !cand.node.body) continue;
+      const params = (cand.node.parameters ?? []).map((p) =>
+        p.name?.kind === SK['Identifier'] && p.name.text ? p.name.text : '',
+      );
+      if (params.length === 0) continue;
+      let hit = -1;
+      const scan = (n: TsNode): void => {
+        if (hit >= 0) return;
+        let val: TsNode | undefined;
+        if (
+          n.kind === SK['BinaryExpression'] &&
+          n.operatorToken?.kind === SK['EqualsToken'] &&
+          isActionTarget(n.left)
+        ) {
+          val = unwrap(n.right);
+        } else if (n.kind === SK['CallExpression'] && n.arguments) {
+          const c = unwrap(n.expression);
+          if (c?.name?.text === 'setAttribute' && readString(n.arguments[0]) === 'data-action') {
+            val = unwrap(n.arguments[1]);
+          } else {
+            const k = sinks.get(calleeName(n) ?? '');
+            if (k) val = unwrap(n.arguments[k.actionParam]);
+          }
+        }
+        if (val?.kind === SK['Identifier'] && val.text) hit = params.indexOf(val.text);
+        ts.forEachChild(n, scan);
+      };
+      scan(cand.node.body);
+      if (hit < 0) continue;
+      const labelParam = paramIndexByHint(params, ['label', 'text', 'lbl', 'txt', 'caption', 'title', 'arialabel']);
+      sinks.set(cand.name, {
+        name: cand.name,
+        actionParam: hit,
+        ...(labelParam !== undefined ? {labelParam} : {}),
+      });
+      changed = true;
+    }
+    if (!changed) break;
+  }
+
   const wrapperByNode = new Map<TsNode, WrapperSpec>();
   for (const w of wrappers.values()) {
-    if (w.fixedTag) wrapperByNode.set(w.node, w);
+    if (w.fixedTag && w.node) wrapperByNode.set(w.node, w);
   }
 
   const elements: MutableElement[] = [];
@@ -1937,9 +2074,22 @@ export function extractFromTypeScript(
     };
   };
 
+  const consumedDescriptors = new Set<TsNode>();
+
+  const applyDatasetObject = (el: MutableElement, node: TsNode | undefined): void => {
+    const u = unwrap(node);
+    for (const prop of u?.properties ?? []) {
+      if (prop.kind !== SK['PropertyAssignment']) continue;
+      const k = readPropName(prop.name);
+      if (k === 'action') setAction(el, prop.initializer);
+      else if (k) applyDatasetKey(el, k, readString(prop.initializer));
+    }
+  };
+
   const applyOptsObject = (el: MutableElement, node: TsNode | undefined): void => {
     const u = unwrap(node);
     if (!u || u.kind !== SK['ObjectLiteralExpression'] || !u.properties) return;
+    consumedDescriptors.add(u);
     for (const prop of u.properties) {
       if (prop.kind !== SK['PropertyAssignment']) continue;
       const k = readPropName(prop.name);
@@ -1948,7 +2098,9 @@ export function extractFromTypeScript(
       if (k === 'text' || k === 'textContent' || k === 'label' || k === 'heading') {
         if (v && !el.label) el.label = v;
       } else if (k === 'action') {
-        if (v) el.action = v;
+        setAction(el, prop.initializer);
+      } else if (k === 'dataset') {
+        applyDatasetObject(el, prop.initializer);
       } else if (k === 'part') {
         if (v) el.part = v;
       } else if (k === 'testid') {
@@ -2009,9 +2161,12 @@ export function extractFromTypeScript(
       events: new Set(),
       keys: new Set(),
       delegatedActions: new Set(),
+      actionVariants: new Set(),
       tabs: [],
       ...(varName ? {varName} : {}),
     };
+    const owner = el.insideFixedWrapper;
+    if (owner && !owner.template && owner.fixedTag === el.tag) owner.template = el;
     elements.push(el);
     return el;
   };
@@ -2035,6 +2190,15 @@ export function extractFromTypeScript(
     ) {
       return tryCreateFromExpr(u.right, varName);
     }
+    if (u.kind === SK['ConditionalExpression']) {
+      return tryCreateFromExpr(u.whenTrue, varName) ?? tryCreateFromExpr(u.whenFalse, varName);
+    }
+    if (u.kind === SK['BinaryExpression'] && u.operatorToken?.kind === SK['EqualsToken']) {
+      const key = targetKeyOf(u.left);
+      const inner = tryCreateFromExpr(u.right, varName ?? key);
+      if (inner && key) bindingStack[bindingStack.length - 1]!.set(key, inner);
+      return inner;
+    }
     if (u.kind === SK['NewExpression'] && u.expression?.kind === SK['Identifier']) {
       const mapped = CTOR_TO_TAG.get(u.expression.text ?? '');
       if (mapped) {
@@ -2047,7 +2211,7 @@ export function extractFromTypeScript(
 
     const ceArg = isCreateElementCall(u);
     if (ceArg) {
-      const tag = readString(ceArg);
+      const tag = readString(ceArg) ?? readStrings(ceArg).find((t) => INTERACTIVE_TAGS.has(t));
       if (!tag) return undefined;
       const el = createTrackedElement(tag, u, varName);
       elementByCall.set(u, el);
@@ -2055,6 +2219,21 @@ export function extractFromTypeScript(
     }
 
     const callee = unwrap(u.expression);
+    // Object.assign(doc.createElement('imp-button'), {variant, className, ...})
+    if (
+      callee?.kind === SK['PropertyAccessExpression'] &&
+      callee.name?.text === 'assign' &&
+      callee.expression?.text === 'Object' &&
+      u.arguments.length >= 2
+    ) {
+      const target = unwrap(u.arguments[0]);
+      const el = tryCreateFromExpr(target, varName);
+      if (el) {
+        for (const arg of u.arguments.slice(1)) applyOptsObject(el, arg);
+        elementByCall.set(u, el);
+      }
+      return el;
+    }
     // Support host.reuseShell(key, tag, initFn) pattern.
     if (
       callee?.kind === SK['PropertyAccessExpression'] &&
@@ -2080,13 +2259,13 @@ export function extractFromTypeScript(
         if (!tag) return undefined;
         w.callCount += 1;
         const el = createTrackedElement(tag, u, varName);
+        if (w.fixedTag) el.factory = w;
         if (w.labelParam !== undefined) {
           const v = readString(u.arguments[w.labelParam]);
           if (v) el.label = v;
         }
         if (w.actionParam !== undefined) {
-          const v = readString(u.arguments[w.actionParam]);
-          if (v) el.action = v;
+          setAction(el, u.arguments[w.actionParam]);
         }
         if (w.partParam !== undefined) {
           const v = readString(u.arguments[w.partParam]);
@@ -2136,6 +2315,61 @@ export function extractFromTypeScript(
       }
     }
     return undefined;
+  };
+
+  /**
+   * Applies a `data-action` literal. When the element was created elsewhere
+   * (function parameter, field of another module), emits a standalone control
+   * so the action is never silently dropped.
+   */
+  const assignAction = (
+    el: MutableElement | undefined,
+    owner: TsNode | undefined,
+    value: TsNode,
+    at: TsNode,
+  ): void => {
+    if (el) {
+      setAction(el, value);
+      return;
+    }
+    if (readStrings(value).length === 0) return;
+    const key = targetKeyOf(owner);
+    const made = createTrackedElement('', at, key);
+    setAction(made, value);
+    if (key) bindingStack[bindingStack.length - 1]!.set(key, made);
+  };
+
+  const DESCRIPTOR_KEYS = new Set([
+    'label', 'ariaLabel', 'icon', 'iconOnly', 'variant', 'text', 'onClick', 'onPress', 'cls', 'className', 'part',
+  ]);
+
+  /** `{action: 'run-now', label: 'Run now', icon: 'play'}` button descriptors. */
+  const tryDescriptor = (node: TsNode): void => {
+    if (consumedDescriptors.has(node) || !node.properties) return;
+    let action: TsNode | undefined;
+    let uiKeys = 0;
+    for (const prop of node.properties) {
+      const k = readPropName(prop.name);
+      if (!k) continue;
+      if (k === 'action' && prop.kind === SK['PropertyAssignment']) action = prop.initializer;
+      else if (DESCRIPTOR_KEYS.has(k)) uiKeys += 1;
+    }
+    if (!action || uiKeys === 0 || readStrings(action).length === 0) return;
+    applyOptsObject(createTrackedElement('', node), node);
+  };
+
+  const trySinkCall = (node: TsNode): void => {
+    const k = sinks.get(calleeName(node) ?? '');
+    if (!k || elementByCall.has(node)) return;
+    const arg = node.arguments?.[k.actionParam];
+    if (!arg || readStrings(arg).length === 0) return;
+    const el = createTrackedElement('', node);
+    setAction(el, arg);
+    if (k.labelParam !== undefined) {
+      const label = readStrings(node.arguments?.[k.labelParam])[0];
+      if (label) el.label = label;
+    }
+    elementByCall.set(node, el);
   };
 
   const readTemplateText = (node: TsNode): string | undefined => {
@@ -2272,7 +2506,8 @@ export function extractFromTypeScript(
           owner.name?.text === 'dataset'
         ) {
           const el = lookupBinding(targetKeyOf(owner.expression));
-          if (el) applyDatasetKey(el, prop, readString(rhs));
+          if (prop === 'action') assignAction(el, owner.expression, rhs, node);
+          else if (el) applyDatasetKey(el, prop, readString(rhs));
         } else {
           const ownerKey = targetKeyOf(owner);
           const el = lookupBinding(ownerKey);
@@ -2315,6 +2550,9 @@ export function extractFromTypeScript(
               if (val && !el.label) el.label = val;
             } else if (prop === 'ariaLabel') {
               if (val) el.ariaLabel = val;
+            } else if (prop === 'interactive' && rhs.kind === SK['TrueKeyword']) {
+              // `<imp-row interactive>` renders as a button.
+              el.role ??= 'button';
             } else if (prop === 'href') {
               el.hasHref = true;
               if (val) el.href = val;
@@ -2333,12 +2571,14 @@ export function extractFromTypeScript(
         ) {
           const el = lookupBinding(targetKeyOf(owner.expression));
           const dk = readString(lhs.argumentExpression);
-          if (el && dk) applyDatasetKey(el, dk, readString(rhs));
+          if (dk === 'action') assignAction(el, owner.expression, rhs, node);
+          else if (el && dk) applyDatasetKey(el, dk, readString(rhs));
         }
       }
     } else if (node.kind === SK['CallExpression'] && node.arguments) {
       // Ensure inline (unassigned) element creations are captured.
       tryCreateFromExpr(node);
+      trySinkCall(node);
       const callee = unwrap(node.expression);
 
       // confirmGate({ title, confirmLabel, ... })
@@ -2373,7 +2613,22 @@ export function extractFromTypeScript(
         const recvKey = targetKeyOf(recv);
         const el = lookupBinding(recvKey);
 
-        if (m === 'setAttribute' && node.arguments.length >= 2 && el) {
+        if (m === 'assign' && recv?.text === 'Object') {
+          const tgt = unwrap(node.arguments[0]);
+          if (tgt?.kind === SK['PropertyAccessExpression'] && tgt.name?.text === 'dataset') {
+            const dsEl = lookupBinding(targetKeyOf(tgt.expression));
+            if (dsEl) for (const arg of node.arguments.slice(1)) applyDatasetObject(dsEl, arg);
+          } else {
+            const known = lookupBinding(targetKeyOf(tgt));
+            if (known) for (const arg of node.arguments.slice(1)) applyOptsObject(known, arg);
+          }
+        } else if (
+          m === 'setAttribute' &&
+          node.arguments.length >= 2 &&
+          readString(node.arguments[0]) === 'data-action'
+        ) {
+          assignAction(el, callee.expression, node.arguments[1]!, node);
+        } else if (m === 'setAttribute' && node.arguments.length >= 2 && el) {
           const attr = readString(node.arguments[0]);
           if (attr) applyAttr(el, attr, readString(node.arguments[1]), true);
         } else if (
@@ -2507,6 +2762,9 @@ export function extractFromTypeScript(
       }
     }
 
+    // Parents run first, so factory calls already claimed their own options.
+    if (node.kind === SK['ObjectLiteralExpression']) tryDescriptor(node);
+
     ts.forEachChild(node, visit);
 
     if (pushedWrapper) activeWrapperStack.pop();
@@ -2530,6 +2788,19 @@ export function extractFromTypeScript(
       el.tag === el.insideFixedWrapper.fixedTag
     ) {
       continue;
+    }
+
+    const tpl = el.factory?.template;
+    if (tpl && tpl !== el) {
+      if (!el.action && tpl.action) {
+        el.action = tpl.action;
+        for (const v of tpl.actionVariants ?? []) el.actionVariants?.add(v);
+      }
+      if (!el.part && tpl.part) el.part = tpl.part;
+      if (!el.role && tpl.role) el.role = tpl.role;
+      if (tpl.hasHref) el.hasHref = true;
+      for (const c of tpl.classes) el.classes.add(c);
+      for (const ev of tpl.events) el.events.add(ev);
     }
 
     const selectors = buildSelectors(el);
@@ -2582,24 +2853,27 @@ export function extractFromTypeScript(
     const isInteractive =
       !isHiddenInput &&
       !isAnchorWithoutAction &&
-      (INTERACTIVE_TAGS.has(el.tag) || (el.role !== undefined && INTERACTIVE_ROLES.has(el.role)));
+      (el.tag === '' || Boolean(el.action) || INTERACTIVE_TAGS.has(el.tag) || (el.role !== undefined && INTERACTIVE_ROLES.has(el.role)));
 
     if (isInteractive) {
       const events = [...el.events].sort(cmpStr);
       const keys = [...el.keys].sort(cmpStr);
       const delegated = [...el.delegatedActions].sort(cmpStr);
       actions.push({
-        id: `action:control:${relPath}:${el.line}:${el.tag}:${slug}`,
+        id: `action:control:${relPath}:${el.line}:${el.tag || 'any'}:${slug}`,
         kind: 'action',
         subtype: 'control',
         package: pkg,
         file: relPath,
         line: el.line,
         label,
-        tag: el.tag,
+        ...(el.tag ? {tag: el.tag} : {}),
         scope: el.scope,
         ...(defaultView ? {view: defaultView} : {}),
         ...(el.action ? {action_name: el.action} : {}),
+        ...(el.actionVariants && el.actionVariants.size > 1
+          ? {action_variants: [...el.actionVariants].sort(cmpStr)}
+          : {}),
         ...(events.length > 0 ? {events} : {}),
         ...(keys.length > 0 ? {keys} : {}),
         ...(delegated.length > 0 ? {delegated_actions: delegated} : {}),
@@ -2636,6 +2910,9 @@ export function extractFromTypeScript(
     modals,
     actions,
     imports: [...new Set(imports)].sort(cmpStr),
+    importedNames,
+    wrappers: [...wrappers.values()],
+    sinks: [...sinks.values()],
   };
 }
 
@@ -3577,17 +3854,52 @@ export function extractSurface(opts: ExtractOptions): ExtractResult {
 
   if (tsFiles.length > 0) {
     const ts = opts.ts ?? loadTypeScript(repoRoot, opts.tscPath);
-    for (const rel of tsFiles) {
+    const srcByFile = new Map<string, string>();
+    const runFile = (rel: string, imported?: ImportedFactories): TsExtract => {
       const pkg = inferPackage(rel, isImpromptu);
-      const src = readFileSync(join(effectiveRoot, rel), 'utf8');
-      const ext = extractFromTypeScript(
+      let src = srcByFile.get(rel);
+      if (src === undefined) {
+        src = readFileSync(join(effectiveRoot, rel), 'utf8');
+        srcByFile.set(rel, src);
+      }
+      return extractFromTypeScript(
         ts,
         rel,
         pkg,
         src,
         inferDefaultView(pkg, rel),
         knownPageIds,
+        imported,
       );
+    };
+    // DOM factories are often imported from a sibling module, so resolve them
+    // across files first and re-run only files that import one.
+    const firstPass = new Map<string, TsExtract>();
+    for (const rel of tsFiles) firstPass.set(rel, runFile(rel));
+    const importedFor = (rel: string): ImportedFactories | undefined => {
+      const wrappers = new Map<string, WrapperSpec>();
+      const sinks = new Map<string, ActionSinkSpec>();
+      for (const imp of firstPass.get(rel)!.importedNames) {
+        const target = resolveImportPath(effectiveRoot, rel, imp.spec);
+        const dep = target ? firstPass.get(target) : undefined;
+        if (!dep) continue;
+        for (const w of dep.wrappers) {
+          const local = imp.names.get(w.name);
+          if (local) {
+            const {node: _node, ...rest} = w;
+            wrappers.set(local, {...rest, name: local});
+          }
+        }
+        for (const k of dep.sinks) {
+          const local = imp.names.get(k.name);
+          if (local) sinks.set(local, {...k, name: local});
+        }
+      }
+      return wrappers.size + sinks.size > 0 ? {wrappers, sinks} : undefined;
+    };
+    for (const rel of tsFiles) {
+      const imported = importedFor(rel);
+      const ext = imported ? runFile(rel, imported) : firstPass.get(rel)!;
       tsViews.push(...ext.views);
       tsModals.push(...ext.modals);
       for (const a of ext.actions) {

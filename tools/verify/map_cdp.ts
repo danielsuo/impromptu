@@ -112,7 +112,8 @@ export interface CdpRunResult {
   readonly screenshots?: ScreenshotReport;
 }
 
-interface CdpClient {
+/** Minimal CDP client returned by craft_tier_a.ts. */
+export interface CdpClient {
   send<T = Record<string, unknown>>(
     method: string,
     params?: Record<string, unknown>,
@@ -124,7 +125,8 @@ interface CdpClient {
   close(): void;
 }
 
-interface CraftTierAModule {
+/** Chrome lifecycle helpers reused from craft_tier_a.ts. */
+export interface CraftTierAModule {
   findChromeBin(): string | null;
   resolveTmpParent(): string;
   stopChromeAndCleanProfile(
@@ -208,7 +210,8 @@ export function parseViewports(raw: string | undefined): readonly ViewportSpec[]
   });
 }
 
-function allocPort(): Promise<number> {
+/** Allocates a free loopback port. */
+export function allocPort(): Promise<number> {
   return new Promise((res, rej) => {
     const s = createNetServer();
     s.listen(0, '127.0.0.1', () => {
@@ -233,7 +236,7 @@ function readBody(req: IncomingMessage): Promise<string> {
   });
 }
 
-function resolveImpBin(repoRoot: string, explicit?: string): string {
+export function resolveImpBin(repoRoot: string, explicit?: string): string {
   if (explicit?.trim()) {
     const p = resolve(explicit.trim());
     if (!existsSync(p)) throw new Error(`--imp-bin not found: ${explicit}`);
@@ -257,7 +260,16 @@ function resolveImpBin(repoRoot: string, explicit?: string): string {
   throw new Error('Unable to locate `imp` binary (pass --imp-bin or set IMP_BIN)');
 }
 
-interface StartedHost {
+/** Optional seams used by the interactive explorer on the seeded host. */
+export interface SeededHostHooks {
+  /** Returns replacement JS for a compiled `dist/*.js` file (source-mapped). */
+  readonly sourceJs?: (distFile: string, urlPath: string) => string | null;
+  /** Observes every API response the seeded host sends. */
+  readonly onApi?: (method: string, path: string, status: number, mapped: boolean) => void;
+}
+
+/** Running UI host plus the deterministic page hooks it needs. */
+export interface StartedHost {
   readonly mode: LiveMode;
   readonly origin: string;
   readonly clockScript?: string;
@@ -268,9 +280,11 @@ interface StartedHost {
   close(): Promise<void>;
 }
 
-async function startSeededHost(
+/** Starts the deterministic loopback host serving HEAD UI bundles. */
+export async function startSeededHost(
   repoRoot: string,
   scheme: 'dark' | 'light',
+  hooks: SeededHostHooks = {},
 ): Promise<StartedHost> {
   const uiDir = resolve(repoRoot, 'clients', 'web');
   const manifestPath = join(uiDir, 'dist', 'asset_manifest.json');
@@ -419,6 +433,7 @@ async function startSeededHost(
           }
         }
         const hit = seededApi.handle(p, method, parsed, u.searchParams);
+        hooks.onApi?.(method, apiPath, hit?.status ?? 404, hit !== null);
         if (hit) {
           res.writeHead(hit.status, {
             'content-type': hit.contentType ?? MIME['.json']!,
@@ -473,7 +488,7 @@ async function startSeededHost(
           );
           if (fp) {
             res.writeHead(200, {'content-type': MIME['.js']!, ...cors});
-            res.end(readFileSync(fp));
+            res.end(hooks.sourceJs?.(fp, p) ?? readFileSync(fp));
             return;
           }
         }
@@ -493,7 +508,7 @@ async function startSeededHost(
               'content-type': MIME[extname(fp)] ?? 'application/octet-stream',
               ...cors,
             });
-            res.end(readFileSync(fp));
+            res.end((fp.endsWith('.js') ? hooks.sourceJs?.(fp, p) : null) ?? readFileSync(fp));
             return;
           }
         }

@@ -37,6 +37,15 @@ import {
   type TsCompilerApi,
 } from './map.ts';
 import {
+  attributeFrames,
+  buildExploreRoutes,
+  buildSiteIndex,
+  checkExplore,
+  type ExploreReport,
+  findingKey,
+} from './map_explore.ts';
+import {replyToCommand} from './map_store_seed.ts';
+import {
   DOM_CRAWL_SCRIPT,
   matchLiveElementToStatic,
   parseViewports,
@@ -283,6 +292,84 @@ describe('map', () => {
     assert.equal(events.length, 2);
     assert.deepEqual(events.find((e) => e.events?.[0] === 'keydown')?.keys, ['ArrowDown', 'Escape']);
     assert.deepEqual(events.find((e) => e.events?.[0] === 'click')?.delegated_actions, ['pin-card']);
+  });
+
+  it('extracts controls made by aliased factories, interactive rows, and conditional tags', () => {
+    const root = makeTmp('imp-map-alias-');
+    writeFiles(root, {
+      'packages/alpha/plugin.toml': 'name = "alpha"\n',
+      'packages/alpha/ui/dom.ts': [
+        'export function mkTaskEl(doc: Document, tag: string, cls?: string, text?: string) {',
+        '  const e = doc.createElement(tag);',
+        '  return e;',
+        '}',
+      ].join('\n'),
+      'packages/alpha/ui/index.ts': [
+        "import {mkTaskEl as mkEl} from './dom.js';",
+        'export function mount(doc: Document, open: boolean) {',
+        "  const go = mkEl(doc, 'button', 'go-btn', 'Go');",
+        "  const chip = doc.createElement(open ? 'button' : 'span');",
+        "  chip.dataset['action'] = 'open-chip';",
+        '  return [go, chip];',
+        '}',
+      ].join('\n'),
+    });
+    const controls = extractSurface({repoRoot: root, ts}).map.actions.filter((a) => a.subtype === 'control');
+    assert.deepEqual(controls.map((c) => [c.line, c.tag]), [[3, 'button'], [4, 'button']]);
+  });
+
+  it('maps every literal data-action assigned in shipped UI sources', () => {
+    // Independent of the extractor: a plain text scan of the sources.
+    const files = spawnSync('git', ['ls-files', 'agent/ui', 'clients/web', 'packages'], {cwd: REPO_ROOT, encoding: 'utf8'})
+      .stdout.split('\n')
+      .filter((f) => /\.ts$/.test(f) && /(^|\/)ui\/|components\//.test(f) && !/\.d\.ts$|\/(tests?|dist)\/|\.test\.ts$/.test(f));
+    const wanted = new Map<string, string>();
+    for (const f of files) {
+      const src = existsSync(join(REPO_ROOT, f)) ? readFileSync(join(REPO_ROOT, f), 'utf8') : '';
+      for (const m of src.matchAll(/^(?!\s*(?:\/\/|\*)).*?dataset(?:\.action|\[['"]action['"]\])\s*=\s*['"]([\w:.-]+)['"]/gm)) wanted.set(m[1]!, f);
+    }
+    if (files.length === 0) return; // Exported tree without git metadata.
+    assert.ok(wanted.size > 50, `scan found only ${wanted.size} actions`);
+    const known = new Set<string>();
+    for (const a of extractSurface({repoRoot: REPO_ROOT, ts}).map.actions) {
+      for (const n of [a.action_name, a.selectors?.action, ...(a.action_variants ?? []), ...(a.delegated_actions ?? [])]) if (n) known.add(n);
+    }
+    assert.deepEqual([...wanted].filter(([n]) => !known.has(n)), []);
+  });
+
+  it('attributes rendered controls to source and gates on lost reach or new findings', () => {
+    const btn = {id: 'a1', kind: 'action', subtype: 'control', file: 'p/ui/a.ts', line: 7, tag: 'button', action_name: 'save'};
+    const moved = {...btn, id: 'a2', line: 90, action_name: 'later'};
+    const map = {actions: [btn, moved], modals: [], views: []} as unknown as Parameters<typeof buildSiteIndex>[0];
+    const sites = buildSiteIndex(map);
+    const at = (frames: string[], action: string): string[] =>
+      attributeFrames(frames, {tag: 'button', action, modal: false}, sites, map.actions);
+    assert.deepEqual(at(['p/ui/x.ts:1', 'p/ui/a.ts:7'], 'save'), ['a1']);
+    assert.deepEqual(at(['p/ui/a.ts:12'], 'later'), ['a2']);
+    assert.deepEqual(at(['p/ui/b.ts:7'], ''), []);
+
+    const page = (name: string, subtype: string): unknown => ({name, subtype});
+    const routes = buildExploreRoutes([page('tasks', 'page'), page('work', 'alias')] as Parameters<typeof buildExploreRoutes>[0], new Map());
+    assert.ok(routes.includes('view=tasks') && routes.includes('view=tasks&task=task-1') && routes.includes('view=work'));
+
+    const finding = {code: 'dead_control', route: 'view=tasks&task=task-1', viewport: '1280x800', path: [], detail: 'Row 12', source: 'p/ui/a.ts:7'} as const;
+    const key = findingKey(finding);
+    assert.equal(key, 'dead_control|tasks|p/ui/a.ts|Row #');
+    const report = {
+      viewports: ['1280x800'], items: [{status: 'exercised'}, {status: 'seen'}], unmapped: [], findings: [finding],
+    } as unknown as ExploreReport;
+    const base = {schema_version: 1, min_operated: {'1280x800': 1}, accepted: {[key]: 'Reviewed.'}} as const;
+    assert.deepEqual(checkExplore(report, base), []);
+    assert.equal(checkExplore(report, {...base, accepted: {}}).length, 1);
+    assert.match(checkExplore(report, {...base, min_operated: {'1280x800': 2}})[0]!, /operated 1 surfaces/);
+    assert.match(checkExplore(report, {...base, min_operated: {}})[0]!, /no reach baseline/);
+  });
+
+  it('answers agent commands with fixtures and fails visibly for the rest', () => {
+    assert.equal(replyToCommand('diff.changes', {}, 0).ok, true);
+    const none = replyToCommand('agent.send', {}, 0);
+    assert.equal(none.ok, false);
+    assert.match(none.error ?? '', /No agent host/);
   });
 
   it('extracts JSX and html template literals in an external project scope', () => {

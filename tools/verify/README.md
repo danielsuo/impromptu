@@ -231,3 +231,33 @@ UI User Actions into `map.json`, evaluates direct test coverage into
 ./tools/verify/map.sh coverage --affected --files packages/tasks/ui/index.ts --checklist
 ./tools/verify/map.sh extract --live --screenshots --filter tasks,chat --out /tmp/map-shots
 ```
+
+Two different numbers come out of it, and they answer different questions:
+
+- `coverage.json` says whether a test file *names* a surface. It is a text
+  match, so it finds untested code but does not show that the test works.
+- `--explore` *operates* each surface. It starts the real `imp` server on a
+  seeded throwaway Store, opens every page, clicks, types, and presses every
+  control with real input events, and follows menus, dialogs, and panes up to
+  `--max-depth`. Each rendered control is traced back to the source line that
+  created it, so a control the extractor missed is listed rather than ignored.
+
+```sh
+./tools/verify/map.sh extract --explore --filter tasks --out /tmp/map   # one page
+./tools/verify/map.sh coverage --check --out /tmp/map                   # full gate
+./tools/verify/map.sh coverage --update-baseline --out /tmp/map         # accept new reach
+```
+
+`explore.md` lists reach, findings, and surfaces never reached; `explore.html`
+is a gallery of every distinct state. `--check` exits non-zero when fewer
+surfaces are operated than `map_baseline.json` records, when a rendered control
+is missing from the map, or when a finding is not in `accepted`. Findings cover
+dead or covered controls, failed requests, console errors, missing accessible
+names, leaked `undefined`/`NaN`, sideways overflow, and dialogs that ignore
+Escape. Fix a finding before accepting it; an accepted entry needs a reason.
+The `App Map` workflow runs the gate for desktop and phone on every push to
+`main`, every pull request, and nightly.
+
+Limits: the run has no agent host, microphone, or native shell, and it cannot
+look inside the sandboxed Computer frame. Agent replies come from fixtures in
+`map_store_seed.ts`.

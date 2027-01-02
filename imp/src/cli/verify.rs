@@ -191,7 +191,13 @@ pub struct MapArgs {
     /// Capture PNGs and index.html gallery from extracted Views/Modals (requires --out).
     #[arg(long, global = true)]
     pub screenshots: bool,
-    /// Comma-separated substring filter for --live/--screenshots.
+    /// Operate every control on a throwaway server and report what was reached (requires --out).
+    #[arg(long, global = true)]
+    pub explore: bool,
+    /// Like --explore, then fail on lost reach or findings missing from map_baseline.json.
+    #[arg(long, global = true)]
+    pub check: bool,
+    /// Comma-separated substring filter for --live/--screenshots/--explore.
     #[arg(long, global = true, value_name = "TERMS")]
     pub filter: Option<String>,
     /// Comma-separated WxH viewport list (default: 1280x800,390x844).
@@ -616,11 +622,20 @@ pub fn build_map_argv(
         argv.push("--live".to_string());
     }
     push_opt(&mut argv, "--live-mode", args.live_mode.map(MapLiveMode::as_str));
-    let imp_bin_abs = args.imp_bin.as_deref().map(|p| absolutize(cwd, p));
+    let imp_bin_abs = args.imp_bin.as_deref().map(|p| absolutize(cwd, p)).or_else(|| {
+        // The explorer boots its own server; default to the binary being run.
+        (args.explore || args.check).then(|| std::env::current_exe().ok()).flatten()
+    });
     push_path(&mut argv, "--imp-bin", imp_bin_abs.as_deref());
     push_opt(&mut argv, "--url", args.url.as_deref());
     if args.screenshots {
         argv.push("--screenshots".to_string());
+    }
+    if args.explore {
+        argv.push("--explore".to_string());
+    }
+    if args.check {
+        argv.push("--check".to_string());
     }
     push_opt(&mut argv, "--filter", args.filter.as_deref());
     push_opt(&mut argv, "--viewports", args.viewports.as_deref());
@@ -641,6 +656,14 @@ fn validate_map_args(args: &MapArgs) -> Result<(), VerifyCliError> {
     }
     if args.screenshots && args.out.is_none() {
         return Err(VerifyCliError::usage("--screenshots requires --out <DIR>"));
+    }
+    if (args.explore || args.check) && args.out.is_none() {
+        return Err(VerifyCliError::usage("--explore and --check require --out <DIR>"));
+    }
+    if (args.explore || args.check) && args.url.is_some() {
+        return Err(VerifyCliError::usage(
+            "--explore operates every control, so it cannot target --url",
+        ));
     }
     if args.live_mode == Some(MapLiveMode::Url) && args.url.is_none() {
         return Err(VerifyCliError::usage("--live-mode url requires --url <URL>"));
@@ -1547,6 +1570,18 @@ mod tests {
 
         let bad_shots = MapArgs { screenshots: true, ..MapArgs::default() };
         assert_eq!(build_map_argv(&bad_shots, repo, cwd, OutputFormat::Text).unwrap_err().code, 2);
+
+        let out = Some(PathBuf::from("/tmp/map"));
+        let check = MapArgs { check: true, out: out.clone(), ..MapArgs::default() };
+        let argv = build_map_argv(&check, repo, cwd, OutputFormat::Text).unwrap();
+        assert!(argv.iter().any(|a| a == "--check"));
+        assert!(argv.iter().any(|a| a == "--imp-bin"), "explorer defaults to the running binary");
+
+        let no_out = MapArgs { explore: true, ..MapArgs::default() };
+        assert_eq!(build_map_argv(&no_out, repo, cwd, OutputFormat::Text).unwrap_err().code, 2);
+        let remote =
+            MapArgs { explore: true, out, url: Some("http://x.test".into()), ..MapArgs::default() };
+        assert_eq!(build_map_argv(&remote, repo, cwd, OutputFormat::Text).unwrap_err().code, 2);
     }
 
     #[cfg(unix)]

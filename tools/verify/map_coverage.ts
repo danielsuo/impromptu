@@ -662,6 +662,23 @@ function isWordChar(cc: number): boolean {
   );
 }
 
+const wordsCache = new WeakMap<IndexedTestFile, ReadonlySet<string>>();
+
+/**
+ * Sound prefilter: false only when some whole word of `val` never occurs in
+ * the file, so callers can skip the exact substring scans below.
+ */
+function mayContain(tf: IndexedTestFile, val: string): boolean {
+  let words = wordsCache.get(tf);
+  if (!words) {
+    const set = new Set<string>(tf.code.match(/\w+/g) ?? []);
+    for (const lit of tf.literals) for (const w of lit.match(/\w+/g) ?? []) set.add(w);
+    wordsCache.set(tf, (words = set));
+  }
+  for (const w of val.match(/\w+/g) ?? []) if (!words.has(w)) return false;
+  return true;
+}
+
 function hasWord(code: string, word: string): boolean {
   let idx = code.indexOf(word);
   const len = word.length;
@@ -674,12 +691,17 @@ function hasWord(code: string, word: string): boolean {
   return false;
 }
 
+function hasWordIn(tf: IndexedTestFile, word: string): boolean {
+  return mayContain(tf, word) && hasWord(tf.code, word);
+}
+
 function isQuoteChar(cc: number): boolean {
   return cc === 34 || cc === 39 || cc === 96;
 }
 
 function hasQuotedOrAttr(tf: IndexedTestFile, val: string): boolean {
   if (tf.literals.has(val)) return true;
+  if (!mayContain(tf, val)) return false;
   const code = tf.code;
   const len = val.length;
   let idx = code.indexOf(val);
@@ -760,7 +782,7 @@ function matchSelectors(
     ['data-tab-id', sel.tab_id, 'tabId'],
   ];
   for (const [attr, val, dsKey] of attrPairs) {
-    if (!val) continue;
+    if (!val || !mayContain(tf, val)) continue;
     const isStrongIdAttr = attr === 'data-testid' || attr === 'data-imp-id';
     const isGeneric = GENERIC_LABELS.has(val.toLowerCase());
     const isCompound = (val.includes('-') || val.includes('_')) && !isGeneric;
@@ -789,7 +811,7 @@ function matchSelectors(
       return `${attr}=${val}`;
     }
   }
-  if (sel.id && sel.id.length >= 3) {
+  if (sel.id && sel.id.length >= 3 && mayContain(tf, sel.id)) {
     if (
       hasCssToken(tf.code, `#${sel.id}`) ||
       tf.code.includes(`id="${sel.id}"`) ||
@@ -807,7 +829,7 @@ function matchSelectors(
       return `name=${sel.name}`;
     }
   }
-  if (sel.aria_label && sel.aria_label.length >= 3) {
+  if (sel.aria_label && sel.aria_label.length >= 3 && mayContain(tf, sel.aria_label)) {
     if (
       tf.code.includes(`aria-label="${sel.aria_label}"`) ||
       tf.code.includes(`aria-label='${sel.aria_label}'`) ||
@@ -817,7 +839,7 @@ function matchSelectors(
     }
   }
   for (const cls of sel.classes ?? []) {
-    if (!isSpecificClass(cls)) continue;
+    if (!isSpecificClass(cls) || !mayContain(tf, cls)) continue;
     if (hasCssToken(tf.code, `.${cls}`) || tf.literals.has(cls)) {
       return `.${cls}`;
     }
@@ -841,7 +863,18 @@ function hasAnyStableSelector(sel: ElementSelectors | undefined): boolean {
   );
 }
 
+const targetsCache = new WeakMap<IndexedTestFile, Map<string, boolean>>();
+
+/** Memoized per (test file, source file); thousands of entries share a file. */
 function testTargetsModule(tf: IndexedTestFile, entryFile: string): boolean {
+  let byFile = targetsCache.get(tf);
+  if (!byFile) targetsCache.set(tf, (byFile = new Map()));
+  let hit = byFile.get(entryFile);
+  if (hit === undefined) byFile.set(entryFile, (hit = computeTargetsModule(tf, entryFile)));
+  return hit;
+}
+
+function computeTargetsModule(tf: IndexedTestFile, entryFile: string): boolean {
   const stem = basename(entryFile, extname(entryFile));
   if (stem === 'index' || stem === 'mod' || stem === 'lib') {
     const parent = basename(entryFile.slice(0, Math.max(0, entryFile.lastIndexOf('/'))));
@@ -1213,7 +1246,7 @@ export function evaluateCoverage(opts: CoverageOptions): CoverageReport {
           tf.code.includes(`data-tab-id="${v.name}"`) ||
           tf.code.includes(`data-tab-id='${v.name}'`) ||
           (tf.code.includes(`tab=${v.name}`) && tabParamRe.test(tf.code)) ||
-          (isRegistryScope && v.scope && hasWord(tf.code, v.scope) && (hasQuotedOrAttr(tf, v.name) || hasQuotedOrAttr(tf, v.label)))
+          (isRegistryScope && v.scope && hasWordIn(tf, v.scope) && (hasQuotedOrAttr(tf, v.name) || hasQuotedOrAttr(tf, v.label)))
         ) {
           record(tf, `tab:${v.name}`);
           continue;
@@ -1271,7 +1304,7 @@ export function evaluateCoverage(opts: CoverageOptions): CoverageReport {
         continue;
       }
       if (!hasSel && !hasSpecLabel && mentionsTag && targets) {
-        const hitScope = scopeParts.find((sp) => hasWord(tf.code, sp));
+        const hitScope = scopeParts.find((sp) => hasWordIn(tf, sp));
         if (hitScope) {
           hits.set(tf.displayPath, tf.tier);
           signals.add(`scope:${hitScope}+${m.tag}`);
@@ -1307,14 +1340,14 @@ export function evaluateCoverage(opts: CoverageOptions): CoverageReport {
         ep.handler && !ep.handler.startsWith('<') ? ep.handler.split('::').pop()! : '';
 
       for (const tf of pool) {
-        if (handlerLeaf && handlerLeaf.length >= 5 && tf.pkg === ep.package && hasWord(tf.code, handlerLeaf)) {
+        if (handlerLeaf && handlerLeaf.length >= 5 && tf.pkg === ep.package && hasWordIn(tf, handlerLeaf)) {
           hits.set(tf.displayPath, tf.tier);
           signals.add(`handler:${handlerLeaf}`);
           continue;
         }
         const methodOk = ep.method === 'ANY' || tf.methods.has(ep.method);
         if (!methodOk) continue;
-        const matchedConst = ep.const_names?.find((cn) => hasWord(tf.code, cn));
+        const matchedConst = ep.const_names?.find((cn) => hasWordIn(tf, cn));
         if (matchedConst) {
           hits.set(tf.displayPath, tf.tier);
           signals.add(`const:${matchedConst}`);
@@ -1363,7 +1396,7 @@ export function evaluateCoverage(opts: CoverageOptions): CoverageReport {
           signals.add(`rpc:${ep.path}`);
           continue;
         }
-        const matchedConst = ep.const_names?.find((cn) => hasWord(tf.code, cn));
+        const matchedConst = ep.const_names?.find((cn) => hasWordIn(tf, cn));
         if (matchedConst) {
           hits.set(tf.displayPath, tf.tier);
           signals.add(`const:${matchedConst}`);
@@ -1388,7 +1421,7 @@ export function evaluateCoverage(opts: CoverageOptions): CoverageReport {
         signals.add(`tool:${ep.path}`);
         continue;
       }
-      const matchedConst = ep.const_names?.find((cn) => hasWord(tf.code, cn));
+      const matchedConst = ep.const_names?.find((cn) => hasWordIn(tf, cn));
       if (matchedConst) {
         hits.set(tf.displayPath, tf.tier);
         signals.add(`const:${matchedConst}`);
