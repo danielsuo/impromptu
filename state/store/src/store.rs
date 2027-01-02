@@ -26,7 +26,7 @@ use crate::orm::{
 use crate::pipeline::{CommitNormalizer, CommitValidator};
 use crate::policy::{
     closed_subscription, execute_scoped_active_nodes_page, execute_scoped_read,
-    execute_scoped_try_read_table_spec, lookup_scoped_commit_dedupe, mint_child_scope_token,
+    execute_scoped_try_read_table_spec, is_policy_node_id, lookup_scoped_commit_dedupe, mint_child_scope_token,
     mint_scope_token, parse_scope_descriptor, prepare_scoped_commit,
     read_scope_descriptor_with, resolve_deleted_node_scope, scope_descriptor_node_id, scope_id_tag,
     scope_policy_node_id, spawn_scoped_subscription, validate_node_with_builtin_state,
@@ -1486,6 +1486,11 @@ impl Store {
             cursor = page.last().map(|n| n.id.clone());
             for node in page {
                 report.nodes_scanned += 1;
+                // Seeded `policy:*` documents carry no kind tag; the policy engine validates them.
+                if is_policy_node_id(&node.id) && matches!(reg.node_kind_of(&node.tags), Ok(None)) {
+                    node_tags.insert(node.id, node.tags);
+                    continue;
+                }
                 if let Err(err) = validate_node_with_builtin_state(
                     &reg,
                     Some(&node.id),

@@ -598,7 +598,7 @@ impl std::fmt::Debug for EngineOpts {
 #[cfg(feature = "pkg-automations")]
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub struct AutomationArgs {
-    /// Connect to a running State daemon Unix socket (or IMP_STORE_SOCKET).
+    /// Reach the `--state` Store through a running State daemon's Unix socket (or IMP_STORE_SOCKET).
     #[arg(long, global = true, value_name = "PATH")]
     pub socket: Option<PathBuf>,
     /// Tenant ID (default: default).
@@ -635,14 +635,14 @@ pub enum AutomationCommand {
     },
     /// Fetch one automation rule and optional recent runs.
     Get {
-        #[arg(value_name = "ID")]
+        #[arg(value_name = "ID", help = "Automation ID")]
         id: String,
         #[arg(long, value_name = "N", help = "Include up to N recent runs")]
         runs: Option<usize>,
     },
     /// Update an automation rule from a JSON patch file.
     Update {
-        #[arg(value_name = "ID")]
+        #[arg(value_name = "ID", help = "Automation ID")]
         id: String,
         #[arg(long, value_name = "FILE", help = "Path to automation patch JSON")]
         file: PathBuf,
@@ -651,21 +651,21 @@ pub enum AutomationCommand {
     },
     /// Pause an automation rule (idempotent).
     Pause {
-        #[arg(value_name = "ID")]
+        #[arg(value_name = "ID", help = "Automation ID")]
         id: String,
         #[arg(long, value_name = "V", help = "Expected CAS node version")]
         expected_version: Option<u64>,
     },
     /// Resume a paused automation rule.
     Resume {
-        #[arg(value_name = "ID")]
+        #[arg(value_name = "ID", help = "Automation ID")]
         id: String,
         #[arg(long, value_name = "V", help = "Expected CAS node version")]
         expected_version: Option<u64>,
     },
     /// Soft-delete an automation rule while retaining run history.
     Delete {
-        #[arg(value_name = "ID")]
+        #[arg(value_name = "ID", help = "Automation ID")]
         id: String,
         #[arg(long, value_name = "V", help = "Expected CAS node version")]
         expected_version: Option<u64>,
@@ -675,7 +675,7 @@ pub enum AutomationCommand {
     /// Evaluate and run an automation rule once immediately.
     #[command(name = "run-now", alias = "run")]
     RunNow {
-        #[arg(value_name = "ID")]
+        #[arg(value_name = "ID", help = "Automation ID")]
         id: String,
         #[arg(long, value_name = "JSON", help = "Trigger event payload JSON")]
         event: Option<String>,
@@ -684,7 +684,7 @@ pub enum AutomationCommand {
     },
     /// List recorded runs for an automation rule.
     Runs {
-        #[arg(value_name = "ID")]
+        #[arg(value_name = "ID", help = "Automation ID")]
         id: String,
         #[arg(long, value_name = "N", help = "Maximum runs to return")]
         limit: Option<usize>,
@@ -778,9 +778,9 @@ pub enum EngineCommand {
     Serve {
         #[command(subcommand)]
         command: Option<Box<ServeSubcommand>>,
-        #[arg(long, hide = true)]
+        #[arg(long, hide = true, value_name = "ADDR", help = "Serve the agent protocol over HTTP on this address")]
         http: Option<String>,
-        #[arg(long, hide = true)]
+        #[arg(long, hide = true, value_name = "PATH", help = "Serve the agent protocol on this Unix socket")]
         unix: Option<PathBuf>,
         #[arg(
             long = "bearer-token-env",

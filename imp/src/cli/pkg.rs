@@ -45,7 +45,7 @@ pub struct PkgInstallArgs {
     /// Enable only a comma-separated subset of slot addresses (e.g. `protocol,tool/bench`).
     #[arg(long, value_delimiter = ',')]
     pub slots: Vec<String>,
-    /// Optional State URL for state seeding.
+    /// Not connected yet: State is not seeded, and a warning says so.
     #[arg(long = "state-url", alias = "store-url", value_name = "URL")]
     pub store_url: Option<String>,
     /// Allow replacing a compiled-in `Ring1a`/`Ring1b` builtin package (downgrades ring).
@@ -72,7 +72,7 @@ pub struct PkgUninstallArgs {
     /// Force uninstall even if other enabled packages depend on it.
     #[arg(long)]
     pub force: bool,
-    /// Optional State URL for state recomposition.
+    /// Not connected yet: State is not updated, and a warning says so.
     #[arg(long = "state-url", alias = "store-url", value_name = "URL")]
     pub store_url: Option<String>,
     /// Retain read-only deprecated schema record in `deprecated_schemas.json`.
@@ -718,7 +718,8 @@ pub async fn run_pkg_command(
                 super::style::print_json(&rep)?;
             } else {
                 let t = super::style::Theme::stdout();
-                println!("{}", t.ok_line(&format!("Enabled {}", t.bold(&rep.affected.join(", ")))));
+                let verb = if rep.dry_run { "Dry run: would enable" } else { "Enabled" };
+                println!("{}", t.ok_line(&format!("{verb} {}", t.bold(&rep.affected.join(", ")))));
                 print_restart_hint(&rep);
             }
             Ok(())
@@ -756,7 +757,8 @@ pub async fn run_pkg_command(
                 super::style::print_json(&rep)?;
             } else {
                 let t = super::style::Theme::stdout();
-                println!("{}", t.ok_line(&format!("Disabled {}", t.bold(&rep.affected.join(", ")))));
+                let verb = if rep.dry_run { "Dry run: would disable" } else { "Disabled" };
+                println!("{}", t.ok_line(&format!("{verb} {}", t.bold(&rep.affected.join(", ")))));
                 print_restart_hint(&rep);
             }
             Ok(())
@@ -835,7 +837,7 @@ pub async fn run_pkg_command(
         }
         #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
         PkgCommand::SyncManifest { target, all } => {
-            super::plugin_check::cmd_sync_manifest(target.as_deref(), *all, cfg).await
+            super::plugin_check::cmd_sync_manifest(target.as_deref(), *all, cfg, as_json).await
         }
         #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn")))]
         PkgCommand::SyncManifest(_) => missing_pkg_runtime("pkg sync-manifest", fmt),
@@ -866,11 +868,20 @@ pub async fn run_pkg_command(
     }
 }
 
+/// Says that `--state-url` has no effect instead of ignoring it silently.
+fn warn_state_url_unused(state_url: Option<&str>) {
+    if state_url.is_some() {
+        let t = super::style::Theme::stderr();
+        eprintln!("{}", t.warn_line("--state-url has no effect yet; no State server was changed"));
+    }
+}
+
 pub async fn run_install_command(
     args: &PkgInstallArgs,
     cfg: Option<&Path>,
     fmt: OutputFormat,
 ) -> Result<(), String> {
+    warn_state_url_unused(args.store_url.as_deref());
     let paths = PkgPaths::resolve(cfg);
     let as_json = fmt == OutputFormat::Json;
     // Avoid animating while an interactive capability confirmation prompt may read stdin.
@@ -907,12 +918,12 @@ pub async fn run_install_command(
         for w in &rep.warnings {
             eprintln!("{}", te.warn_line(w));
         }
-        let verb = if rep.already_installed {
-            "Already installed"
-        } else if rep.upgraded {
-            "Upgraded"
-        } else {
-            "Installed"
+        let verb = match (rep.already_installed, rep.dry_run, rep.upgraded) {
+            (true, _, _) => "Already installed",
+            (false, true, true) => "Dry run: would upgrade",
+            (false, true, false) => "Dry run: would install",
+            (false, false, true) => "Upgraded",
+            (false, false, false) => "Installed",
         };
         let t = super::style::Theme::stdout();
         let sha = if t.is_human() {
@@ -940,6 +951,7 @@ pub async fn run_uninstall_command(
     cfg: Option<&Path>,
     fmt: OutputFormat,
 ) -> Result<(), String> {
+    warn_state_url_unused(args.store_url.as_deref());
     let paths = PkgPaths::resolve(cfg);
     let as_json = fmt == OutputFormat::Json;
     let rep = uninstall_package(
@@ -968,9 +980,10 @@ pub async fn run_uninstall_command(
         println!("{}", t.dim(&format!("Package '{}' is not installed.", rep.name)));
     } else {
         let t = super::style::Theme::stdout();
+        let verb = if rep.dry_run { "Dry run: would uninstall" } else { "Uninstalled" };
         println!(
             "{}",
-            t.ok_line(&format!("Uninstalled {}", t.bold(&rep.removed_packages.join(", "))))
+            t.ok_line(&format!("{verb} {}", t.bold(&rep.removed_packages.join(", "))))
         );
     }
     Ok(())
