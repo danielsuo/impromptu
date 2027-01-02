@@ -44,7 +44,6 @@ import type { V1ReadCacheRuntime } from './direct_store';
 export const INSTANCE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 export const BLOB_ID_RE = /^[0-9a-f]{64}$/;
 export type BlobThumbWidth = 320 | 640;
-export const BLOB_THUMB_WIDTHS: readonly BlobThumbWidth[] = Object.freeze([320, 640]);
 const BLOB_THUMB_KEY_RE = /^thumb:(320|640):([0-9a-f]{64})$/;
 const blobThumbKey = (blobId: string, tier: BlobThumbWidth): string => `thumb:${tier}:${blobId}`;
 const isBlobStorageKey = (key: string): boolean => BLOB_ID_RE.test(key) || BLOB_THUMB_KEY_RE.test(key);

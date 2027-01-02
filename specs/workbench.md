@@ -2629,7 +2629,10 @@ first activation, honoring `keepAlive` up to `maxKeepAlive`) and merge their
     `history: 'replace'`, stripping all managed query params not declared in the
     fallback page's `params` (and canonicalizing `/?` by eliding `view` when
     equal to the active default page). `popstate` applies the same resolution
-    and never renders an empty or "plugin disabled" pane.
+    and never renders an empty or "plugin disabled" pane. Each such fallback
+    (boot, `popstate`, or `workbench.navigate`) shows one `warn` `<imp-toast>`
+    naming the requested page and the page shown instead, so the redirect is
+    never silent.
 4.  **Dock omnibox degradation without a composer handler:** When no enabled
     plugin registers a live `composer` contribution (e.g. `packages/swarm` is
     absent or disabled so `swarm.message.send` is unregistered),

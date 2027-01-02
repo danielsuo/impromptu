@@ -377,6 +377,17 @@ ${sheets.map((s) => `<link rel="stylesheet" href="${s}">`).join('\n')}
     }
     await waitSnap((s) => s.actions.join() === 'refresh,settings,add', 'top bar actions forwarded');
 
+    // One refresh control, and it and the Refresh command both act on the list, not on Workbench.
+    await evalJs(c, `window.__sameDocument = true`);
+    const refreshers = await evalJs<string[]>(c, `[...document.querySelectorAll('#pane-topbar button')]
+      .filter((b) => b.getClientRects().length > 0 && /refresh|reload/i.test(b.getAttribute('aria-label') ?? ''))
+      .map((b) => b.getAttribute('aria-label'))`);
+    assert.deepEqual(refreshers, ['Refresh server status']);
+    await evalJs(c, `document.querySelector('#pane-topbar button[aria-label="Refresh server status"]').click()`);
+    await evalJs(c, `void window.__impWorkbench.dispatcher.dispatch('workbench.refresh')`);
+    await waitSnap((s) => s.actions.join() === 'refresh,settings,add,refresh,refresh', 'refresh reaches the list');
+    assert.equal(await evalJs<boolean>(c, `window.__sameDocument === true`), true, 'refreshing must not reload Workbench');
+
     await setVp(430, 700);
     await waitSnap((s) => framed(s) && s.last!.width === 430, 'frame follows a resize');
     await setVp(390, 844);

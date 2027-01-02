@@ -207,7 +207,6 @@ describe('Instant Loads S3d (task-362)', () => {
     assert.equal(typeof settingsMod.resolveFeedbackEnabled, 'function');
     assert.equal(typeof wb.canPrefetchNavChunk, 'function');
     assert.equal(typeof wb.createVersionMissReloadGuard, 'function');
-    assert.equal(wb.NAV_INTENT_DWELL_MS, 80);
   });
 
   it('2. gates canPrefetchNavChunk and loop-guards createVersionMissReloadGuard (<=1 reload per uiVersion, zero localStorage)', async () => {

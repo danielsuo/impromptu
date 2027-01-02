@@ -11947,3 +11947,44 @@ fn task_update_preserves_mutable_tag_prefixes_locally_and_over_bridge_policy() {
     .expect_err("malformed policy:protected_writes must fail closed");
     assert!(err.contains(POLICY_PROTECTED_WRITES), "{err}");
 }
+
+/// `tasks.nudge` runs in an agent whose Store connection rejects kind-wide edge scans, so the
+/// endpoint-bounded graph must agree with the full one for the task and its ancestors.
+#[test]
+fn task_edge_graph_load_around_matches_full_load() {
+    use impromptu_tasks::projection::TaskEdgeGraph;
+
+    let store = in_memory_store();
+    let caller = Caller::new("human:owner");
+    let mut ops = Vec::new();
+    for id in ["root", "epic", "t1", "dep", "next", "other"] {
+        ops.push(CommitOp::PutNode {
+            id: Some(id.to_string()),
+            tags: vec!["task".into(), "status:todo".into()],
+            owner: caller.principal.clone(),
+            body: json!({ "title": id }),
+        });
+    }
+    for (src, dst, kind) in [
+        ("epic", "node:root", "subtask_of"),
+        ("t1", "node:epic", "subtask_of"),
+        ("t1", "node:dep", "depends_on"),
+        ("next", "node:t1", "depends_on"),
+        ("t1", "agent:worker", "assigned_to"),
+        ("other", "node:dep", "depends_on"),
+    ] {
+        ops.push(CommitOp::PutEdge {
+            actor: caller.principal.clone(),
+            src: src.to_string(),
+            dst: Handle::parse(dst).unwrap(),
+            kind: Some(kind.to_string()),
+        });
+    }
+    store.commit_as(&caller, &[], &ops).unwrap();
+    let full = TaskEdgeGraph::load(&store).unwrap();
+    let near = TaskEdgeGraph::load_around(&store, "t1").unwrap();
+    assert_eq!(near.edges_for("t1"), full.edges_for("t1"));
+    assert_eq!(near.edges_for("t1").unblocks, vec!["next".to_string()]);
+    assert_eq!(near.parent_by_child.get("epic"), full.parent_by_child.get("epic"));
+    assert!(near.edges_for("other").depends_on.is_empty());
+}

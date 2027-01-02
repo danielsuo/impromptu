@@ -339,14 +339,18 @@ server-list metadata comes from the device-only `InstanceRegistry` (§3.5).
         crash) restores the full-window layout, and the host emits
         `switcherDismissed` when it was the one to end it. If the host refuses
         the first frame, Workbench falls back to `openInstanceSwitcher()`.
-    -   *Per-server row:* effective display name (local user `alias` if set,
-        else server `display_name`, else host), normalized `base_url` with
-        TLS/LAN indicator, `last_connected_at` and `last_active_at` relative
-        timestamps, **status/version badge** (`Connected`, `Online`, `Offline`,
-        `Re-pair required`, `Update needed`, or `Identity changed`, plus cached
-        `ui_version` / `protocol_version`), and **push/unread badge** (push mode
-        indicator plus `tabular-nums` unread count from decrypted push `badge`
-        or last foreground state, hidden at `0` and cleared on open).
+    -   *Per-server row:* at most two lines (one on wide screens): effective
+        display name (local user `alias` if set, else server `display_name`,
+        else host), **status badge** (`Connected`, `Online`, `Offline`,
+        `Re-pair required`, `Update needed`, or `Identity changed`),
+        `tabular-nums` unread count from decrypted push `badge` or last
+        foreground state (hidden at `0` and cleared on open), address without
+        its scheme, an `Insecure HTTP` badge for cleartext LAN, queued offline
+        writes, and the relative `last_active_at` where it fits. The row's menu
+        opens **Server details** (normalized `base_url`, TLS/LAN indicator,
+        `protocol_version` / `ui_version`, account, shared spaces, push mode,
+        `last_connected_at`, `last_active_at`) and, where the server supports
+        it, **Push notifications** (off, encrypted, or wake only).
     -   *Fast switching:* tapping a row activates its isolated Zone B
         `InstanceView` (using the same cold-offline `.returnCacheDataDontLoad`
         path when unreachable and warmed, §3.3) and updates `active_pairing_id`

@@ -592,8 +592,30 @@ describe('packages/automations/ui — automations_api & SSE', () => {
     const cmdPut = ((runCall.body['ops'] as Array<Record<string, unknown>>)[0]!['PutNode']) as Record<string, unknown>;
     const cmdBody = cmdPut['body'] as Record<string, unknown>;
     assert.equal(cmdBody['op'], 'automation.run_now');
+    assert.ok((runCall.body['ops'] as Array<Record<string, unknown>>).some((op) => {
+      const e = op['PutEdge'] as Record<string, unknown> | undefined;
+      return e?.['kind'] === 'assigned_to' && e['dst'] === 'agent:lead';
+    }), 'command is addressed to the lead');
     assert.equal(cmdBody['door'], 'two_way');
     assert.deepEqual(cmdBody['params'], { id: 'watch-build', event: {}, skip_when: false });
+  });
+
+  it('resolves the placeholder `default` store to the active store when no store has that id', () => {
+    const g = globalThis as Record<string, unknown>;
+    const prev = g['__impDirectStoreConfig'];
+    try {
+      g['__impDirectStoreConfig'] = { stores: [{ id: 'primary', url: '/stores/primary' }], activeStoreId: 'primary' };
+      assert.equal(api.resolveStoreBase({ storeId: 'default' }), '/stores/primary');
+      assert.equal(api.resolveStoreBase({}), '/stores/primary');
+      g['__impDirectStoreConfig'] = {
+        stores: [{ id: 'primary', url: '/stores/primary' }, { id: 'default', url: '/stores/default' }],
+        activeStoreId: 'primary',
+      };
+      assert.equal(api.resolveStoreBase({ storeId: 'default' }), '/stores/default');
+    } finally {
+      if (prev === undefined) delete g['__impDirectStoreConfig'];
+      else g['__impDirectStoreConfig'] = prev;
+    }
   });
 
   it('filters SSE events on both subscribeStoreDelta and openSse, and closes on abort', () => {
